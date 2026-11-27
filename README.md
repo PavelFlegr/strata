@@ -1,11 +1,12 @@
 # Strata
 
-A high-performance, multi-database relational & key-value storage engine built in [Lattice](https://github.com/PavelFlegr/lattice) using a declarative `.lats` Semantic Graph (`strata.lats`), 16 `mmap`-backed shards, lock-free x86-TSO Seqlock reads, zero-dependency Linux `io_uring`, and a 37 KiB freestanding Ring-0 KVM unikernel target.
+A high-performance, multi-database relational & key-value storage engine written **100% in [Lattice](https://github.com/PavelFlegr/lattice) Unified `.lats` S-Expressions** — declarative semantic storage graphs (`strata.lats`), 16 `mmap`-backed shards, lock-free x86-TSO Seqlock reads, zero-dependency Linux `io_uring`, and a 37 KiB freestanding Ring-0 KVM unikernel target.
 
 ## Architecture
 
+- **100% Unified `.lats` Codebase (0 `.lat` files):** Every module — from the declarative Semantic Graph (`strata.lats`) to the freestanding core, `io_uring` reactor, CLI, DST fuzzer, and Ring-0 KVM kernel — is authored in Lattice's canonical `.lats` S-expression frontend.
 - **Declarative `.lats` Storage Core (`strata.lats`):** Synthesizes Robin-Hood hash indexes with hardware SSE4.2 CRC-32C WAL + crash recovery, branchless B-Tree range scans, variable-length blob storage (`32 MiB` arena), TTL index, `CHECK` guards, incremental materialized views (`HotPostsSum`), foreign-key joins (`PostCatJoin`), and atomic/snapshot transactions directly to native x86-64.
-- **16-Shard `mmap` + Seqlock Engine (`src/server/lats_server.lat`):**
+- **16-Shard `mmap` + Seqlock Engine (`src/server/lats_server.lats`):**
   - 16 independent `mmap`-backed index shards (`<data>.s0.idx`..`s15.idx`) with transparent 2× dynamic auto-grow and pre-allocated `<data>.sN.wal` logs.
   - Lock-free x86-TSO Seqlock `OP_GET` read path with zero lock contention.
   - Pipelined TCP framing, `AF_UNIX` (`--unix`), and zero-dependency Linux `io_uring` (`--uring`, 16 `SO_REUSEPORT` rings with `IOSQE_IO_LINK | IOSQE_CQE_SKIP_SUCCESS`).
@@ -60,11 +61,12 @@ curl http://127.0.0.1:9430/healthz
 ## Project Layout
 
 - `strata.lats` — Declarative Semantic Graph defining relations, indexes, views, joins, transactions, and physical realizations.
-- `src/server/lats_server.lat` — Full multi-DB server (16-shard `mmap`, Seqlock, WAL, blobs, MVCC, Auth, HTTP `/healthz`).
-- `src/server/io_uring.lat` — Zero-dependency raw Linux `io_uring` reactor.
-- `src/core/` — Freestanding core modules (`engine`, `btree`, `wal`, `mvcc`, `blob_store`, `query_engine`, `raft`, `crypto`, `wire`, `simd_scan`, `zset`).
-- `src/cli/main.lat` — Lightweight native CLI (`18 KiB`).
-- `src/dst/main.lat` — Deterministic simulation tester (crash/recovery fuzzing).
-- `src/kernel/kernel.lat` — Freestanding Ring-0 KVM unikernel (`37 KiB` Multiboot ELF).
-- `bench/` & `src/bench/` — Go and native Lattice throughput benchmarks.
+- `src/server/lats_server.lats` — Full multi-DB server (16-shard `mmap`, Seqlock, WAL, blobs, MVCC, Auth, HTTP `/healthz`).
+- `src/server/io_uring.lats` — Zero-dependency raw Linux `io_uring` reactor.
+- `src/core/` — Freestanding `.lats` core modules (`lats_core`, `hal`, `wire`, `catalog`, `crypto`, `mvcc`, `raft`, `query_engine`).
+- `src/cli/main.lats` — Lightweight native CLI (`18 KiB`).
+- `src/dst/main.lats` — Deterministic simulation tester (crash/recovery fuzzing).
+- `src/kernel/kernel.lats` — Freestanding Ring-0 KVM unikernel (`37 KiB` Multiboot ELF).
+- `src/test/core_test.lats` — Self-test suite verifying `.lats` hash/WAL/B-Tree/blobs/views/joins, SSI MVCC, and crypto.
+- `bench/` & `src/bench/fast_client.lats` — Go and native `.lats` throughput benchmarks.
 - `scripts/` — End-to-end and crash-recovery test suites.

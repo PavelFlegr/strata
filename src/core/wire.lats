@@ -1,0 +1,186 @@
+; Auto-transpiled to Unified .lats S-Expressions from wire.lat
+
+(const WIRE_MAGIC 0x5354)
+
+(const WIRE_VERSION 1)
+
+(const WIRE_HDR_SIZE 12)
+
+(const WAL_REC_SIZE 56)
+
+(struct Row
+  (k0 i64)
+  (k1 i64)
+  (k2 i64)
+)
+
+(const OP_PING 0x01)
+
+(const OP_SUBSCRIBE 0x02)
+
+(const OP_UNSUBSCRIBE 0x03)
+
+(const OP_SHUTDOWN 0x04)
+
+(const OP_STATS 0x05)
+
+(const OP_AUTH 0x06)
+
+(const OP_CHECKPOINT 0x07)
+
+(const OP_ENCRYPTED 0x08)
+
+(const OP_REPL_PULL 0x09)
+
+(const OP_USER_AUTH 0x0A)
+
+(const OP_CREATE_DB 0x0B)
+
+(const OP_USE_DB 0x0C)
+
+(const OP_LIST_DBS 0x0D)
+
+(const OP_DEFINE_VIEW 0x10)
+
+(const OP_MUTATE 0x11)
+
+(const OP_GET 0x12)
+
+(const OP_RESERVE_IDS 0x13)
+
+(const OP_REGISTER_RELATION 0x14)
+
+(const OP_DESCRIBE_RELATION 0x15)
+
+(const OP_EVAL_PLAN 0x16)
+
+(const OP_READ_VIEW 0x17)
+
+(const OP_TX_BATCH 0x18)
+
+(const OP_DROP_VIEW 0x19)
+
+(const OP_LIST_VIEWS 0x1A)
+
+(const OP_EXPLAIN 0x1B)
+
+(const OP_TX_BEGIN 0x20)
+
+(const OP_TX_READ 0x21)
+
+(const OP_TX_WRITE 0x22)
+
+(const OP_TX_COMMIT 0x23)
+
+(const OP_TX_ABORT 0x24)
+
+(const OP_VERIFY 0x25)
+
+(const OP_ADD_CONSTRAINT 0x26)
+
+(const OP_FTS_SEARCH 0x27)
+
+(const OP_SET_TTL 0x28)
+
+(const OP_PUT_BATCH 0x29)
+
+(const OP_RAFT_VOTE 0x30)
+
+(const OP_RAFT_APPEND 0x31)
+
+(const OP_OK 0x80)
+
+(const OP_ERR 0x81)
+
+(const OP_RESERVED 0x82)
+
+(const OP_ROW_DATA 0x83)
+
+(const OP_RELATION_DESC 0x84)
+
+(const OP_QUERY_RESULT 0x85)
+
+(const OP_VIEW_ROWS 0x86)
+
+(const OP_STATS_DATA 0x87)
+
+(const OP_AUTH_CHALLENGE 0x88)
+
+(const OP_VIEW_LIST 0x89)
+
+(const OP_REPL_BATCH 0x8A)
+
+(const OP_EXPLAIN_DATA 0x8B)
+
+(const OP_TX_ID 0x8C)
+
+(const OP_RAFT_VOTE_RESP 0x8D)
+
+(const OP_RAFT_APPEND_RESP 0x8E)
+
+(const OP_VERIFY_DATA 0x8F)
+
+(const OP_DELTA 0x90)
+
+(const OP_FTS_HITS 0x91)
+
+(const MUT_UPSERT 1)
+
+(const MUT_PATCH 2)
+
+(const MUT_DELETE 3)
+
+(const TABLE_ORDERS 0)
+
+(const TABLE_EDGES 2)
+
+(fn wire_read_u16 (b off)
+  (return (bswap16 (load16 (+ b off))))
+)
+
+(fn wire_read_u32 (b off)
+  (return (bswap32 (load32 (+ b off))))
+)
+
+(fn wire_read_i64 (b off)
+  (return (bswap64 (load64 (+ b off))))
+)
+
+(fn wire_put_u16 (b off v)
+  (store16 (+ b off) (bswap16 v))
+  (return 0)
+)
+
+(fn wire_put_u32 (b off v)
+  (store32 (+ b off) (bswap32 v))
+  (return 0)
+)
+
+(fn wire_put_i64 (b off v)
+  (store64 (+ b off) (bswap64 v))
+  (return 0)
+)
+
+(fn wire_write_header (dst op req_id payload_len)
+  (wire_put_u16 dst 0 WIRE_MAGIC)
+  (store8 (+ dst 2) WIRE_VERSION)
+  (store8 (+ dst 3) op)
+  (wire_put_u32 dst 4 req_id)
+  (wire_put_u32 dst 8 payload_len)
+  (return 0)
+)
+
+(fn wire_build_ok (dst req_id epoch view_rows delta_cnt extra)
+  (wire_write_header dst OP_OK req_id 24)
+  (wire_put_i64 dst 12 epoch)
+  (wire_put_u32 dst 20 view_rows)
+  (wire_put_u32 dst 24 delta_cnt)
+  (wire_put_i64 dst 28 extra)
+  (return 36)
+)
+
+(fn wire_build_err (dst req_id code)
+  (wire_write_header dst OP_ERR req_id 4)
+  (wire_put_u32 dst 12 code)
+  (return 16)
+)
