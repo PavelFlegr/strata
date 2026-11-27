@@ -1,0 +1,271 @@
+# =============================================================================
+# Strata-Lattice Freestanding Blob Store + TOAST (up to 64 KiB payloads)
+#
+# Append-only CRC-32 framed blob records stored in a dedicated BlockDevice zone,
+# indexed by an in-memory open-addressed FNV-1a hash table (zero malloc!).
+# =============================================================================
+
+import "hal.lat"
+
+const BLOB_MAGIC        = 0x5354424C   # "STBL"
+const BLOB_HDR_SIZE     = 24           # magic(4), crc32(4), key(8), len(4), flags(4)
+const BLOB_MAX_CHUNK    = 2048
+const BLOB_MAX_TOAST    = 65536
+const BLOB_INDEX_CAP    = 16384        # power of 2
+const BLOB_SLOT_SIZE    = 24           # key(8), offset(8), len(4), used(4)
+const BLOB_TOAST_MAGIC  = 0x70A57001   # manifest marker for multi-chunk TOAST
+const BLOB_CHUNK_SHIFT  = 48           # high bits of key for chunk_idx (1..32)
+
+struct BlobStore {
+    dev:       ptr   # BlockDevice*
+    zone_id:   i64
+    written:   i64
+    index_mem: ptr   # BLOB_INDEX_CAP * BLOB_SLOT_SIZE bytes
+    count:     i64
+    enabled:   i64
+}
+
+fn blob_hash(key) {
+    # SplitMix64 avalanche
+    let x = key ^ (key >>> 30)
+    x = x * 0xBF58476D1CE4E5B9
+    x = x ^ (x >>> 27)
+    x = x * 0x94D049BB133111EB
+    x = x ^ (x >>> 31)
+    return x & (BLOB_INDEX_CAP - 1)
+}
+
+fn blob_index_put(bs: BlobStore, key, offset, blen) {
+    let idx = blob_hash(key)
+    let probes = 0
+    let mem = bs->index_mem
+    while probes < BLOB_INDEX_CAP {
+        let slot = mem + idx * BLOB_SLOT_SIZE
+        let used = load32(slot + 20)
+        if used == 0 {
+            store64(slot + 0, key)
+            store64(slot + 8, offset)
+            store32(slot + 16, blen)
+            store32(slot + 20, 1)
+            bs->count = bs->count + 1
+            return 1
+        }
+        if load64(slot + 0) == key {
+            store64(slot + 8, offset)
+            store32(slot + 16, blen)
+            return 1
+        }
+        idx = (idx + 1) & (BLOB_INDEX_CAP - 1)
+        probes = probes + 1
+    }
+    return 0
+}
+
+fn blob_index_find(bs: BlobStore, key, out_off, out_len) {
+    let idx = blob_hash(key)
+    let probes = 0
+    let mem = bs->index_mem
+    while probes < BLOB_INDEX_CAP {
+        let slot = mem + idx * BLOB_SLOT_SIZE
+        let used = load32(slot + 20)
+        if used == 0 {
+            return 0
+        }
+        if load64(slot + 0) == key {
+            store64(out_off, load64(slot + 8))
+            store64(out_len, load32(slot + 16))
+            return 1
+        }
+        idx = (idx + 1) & (BLOB_INDEX_CAP - 1)
+        probes = probes + 1
+    }
+    return 0
+}
+
+fn blob_store_init(bs: BlobStore, dev_ptr, zone_id, index_mem) {
+    bs->dev = dev_ptr
+    bs->zone_id = zone_id
+    bs->written = 0
+    bs->index_mem = index_mem
+    bs->count = 0
+    bs->enabled = 1
+    mem_zero(index_mem, BLOB_INDEX_CAP * BLOB_SLOT_SIZE)
+    return 0
+}
+
+# Raw single-chunk append (blen <= BLOB_MAX_CHUNK)
+fn blob_put_raw(bs: BlobStore, key, data, blen, flags) {
+    if bs->enabled == 0 || blen < 0 || blen > BLOB_MAX_CHUNK {
+        return 0
+    }
+    let rec: [2072]u8
+    store32(rec + 0, BLOB_MAGIC)
+    store32(rec + 4, 0)
+    store64(rec + 8, key)
+    store32(rec + 16, blen)
+    store32(rec + 20, flags)
+    if blen > 0 {
+        mem_copy(rec + BLOB_HDR_SIZE, data, blen)
+    }
+    let crc = crc32_ieee(rec + 8, (BLOB_HDR_SIZE - 8) + blen)
+    store32(rec + 4, crc)
+
+    let out_off: [8]u8
+    let dev: BlockDevice = bs->dev
+    let err = call_fn(dev->append_zone, dev->ctx, bs->zone_id, rec, BLOB_HDR_SIZE + blen, out_off)
+    if err != BLK_OK {
+        return 0
+    }
+    let off = load64(out_off)
+    bs->written = off + BLOB_HDR_SIZE + blen
+    return blob_index_put(bs, key, off, blen)
+}
+
+fn blob_get_raw(bs: BlobStore, key, dst, max_len, out_flags) {
+    if bs->enabled == 0 {
+        return -1
+    }
+    let off_buf: [8]u8
+    let len_buf: [8]u8
+    if blob_index_find(bs, key, off_buf, len_buf) == 0 {
+        return -1
+    }
+    let off = load64(off_buf)
+    let blen = load64(len_buf)
+    if blen > max_len {
+        return -1
+    }
+    let rec: [2072]u8
+    let dev: BlockDevice = bs->dev
+    let err = call_fn(dev->read_zone, dev->ctx, bs->zone_id, off, rec, BLOB_HDR_SIZE + blen)
+    if err != BLK_OK {
+        return -1
+    }
+    if load32(rec + 0) != BLOB_MAGIC {
+        return -1
+    }
+    let crc = crc32_ieee(rec + 8, (BLOB_HDR_SIZE - 8) + blen)
+    if crc != load32(rec + 4) {
+        return -1
+    }
+    if out_flags != 0 {
+        store64(out_flags, load32(rec + 20))
+    }
+    if blen > 0 {
+        mem_copy(dst, rec + BLOB_HDR_SIZE, blen)
+    }
+    return blen
+}
+
+# TOAST-capable put: inline if <= 2048 bytes, else chunked into 2048-byte pieces + manifest
+fn blob_put_large(bs: BlobStore, key, data, blen) {
+    if blen <= BLOB_MAX_CHUNK {
+        return blob_put_raw(bs, key, data, blen, 0)
+    }
+    if blen > BLOB_MAX_TOAST {
+        return 0
+    }
+    let chunks = udiv(blen + BLOB_MAX_CHUNK - 1, BLOB_MAX_CHUNK)
+    let ci = 0
+    while ci < chunks {
+        let off = ci * BLOB_MAX_CHUNK
+        let clen = blen - off
+        if clen > BLOB_MAX_CHUNK {
+            clen = BLOB_MAX_CHUNK
+        }
+        let ckey = key ^ ((ci + 1) << BLOB_CHUNK_SHIFT)
+        if blob_put_raw(bs, ckey, data + off, clen, 0) == 0 {
+            return 0
+        }
+        ci = ci + 1
+    }
+    # Write 16-byte TOAST manifest under primary key (flags = 1)
+    let manifest: [16]u8
+    store32(manifest + 0, BLOB_TOAST_MAGIC)
+    store32(manifest + 4, chunks)
+    store64(manifest + 8, blen)
+    return blob_put_raw(bs, key, manifest, 16, 1)
+}
+
+# TOAST-capable get: returns byte length (>=0) or -1 if not found/corrupt
+fn blob_get_large(bs: BlobStore, key, dst, max_len) {
+    let flags_buf: [8]u8
+    store64(flags_buf, 0)
+    let tmp: [2048]u8
+    let n = blob_get_raw(bs, key, tmp, BLOB_MAX_CHUNK, flags_buf)
+    if n < 0 {
+        return -1
+    }
+    let flags = load64(flags_buf)
+    if flags == 0 {
+        if n > max_len {
+            return -1
+        }
+        if n > 0 {
+            mem_copy(dst, tmp, n)
+        }
+        return n
+    }
+    # Reassemble TOAST chunks
+    if n < 16 || load32(tmp + 0) != BLOB_TOAST_MAGIC {
+        return -1
+    }
+    let chunks = load32(tmp + 4)
+    let total_len = load64(tmp + 8)
+    if total_len > max_len {
+        return -1
+    }
+    let written = 0
+    let ci = 0
+    while ci < chunks {
+        let ckey = key ^ ((ci + 1) << BLOB_CHUNK_SHIFT)
+        let cn = blob_get_raw(bs, ckey, dst + written, total_len - written, 0)
+        if cn < 0 {
+            return -1
+        }
+        written = written + cn
+        ci = ci + 1
+    }
+    return written
+}
+
+# Rebuild in-memory hash index by scanning CRC32-verified blob log from offset 0
+fn blob_store_recover(bs: BlobStore) {
+    if bs->enabled == 0 {
+        return 0
+    }
+    mem_zero(bs->index_mem, BLOB_INDEX_CAP * BLOB_SLOT_SIZE)
+    bs->count = 0
+    let dev: BlockDevice = bs->dev
+    let zsz = dev->zone_size
+    let off = 0
+    let hdr: [24]u8
+    let rec: [2072]u8
+    let recovered = 0
+
+    while off + BLOB_HDR_SIZE <= zsz {
+        if call_fn(dev->read_zone, dev->ctx, bs->zone_id, off, hdr, BLOB_HDR_SIZE) != BLK_OK {
+            break
+        }
+        if load32(hdr + 0) != BLOB_MAGIC {
+            break
+        }
+        let blen = load32(hdr + 16)
+        if blen > BLOB_MAX_CHUNK || off + BLOB_HDR_SIZE + blen > zsz {
+            break
+        }
+        if call_fn(dev->read_zone, dev->ctx, bs->zone_id, off, rec, BLOB_HDR_SIZE + blen) != BLK_OK {
+            break
+        }
+        let crc = crc32_ieee(rec + 8, (BLOB_HDR_SIZE - 8) + blen)
+        if crc != load32(rec + 4) {
+            break
+        }
+        let key = load64(rec + 8)
+        blob_index_put(bs, key, off, blen)
+        off = off + BLOB_HDR_SIZE + blen
+        recovered = recovered + 1
+    }
+    bs->written = off
+    return recovered
+}

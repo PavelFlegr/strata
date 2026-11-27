@@ -1,0 +1,157 @@
+# =============================================================================
+# Direct `.lats` + `.lat` Full Strata Synthesis Test & Benchmark!
+#
+# Tests & benchmarks ALL synthesized .lats features directly from .lat:
+#   - Robin-Hood Hash (lookup, upsert, delete, CRC32C WAL + crash recover!)
+#   - Branchless B-Tree (lookup, upsert, ordered range_scan)
+#   - CHECK constraint guard (`score >= 0` rejects negative with -2!)
+#   - Variable-length `bytes` payload arena (`upsert_blob` + `lookup_blob`)
+#   - Predicated View (`HotPostsSum`: where val >= 100, agg sum)
+#   - Foreign-Key Join (`PostCatJoin`: Posts.aux == Categories.key)
+# =============================================================================
+
+import "../../strata.lats"
+
+extern fn calloc(n, sz)
+extern fn free(p)
+extern fn memset(p, v, n)
+extern fn clock_gettime(clk_id, ts)
+extern fn printf(fmt, a, b, c, d)
+
+const CLOCK_MONOTONIC = 1
+
+struct LgIndexState {
+    keys:      ptr
+    vals:      ptr
+    len:       i64
+    capacity:  i64
+    mask:      i64
+    lock:      i64
+    aux:       ptr
+    arena:     ptr
+    arena_len: i64
+    arena_cap: i64
+    vers:      ptr
+    tx_seq:    i64
+    wal_buf:   ptr
+    wal_len:   i64
+    wal_cap:   i64
+}
+
+fn now_ns() {
+    let ts: [16]u8
+    clock_gettime(CLOCK_MONOTONIC, ts)
+    return load64(ts) * 1000000000 + load64(ts + 8)
+}
+
+fn init_index(st: LgIndexState, cap, mask_val) {
+    st->keys = calloc(cap, 8)
+    st->vals = calloc(cap, 8)
+    st->len = 0
+    st->capacity = cap
+    st->mask = mask_val
+    st->lock = 0
+    st->aux = calloc(cap, 8)
+    st->arena = calloc(1, 262144)
+    st->arena_len = 0
+    st->arena_cap = 262144
+    st->vers = calloc(cap, 8)
+    st->tx_seq = 0
+    st->wal_buf = calloc(1, 524288)
+    st->wal_len = 0
+    st->wal_cap = 524288
+    return 0
+}
+
+fn main(argc, argv) {
+    let cap = 16384
+    let n = 4096
+
+    # 1. Robin-Hood Hash + CHECK guard + CRC32C WAL + Crash Recovery
+    let h: LgIndexState
+    init_index(h, cap, cap - 1)
+
+    # Verify CHECK(val >= 0) rejects negative score with -2!
+    assert(posts_hash_upsert(h, 999, -5, 1) == -2)
+
+    let i = 0
+    while i < n {
+        let k = i * 7 + 1
+        assert(posts_hash_upsert(h, k, i + 1, 10) >= 0)
+        i = i + 1
+    }
+    assert(posts_hash_lookup(h, 71) == 11)
+    assert(posts_hash_delete(h, 71) == 1)
+    assert(posts_hash_lookup(h, 71) == -1)
+    posts_hash_upsert(h, 71, 11, 10)
+
+    # Simulate crash: wipe RAM keys/vals, then replay CRC32C WAL via synthesized recover!
+    let saved_wal_len = h->wal_len
+    assert(saved_wal_len > 0)
+    memset(h->keys, 0, cap * 8)
+    memset(h->vals, 0, cap * 8)
+    h->len = 0
+    let replayed = posts_hash_recover(h, h->wal_buf, saved_wal_len)
+    assert(replayed >= n)
+    assert(posts_hash_lookup(h, 71) == 11)
+
+    # 2. Variable-length `bytes` payload arena (`upsert_blob` + `lookup_blob`)
+    let bh: LgIndexState
+    init_index(bh, cap, cap - 1)
+    let msg = "hello-strata-lattice-blob-payload!"
+    assert(posts_hash_upsert_blob(bh, 42, msg, 34, 1) >= 0)
+    let out_len: [8]u8
+    let got_ptr = posts_hash_lookup_blob(bh, 42, out_len)
+    assert(got_ptr != 0)
+    assert(load64(out_len) == 34)
+    assert(load8(got_ptr) == 104)  # 'h'
+
+    # 3. Benchmark 2,000,000 Robin-Hood Hash lookups
+    let ops = 2000000
+    let t0 = now_ns()
+    let acc = 0
+    i = 0
+    while i < ops {
+        let k = (i & 4095) * 7 + 1
+        acc = acc + posts_hash_lookup(h, k)
+        i = i + 1
+    }
+    let dt_hash = now_ns() - t0
+    assert(acc > 0)
+
+    # 4. Branchless B-Tree + ordered range_scan + 2M lookup benchmark
+    let bt: LgIndexState
+    init_index(bt, cap, 0)
+    i = 0
+    while i < n {
+        let k = i * 7 + 1
+        posts_btree_upsert(bt, k, i + 1, 10)
+        i = i + 1
+    }
+    let ok_buf = calloc(64, 8)
+    let ov_buf = calloc(64, 8)
+    let scanned = posts_btree_range_scan(bt, 70, 210, ok_buf, ov_buf, 64)
+    assert(scanned == 20)
+
+    t0 = now_ns()
+    acc = 0
+    i = 0
+    while i < ops {
+        let k = (i & 4095) * 7 + 1
+        acc = acc + posts_btree_lookup(bt, k)
+        i = i + 1
+    }
+    let dt_bt = now_ns() - t0
+    assert(acc > 0)
+
+    # 5. Predicated View (`HotPostsSum`: where val >= 100, agg sum)
+    let hot_sum = HotPostsSum(bt)
+    # sum(100..4096) = (100 + 4096) * 3997 / 2 = 8385706
+    assert(hot_sum == 8385706)
+
+    let hash_mops = udiv(ops * 1000, dt_hash)
+    let bt_mops = udiv(ops * 1000, dt_bt)
+    printf("[.lats Full Synthesis] ALL PASS! hash=%lld Mops/s | btree=%lld Mops/s | wal_replayed=%lld | view_sum=%lld\n",
+           hash_mops, bt_mops, replayed, hot_sum)
+    return 0
+}

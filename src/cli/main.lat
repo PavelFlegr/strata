@@ -1,0 +1,105 @@
+# =============================================================================
+# Strata-Lats Native CLI (`build/strata-lats-cli`)
+#
+# Usage:
+#   strata-lats-cli [--port 7433] <ping|stats|views|verify|checkpoint|shutdown>
+# =============================================================================
+
+import "../core/wire.lat"
+
+extern fn socket(domain, typ, proto)
+extern fn connect(fd, addr, addrlen)
+extern fn send(fd, buf, len, flags)
+extern fn recv(fd, buf, len, flags)
+extern fn close(fd)
+extern fn strcmp(a, b)
+extern fn atoi(s)
+extern fn printf(fmt, a, b, c, d)
+extern fn exit(code)
+
+const AF_INET     = 2
+const SOCK_STREAM = 1
+
+fn recv_exact(fd, buf, n) {
+    let got = 0
+    while got < n {
+        let r = recv(fd, buf + got, n - got, 0)
+        if r <= 0 { return 0 }
+        got = got + r
+    }
+    return 1
+}
+
+fn main(argc, argv) {
+    let port = 7433
+    let cmd = 0
+    let i = 1
+    while i < argc {
+        if strcmp(argv[i], "--port") == 0 && i + 1 < argc {
+            port = atoi(argv[i + 1])
+            i = i + 2
+        } else {
+            cmd = argv[i]
+            i = i + 1
+        }
+    }
+    if cmd == 0 {
+        printf("usage: strata-lats-cli [--port 7433] <ping|stats|views|verify|checkpoint|shutdown>\n", 0, 0, 0, 0)
+        exit(1)
+    }
+
+    let op = 0
+    if strcmp(cmd, "ping") == 0 { op = OP_PING }
+    else if strcmp(cmd, "stats") == 0 { op = OP_STATS }
+    else if strcmp(cmd, "views") == 0 { op = OP_LIST_VIEWS }
+    else if strcmp(cmd, "verify") == 0 { op = OP_VERIFY }
+    else if strcmp(cmd, "checkpoint") == 0 { op = OP_CHECKPOINT }
+    else if strcmp(cmd, "shutdown") == 0 { op = OP_SHUTDOWN }
+    else {
+        printf("unknown command: %s\n", cmd, 0, 0, 0)
+        exit(1)
+    }
+
+    let fd = socket(AF_INET, SOCK_STREAM, 0)
+    let addr: [16]u8
+    store64(addr + 0, 0) store64(addr + 8, 0)
+    store16(addr + 0, AF_INET)
+    wire_put_u16(addr, 2, port)
+    store8(addr + 4, 127) store8(addr + 7, 1)  # 127.0.0.1
+    if connect(fd, addr, 16) < 0 {
+        printf("error: cannot connect to 127.0.0.1:%lld\n", port, 0, 0, 0)
+        exit(1)
+    }
+
+    let req: [12]u8
+    wire_write_header(req, op, 1, 0)
+    send(fd, req, 12, 0)
+
+    let hdr: [12]u8
+    if recv_exact(fd, hdr, 12) == 0 {
+        printf("error: EOF from server\n", 0, 0, 0, 0)
+        exit(1)
+    }
+    let rop = load8(hdr + 3)
+    let rlen = wire_read_u32(hdr, 8)
+    let pay: [4096]u8
+    if rlen > 0 && rlen <= 4096 {
+        recv_exact(fd, pay, rlen)
+    }
+
+    if rop == OP_OK {
+        printf("OK epoch=%lld rows=%lld\n", wire_read_i64(pay, 0), wire_read_u32(pay, 8), 0, 0)
+    } else if rop == OP_STATS_DATA {
+        printf("STATS epoch=%lld posts=%lld\n", wire_read_i64(pay, 0), wire_read_i64(pay, 8), 0, 0)
+    } else if rop == OP_VERIFY_DATA {
+        printf("VERIFY checked=%lld corrupted=%lld\n", wire_read_u32(pay, 0), wire_read_u32(pay, 4), 0, 0)
+    } else if rop == OP_VIEW_LIST {
+        printf("VIEWS count=%lld\n", wire_read_u16(pay, 0), 0, 0, 0)
+    } else {
+        printf("ERR op=0x%llx code=%lld\n", rop, wire_read_u32(pay, 0), 0, 0)
+        close(fd)
+        exit(1)
+    }
+    close(fd)
+    return 0
+}

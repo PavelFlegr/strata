@@ -1,0 +1,238 @@
+# =============================================================================
+# Strata-Lattice Freestanding Raft Consensus State Machine
+#
+# Zero heap allocations, zero OS dependencies:
+#   - Leader election (RequestVote / VoteResp) with term fencing
+#   - Log replication (AppendEntries / AppendResp) with quorum commit_index
+# =============================================================================
+
+import "hal.lat"
+import "wal.lat"
+
+const MAX_RAFT_PEERS = 5
+const MAX_RAFT_LOG   = 128
+const RAFT_ENT_SIZE  = 64     # term(8) + WAL_Record(56)
+
+enum RaftRole {
+    RAFT_FOLLOWER  = 0,
+    RAFT_CANDIDATE = 1,
+    RAFT_LEADER    = 2
+}
+
+struct RaftVoteReq {
+    term:           i64
+    candidate_id:   i64
+    last_log_index: i64
+    last_log_term:  i64
+}
+
+struct RaftVoteResp {
+    term:         i64
+    voter_id:     i64
+    vote_granted: i64
+}
+
+struct RaftNode {
+    id:           i64
+    cluster_size: i64
+    role:         i64
+    current_term: i64
+    voted_for:    i64
+    votes_mask:   i64
+    log_len:      i64
+    commit_index: i64
+    last_applied: i64
+    next_index:   [40]u8     # 5 * i64
+    match_index:  [40]u8     # 5 * i64
+    log:          [8192]u8   # 128 * 64 bytes (1-based)
+}
+
+fn raft_init(n: RaftNode, id, cluster_size) {
+    n->id = id
+    n->cluster_size = cluster_size
+    n->role = RAFT_FOLLOWER
+    n->current_term = 0
+    n->voted_for = -1
+    n->votes_mask = 0
+    n->log_len = 0
+    n->commit_index = 0
+    n->last_applied = 0
+    mem_zero(n->next_index, 40)
+    mem_zero(n->match_index, 40)
+    mem_zero(n->log, MAX_RAFT_LOG * RAFT_ENT_SIZE)
+    return 0
+}
+
+fn raft_last_log_term(n: RaftNode) {
+    if n->log_len == 0 {
+        return 0
+    }
+    return load64(n->log + n->log_len * RAFT_ENT_SIZE)
+}
+
+fn raft_quorum(n: RaftNode) {
+    return (n->cluster_size >>> 1) + 1
+}
+
+fn raft_popcount(mask) {
+    let cnt = 0
+    let m = mask
+    while m != 0 {
+        cnt = cnt + (m & 1)
+        m = m >>> 1
+    }
+    return cnt
+}
+
+fn raft_step_down(n: RaftNode, new_term) {
+    if new_term > n->current_term {
+        n->current_term = new_term
+        n->role = RAFT_FOLLOWER
+        n->voted_for = -1
+        n->votes_mask = 0
+    }
+    return 0
+}
+
+fn raft_start_election(n: RaftNode, out_req: RaftVoteReq) {
+    n->current_term = n->current_term + 1
+    n->role = RAFT_CANDIDATE
+    n->voted_for = n->id
+    n->votes_mask = 1 << n->id
+    out_req->term = n->current_term
+    out_req->candidate_id = n->id
+    out_req->last_log_index = n->log_len
+    out_req->last_log_term = raft_last_log_term(n)
+    return 0
+}
+
+fn raft_handle_vote_req(n: RaftNode, req: RaftVoteReq, out_resp: RaftVoteResp) {
+    if req->term < n->current_term {
+        out_resp->term = n->current_term
+        out_resp->voter_id = n->id
+        out_resp->vote_granted = 0
+        return 0
+    }
+    if req->term > n->current_term {
+        raft_step_down(n, req->term)
+    }
+    let my_term = raft_last_log_term(n)
+    let up_to_date = (req->last_log_term > my_term) ||
+                     (req->last_log_term == my_term && req->last_log_index >= n->log_len)
+    let can_vote = (n->voted_for == -1 || n->voted_for == req->candidate_id) && up_to_date
+    if can_vote {
+        n->voted_for = req->candidate_id
+        out_resp->term = n->current_term
+        out_resp->voter_id = n->id
+        out_resp->vote_granted = 1
+        return 1
+    }
+    out_resp->term = n->current_term
+    out_resp->voter_id = n->id
+    out_resp->vote_granted = 0
+    return 0
+}
+
+fn raft_handle_vote_resp(n: RaftNode, resp: RaftVoteResp) {
+    if resp->term > n->current_term {
+        raft_step_down(n, resp->term)
+        return 0
+    }
+    if n->role != RAFT_CANDIDATE || resp->term != n->current_term {
+        return 0
+    }
+    if resp->vote_granted != 0 {
+        n->votes_mask = n->votes_mask | (1 << resp->voter_id)
+        if raft_popcount(n->votes_mask) >= raft_quorum(n) {
+            n->role = RAFT_LEADER
+            let i = 0
+            while i < MAX_RAFT_PEERS {
+                store64(n->next_index + i * 8, n->log_len + 1)
+                store64(n->match_index + i * 8, 0)
+                i = i + 1
+            }
+            store64(n->match_index + n->id * 8, n->log_len)
+            return 1
+        }
+    }
+    return 0
+}
+
+# Leader appends a WAL_Record (56 bytes) to its log. Returns new log index (or 0 if full/not leader).
+fn raft_leader_propose(n: RaftNode, wal_rec_ptr) {
+    if n->role != RAFT_LEADER || n->log_len + 1 >= MAX_RAFT_LOG {
+        return 0
+    }
+    let idx = n->log_len + 1
+    let dst = n->log + idx * RAFT_ENT_SIZE
+    store64(dst, n->current_term)
+    mem_copy(dst + 8, wal_rec_ptr, WAL_REC_SIZE)
+    n->log_len = idx
+    store64(n->match_index + n->id * 8, idx)
+    return idx
+}
+
+# Follower handles a single-entry AppendEntries replication step. Returns 1 on success.
+fn raft_follower_append(n: RaftNode, term, prev_idx, prev_term, leader_commit, entry_term, wal_rec_ptr) {
+    if term < n->current_term {
+        return 0
+    }
+    if term > n->current_term || n->role != RAFT_FOLLOWER {
+        raft_step_down(n, term)
+    }
+    if prev_idx > n->log_len {
+        return 0
+    }
+    if prev_idx > 0 {
+        let have_term = load64(n->log + prev_idx * RAFT_ENT_SIZE)
+        if have_term != prev_term {
+            return 0
+        }
+    }
+    if wal_rec_ptr != 0 {
+        let idx = prev_idx + 1
+        if idx >= MAX_RAFT_LOG {
+            return 0
+        }
+        let dst = n->log + idx * RAFT_ENT_SIZE
+        store64(dst, entry_term)
+        mem_copy(dst + 8, wal_rec_ptr, WAL_REC_SIZE)
+        n->log_len = idx
+    }
+    if leader_commit > n->commit_index {
+        let new_ci = select(leader_commit < n->log_len, leader_commit, n->log_len)
+        n->commit_index = new_ci
+    }
+    return 1
+}
+
+# Leader records follower's match_index and advances commit_index when quorum is reached.
+fn raft_leader_ack(n: RaftNode, follower_id, match_idx) {
+    if n->role != RAFT_LEADER || follower_id < 0 || follower_id >= MAX_RAFT_PEERS {
+        return 0
+    }
+    if match_idx > load64(n->match_index + follower_id * 8) {
+        store64(n->match_index + follower_id * 8, match_idx)
+        store64(n->next_index + follower_id * 8, match_idx + 1)
+    }
+    # Advance commit_index to highest N > commit_index replicated on a quorum in current_term
+    let cand = n->log_len
+    while cand > n->commit_index {
+        if load64(n->log + cand * RAFT_ENT_SIZE) == n->current_term {
+            let cnt = 0
+            let p = 0
+            while p < n->cluster_size {
+                if load64(n->match_index + p * 8) >= cand {
+                    cnt = cnt + 1
+                }
+                p = p + 1
+            }
+            if cnt >= raft_quorum(n) {
+                n->commit_index = cand
+                return 1
+            }
+        }
+        cand = cand - 1
+    }
+    return 0
+}

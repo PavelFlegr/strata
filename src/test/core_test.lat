@@ -1,0 +1,302 @@
+# =============================================================================
+# Strata-Lattice Freestanding Core Self-Test Suite
+#
+# Verifies:
+#   1. GF(2)[x] IEEE 802.3 CRC-32 ("123456789" == 0xCBF43926)
+#   2. 4 KiB Paged B+Tree: 2,500 inserts (multi-level leaf + internal splits),
+#      point lookups, updates, deletes, ordered scan, and page scrubber
+#   3. Zone WAL: append, simulated crash + torn tail corruption, CRC32 recovery
+#   4. Blob Store + TOAST: inline 128B + multi-chunk 8,192B round-trip & recovery
+#   5. Binary Wire Protocol v1: PING, MUTATE (with TOAST), GET, PUT_BATCH, VERIFY
+#   6. Plane 1/2 AVX2 SIMD columnar filter + sum reduction kernel
+# =============================================================================
+
+import "../core/engine.lat"
+import "../core/simd_scan.lat"
+
+extern fn printf(fmt, a, b, c, d)
+extern fn calloc(n, sz)
+extern fn free(p)
+
+# Static .bss backing stores for in-memory freestanding test
+const TEST_MAX_PAGES = 256
+const TEST_ZONE_SZ   = 262144   # 256 KiB per zone (WAL=0, BLOB=1)
+
+global RAM_PAGES[1048576]       # 256 * 4096 bytes
+global RAM_ZONES[524288]        # 2 * 256 KiB
+global RAM_ZONE_WP[16]          # 2 * i64 write pointers
+global RAM_BLOB_IDX[393216]     # 16384 * 24 bytes
+
+fn ram_get_page(ctx, pid) {
+    return RAM_PAGES + pid * PAGE_SIZE
+}
+
+fn ram_append_zone(ctx, zid, data, n, out_off) {
+    let wp = load64(RAM_ZONE_WP + zid * 8)
+    if wp + n > TEST_ZONE_SZ {
+        return BLK_ZONE_FULL
+    }
+    mem_copy(RAM_ZONES + zid * TEST_ZONE_SZ + wp, data, n)
+    store64(out_off, wp)
+    store64(RAM_ZONE_WP + zid * 8, wp + n)
+    return BLK_OK
+}
+
+fn ram_read_zone(ctx, zid, off, dst, n) {
+    if off + n > TEST_ZONE_SZ {
+        return BLK_OUT_OF_RANGE
+    }
+    mem_copy(dst, RAM_ZONES + zid * TEST_ZONE_SZ + off, n)
+    return BLK_OK
+}
+
+fn ram_reset_zone(ctx, zid) {
+    mem_zero(RAM_ZONES + zid * TEST_ZONE_SZ, TEST_ZONE_SZ)
+    store64(RAM_ZONE_WP + zid * 8, 0)
+    return BLK_OK
+}
+
+fn main(argc, argv) {
+    # 1. IEEE CRC-32 test vector
+    let crc = crc32_ieee("123456789", 9)
+    assert(crc == 0xCBF43926)
+
+    # 2. Initialize freestanding HAL + B+Tree + WAL + BlobStore + Engine
+    let dev_mem: [48]u8
+    let dev: BlockDevice = dev_mem
+    dev->ctx = 0
+    dev->zone_count = 2
+    dev->zone_size = TEST_ZONE_SZ
+    dev->append_zone = fn_addr(ram_append_zone)
+    dev->read_zone = fn_addr(ram_read_zone)
+    dev->reset_zone = fn_addr(ram_reset_zone)
+
+    let bt_mem: [32]u8
+    let bt: BTree = bt_mem
+    let rec = btree_open_or_init(bt, 0, TEST_MAX_PAGES, fn_addr(ram_get_page), 0)
+    assert(rec == 0)
+
+    let wal_mem: [32]u8
+    let wal: WalWriter = wal_mem
+    wal_init(wal, dev, 0)
+
+    let bs_mem: [48]u8
+    let bs: BlobStore = bs_mem
+    blob_store_init(bs, dev, 1, RAM_BLOB_IDX)
+
+    let eng_mem: [80]u8
+    let eng: StrataEngine = eng_mem
+    engine_init(eng, bt, wal, bs, 0, 0, 0)
+
+    # 3. Stress B+Tree with 2,500 keys (triggers ~30 leaf splits + internal splits!)
+    let i = 0
+    while i < 2500 {
+        # Scrambled insertion order to test mid-leaf splits & binary search
+        let key = umod(i * 1009 + 7, 2500) + 1
+        assert(btree_put(bt, key, key * 10, key * 100) == 1)
+        i = i + 1
+    }
+    assert(btree_row_count(bt) == 2500)
+
+    # Verify all 2,500 keys readable and exact
+    let row_mem: [24]u8
+    let row: Row = row_mem
+    i = 1
+    while i <= 2500 {
+        assert(btree_get(bt, i, row) == 1)
+        assert(row->k0 == i)
+        assert(row->k1 == i * 10)
+        assert(row->k2 == i * 100)
+        i = i + 1
+    }
+
+    # Delete every even key (1,250 deletes) & verify remaining 1,250 odd keys
+    i = 2
+    while i <= 2500 {
+        assert(btree_delete(bt, i) == 1)
+        i = i + 2
+    }
+    assert(btree_row_count(bt) == 1250)
+    assert(btree_get(bt, 42, row) == 0)
+    assert(btree_get(bt, 43, row) == 1)
+    assert(row->k2 == 4300)
+
+    let chk: [8]u8
+    let bad: [8]u8
+    assert(btree_verify(bt, chk, bad) == 1)
+    assert(load64(bad) == 0)
+
+    # 4. WAL + Torn-Tail Crash Recovery test
+    mem_zero(RAM_PAGES, TEST_MAX_PAGES * PAGE_SIZE)
+    ram_reset_zone(0, 0)
+    ram_reset_zone(0, 1)
+    btree_open_or_init(bt, 0, TEST_MAX_PAGES, fn_addr(ram_get_page), 0)
+    wal_init(wal, dev, 0)
+    blob_store_init(bs, dev, 1, RAM_BLOB_IDX)
+
+    # Write 50 rows through engine_upsert (WAL + B+Tree)
+    i = 1
+    while i <= 50 {
+        assert(engine_upsert(eng, TABLE_ORDERS, i, i + 100, i * 7, 0, 0) == 1)
+        i = i + 1
+    }
+    # Write an 8,192-byte TOAST blob on key 777
+    let big_in = calloc(1, 8192)
+    i = 0
+    while i < 8192 {
+        store8(big_in + i, (i * 31 + 17) & 0xFF)
+        i = i + 1
+    }
+    assert(engine_upsert(eng, TABLE_ORDERS, 777, 99, 8192, big_in, 8192) == 1)
+
+    # Simulate torn WAL write at tail (corrupt 52nd record)
+    let wp = load64(RAM_ZONE_WP)
+    store32(RAM_ZONES + wp, WAL_MAGIC)
+    store32(RAM_ZONES + wp + 4, 0xDEADBEEF)
+    store64(RAM_ZONES + wp + 8, 9999)
+
+    # Wipe RAM B+Tree pages (simulate power loss before checkpoint!) and recover!
+    mem_zero(RAM_PAGES, TEST_MAX_PAGES * PAGE_SIZE)
+    btree_open_or_init(bt, 0, TEST_MAX_PAGES, fn_addr(ram_get_page), 0)
+    let replayed = engine_recover(eng)
+    assert(replayed == 51)
+    assert(btree_row_count(bt) == 51)
+    assert(btree_get(bt, 25, row) == 1)
+    assert(row->k2 == 175)
+    assert(btree_get(bt, 777, row) == 1)
+
+    let big_out = calloc(1, 8192)
+    let got_len = blob_get_large(bs, 777, big_out, 8192)
+    assert(got_len == 8192)
+    assert(bytes_equal(big_in, big_out, 8192) == 1)
+
+    # 5. Binary Wire Protocol dispatch test (GET key 777 with 8 KiB TOAST payload)
+    let req: [16]u8
+    let rep = calloc(1, 16384)
+    wire_put_u32(req, 0, TABLE_ORDERS)
+    wire_put_i64(req, 4, 777)
+    let rlen = engine_handle_wire(eng, OP_GET, 99, req, 12, rep, 16384)
+    assert(rlen == 38 + 8192)
+    assert(load8(rep + 3) == OP_ROW_DATA)
+    assert(wire_read_u32(rep, 4) == 99)
+    assert(wire_read_i64(rep, 12) == 777)
+    assert(wire_read_u16(rep, 36) == 8192)
+    assert(bytes_equal(rep + 38, big_in, 8192) == 1)
+
+    # 6. Plane 1/2 AVX2 SIMD columnar filter + sum reduction test
+    let n = 1024
+    let scores = calloc(n + 8, 4)
+    let weights = calloc(n + 8, 4)
+    let totals = calloc(n + 8, 4)
+    i = 0
+    while i < n {
+        if (i & 1) == 1 {
+            store32(scores + i * 4, 10.0)
+            store32(weights + i * 4, 2.0)
+        } else {
+            store32(scores + i * 4, 1.0)
+            store32(weights + i * 4, 2.0)
+        }
+        i = i + 1
+    }
+    let streams = calloc(3, 8)
+    streams[0] = scores
+    streams[1] = weights
+    streams[2] = totals
+    let scalars = calloc(2, 4)
+    store32(scalars + 0, 5.0)   # min_score = 5.0 (matches 512 odd rows)
+    store32(scalars + 4, 3.0)   # scale = 3.0 => each active row = 10*2*3 = 60.0
+    let red = calloc(1, 4)
+    strata_simd_filter_sum(streams, scalars, red, n)
+    let simd_sum = f32_to_int(load32(red))
+    assert(simd_sum == 512 * 60)
+
+    # 7. FIPS 180-4 SHA-256 ("abc" -> ba7816bf 8f01cfea ... f20015ad) + HMAC-SHA256
+    let digest: [32]u8
+    sha256_oneshot("abc", 3, digest)
+    assert(wire_read_u32(digest, 0) == 0xba7816bf)
+    assert(wire_read_u32(digest, 4) == 0x8f01cfea)
+    assert(wire_read_u32(digest, 28) == 0xf20015ad)
+    let mac1: [32]u8
+    let mac2: [32]u8
+    hmac_sha256("secret-key", 10, "strata-challenge", 16, mac1)
+    hmac_sha256("secret-key", 10, "strata-challenge", 16, mac2)
+    assert(ct_bytes_equal(mac1, mac2, 32) == 1)
+
+    # 8. Z-Set & DBSP Bilinear Incremental Join: d(L ⋈ R)
+    let zl: ZSet = calloc(1, sizeof(ZSet))
+    let zr: ZSet = calloc(1, sizeof(ZSet))
+    let dl: ZSet = calloc(1, sizeof(ZSet))
+    let dr: ZSet = calloc(1, sizeof(ZSet))
+    let dj: ZSet = calloc(1, sizeof(ZSet))
+    zset_add(zr, 10, 100, 0, 1)    # category 10 -> parent 100
+    zset_add(zl, 1, 10, 50, 1)     # post 1 in cat 10, score 50
+    zset_add(dl, 2, 10, 75, 1)     # delta: new post 2 in cat 10, score 75
+    assert(dbsp_join_step(zl, zr, dl, dr, dj) == 1)
+    assert(dj->len == 1)
+    assert(zset_weight(dj, 2, 100, 75) == 1)
+    free(dj) free(dr) free(dl) free(zr) free(zl)
+
+    # 9. Interactive SSI MVCC: Cahill Write-Skew (G2-item) prevention!
+    let mvcc: MvccStore = calloc(1, sizeof(MvccStore))
+    mvcc_init(mvcc)
+    let t0 = mvcc_begin(mvcc)
+    assert(mvcc_write(mvcc, t0, 1, 1, 1) == 1)   # doctor 1 on-call = 1
+    assert(mvcc_write(mvcc, t0, 2, 1, 1) == 1)   # doctor 2 on-call = 1
+    assert(mvcc_commit(mvcc, t0) == 1)
+
+    let ta = mvcc_begin(mvcc)
+    let tb = mvcc_begin(mvcc)
+    assert(mvcc_read(mvcc, ta, 1, row) == 1)
+    assert(mvcc_read(mvcc, ta, 2, row) == 1)
+    assert(mvcc_read(mvcc, tb, 1, row) == 1)
+    assert(mvcc_read(mvcc, tb, 2, row) == 1)
+    assert(mvcc_write(mvcc, ta, 1, 0, 0) == 1)   # ta takes doctor 1 off-call
+    assert(mvcc_commit(mvcc, ta) == 1)           # first committer succeeds
+    assert(mvcc_write(mvcc, tb, 2, 0, 0) == 1)   # tb takes doctor 2 off-call
+    assert(mvcc_commit(mvcc, tb) == 0)           # SSI MUST ABORT Write Skew!
+    free(mvcc)
+
+    # 10. 3-Node Raft Consensus: election, quorum leader, log replication, commit_index
+    let n0: RaftNode = calloc(1, sizeof(RaftNode))
+    let n1: RaftNode = calloc(1, sizeof(RaftNode))
+    let n2: RaftNode = calloc(1, sizeof(RaftNode))
+    raft_init(n0, 0, 3)
+    raft_init(n1, 1, 3)
+    raft_init(n2, 2, 3)
+    let vreq_mem: [32]u8
+    let vreq: RaftVoteReq = vreq_mem
+    let vresp_mem: [24]u8
+    let vresp: RaftVoteResp = vresp_mem
+    raft_start_election(n0, vreq)
+    assert(raft_handle_vote_req(n1, vreq, vresp) == 1)
+    assert(raft_handle_vote_resp(n0, vresp) == 1)  # quorum 2/3 reached!
+    assert(n0->role == RAFT_LEADER)
+    let wrec: [56]u8
+    wal_encode_record(wrec, 1, 0, 42, 1, 99, 1)
+    let lidx = raft_leader_propose(n0, wrec)
+    assert(lidx == 1)
+    assert(raft_follower_append(n1, n0->current_term, 0, 0, 0, n0->current_term, wrec) == 1)
+    assert(raft_leader_ack(n0, 1, 1) == 1)
+    assert(n0->commit_index == 1)
+    free(n2) free(n1) free(n0)
+
+    # 11. Relation Catalog register + encode
+    let cat: Catalog = calloc(1, sizeof(Catalog))
+    catalog_init(cat)
+    let rel = catalog_register_rel(cat, "sessions", 8)
+    assert(rel != 0)
+    assert(catalog_add_attr(rel, "user_id", 7) == 1)
+    let cbuf: [128]u8
+    let clen = catalog_encode_rel(rel, cbuf, 128)
+    assert(clen > 15)
+    free(cat)
+
+    printf("[Strata-Lattice Full Core] ALL 11 SUITES PASS! crc=0x%08llx btree_pages=%lld wal_replayed=%lld avx2_sum=%lld\n",
+           crc, load64(chk), replayed, simd_sum)
+
+    free(red) free(scalars) free(streams)
+    free(totals) free(weights) free(scores)
+    free(rep) free(big_out) free(big_in)
+    return 0
+}

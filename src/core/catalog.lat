@@ -1,0 +1,150 @@
+# =============================================================================
+# Strata-Lattice Freestanding Relation Catalog
+#
+# Uses Lattice nested typed struct arrays (`rels: [16]CatalogRel`,
+# `attrs: [8]CatalogAttr`) — zero manual byte offsets!
+# =============================================================================
+
+import "hal.lat"
+import "wire.lat"
+
+const MAX_CATALOG_RELS  = 16
+const MAX_CATALOG_ATTRS = 8
+const MAX_NAME_LEN      = 32
+
+struct CatalogAttr {
+    id:       i64
+    name_len: i64
+    name:     [MAX_NAME_LEN]u8
+}
+
+struct CatalogRel {
+    used:       i64
+    id:         i64
+    seq_id:     i64
+    name_len:   i64
+    name:       [MAX_NAME_LEN]u8
+    attr_count: i64
+    attrs:      [MAX_CATALOG_ATTRS]CatalogAttr
+}
+
+struct Catalog {
+    next_rel_id: i64
+    next_seq_id: i64
+    rels:        [MAX_CATALOG_RELS]CatalogRel
+}
+
+fn catalog_init(c: Catalog) {
+    mem_zero(c, sizeof(Catalog))
+    c->next_rel_id = 3
+    c->next_seq_id = 3
+    return 0
+}
+
+fn catalog_name_eq(buf, blen, s, slen) {
+    if blen != slen {
+        return 0
+    }
+    return bytes_equal(buf, s, slen)
+}
+
+fn catalog_find_rel(c: Catalog, name, nlen) {
+    let i = 0
+    while i < MAX_CATALOG_RELS {
+        if c->rels[i]->used != 0 {
+            if catalog_name_eq(c->rels[i]->name, c->rels[i]->name_len, name, nlen) == 1 {
+                return c->rels[i]
+            }
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+fn catalog_register_rel(c: Catalog, name, nlen) {
+    let existing = catalog_find_rel(c, name, nlen)
+    if existing != 0 {
+        return existing
+    }
+    if nlen <= 0 || nlen > MAX_NAME_LEN {
+        return 0
+    }
+    let i = 0
+    while i < MAX_CATALOG_RELS {
+        if c->rels[i]->used == 0 {
+            let rp: CatalogRel = c->rels[i]
+            mem_zero(rp, sizeof(CatalogRel))
+            let rid = c->next_rel_id
+            let sid = c->next_seq_id
+            c->next_rel_id = rid + 1
+            c->next_seq_id = sid + 1
+            rp->used = 1
+            rp->id = rid
+            rp->seq_id = sid
+            rp->name_len = nlen
+            mem_copy(rp->name, name, nlen)
+            rp->attr_count = 0
+            return rp
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+fn catalog_add_attr(rp: CatalogRel, aname, alen) {
+    if alen <= 0 || alen > MAX_NAME_LEN {
+        return 0
+    }
+    let acnt = rp->attr_count
+    let i = 0
+    while i < acnt {
+        if catalog_name_eq(rp->attrs[i]->name, rp->attrs[i]->name_len, aname, alen) == 1 {
+            return rp->attrs[i]->id
+        }
+        i = i + 1
+    }
+    if acnt >= MAX_CATALOG_ATTRS {
+        return 0
+    }
+    let aid = acnt + 1
+    rp->attrs[acnt]->id = aid
+    rp->attrs[acnt]->name_len = alen
+    mem_copy(rp->attrs[acnt]->name, aname, alen)
+    rp->attr_count = acnt + 1
+    return aid
+}
+
+fn catalog_encode_rel(rp: CatalogRel, dst, dst_cap) {
+    let nlen = rp->name_len
+    let acnt = rp->attr_count
+    if 11 + nlen > dst_cap {
+        return 0
+    }
+    let pos = 0
+    wire_put_u32(dst, pos, rp->id)
+    pos = pos + 4
+    wire_put_u32(dst, pos, rp->seq_id)
+    pos = pos + 4
+    store8(dst + pos, nlen)
+    pos = pos + 1
+    mem_copy(dst + pos, rp->name, nlen)
+    pos = pos + nlen
+    wire_put_u16(dst, pos, acnt)
+    pos = pos + 2
+
+    let i = 0
+    while i < acnt {
+        let alen = rp->attrs[i]->name_len
+        if pos + 3 + alen > dst_cap {
+            return 0
+        }
+        wire_put_u16(dst, pos, rp->attrs[i]->id)
+        pos = pos + 2
+        store8(dst + pos, alen)
+        pos = pos + 1
+        mem_copy(dst + pos, rp->attrs[i]->name, alen)
+        pos = pos + alen
+        i = i + 1
+    }
+    return pos
+}

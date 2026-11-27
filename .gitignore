@@ -1,0 +1,14 @@
+build/
+__pycache__/
+*.pyc
+*.o
+*.elf
+*.elf64
+*.img
+*.idx
+*.wal
+*.blobs
+*.dbs
+*.stbk
+*.seg
+*.sock
