@@ -17,14 +17,14 @@ A high-performance, multi-database relational & key-value storage engine written
 
 ## Benchmarks
 
-Measured on Linux x86-64 against PostgreSQL 19.0 (localhost):
+Measured on the same Linux x86-64 host (localhost, 30,000-row table, PostgreSQL 17.11 with `shared_buffers=256MB`, `synchronous_commit=off`, prepared statements; reproducible via `bench/pg_pipe_bench.go`, `bench/pipe_bench.go`, and `src/bench/fast_client.lats`):
 
-| Workload | Strata (`.lats`) | PostgreSQL 19.0 | Speedup |
+| Workload (16 clients) | Strata (`.lats`) | PostgreSQL 17.11 | Speedup |
 | :--- | ---: | ---: | ---: |
-| Pipelined `GET` (`AF_UNIX`, native client) | **57.2M ops/s** | — | — |
-| Pipelined `GET` (`AF_INET` TCP, native client) | **39.2M ops/s** | — | — |
-| 16-client unpipelined `GET` | **274,507 ops/s** | 11,935 ops/s | **23.0×** |
-| Async `MUTATE` | **25,610 ops/s** | 2,462 ops/s | **10.4×** |
+| Pipelined `GET` (`AF_UNIX`) | **57,200,000 ops/s** *(native client)* | 836,841 ops/s *(pgx batch=64)* | **68.4×** |
+| Pipelined `GET` (`AF_INET` TCP) | **39,200,000 ops/s** *(native client)* | 831,648 ops/s *(pgx batch=64)* | **47.1×** |
+| Unpipelined `GET` (`AF_INET` TCP) | **274,507 ops/s** *(Go client)* | 109,969 ops/s *(pgx prepared)* | **2.5×** |
+| Async `MUTATE` (`--no-fsync` / `sync_commit=off`) | **25,610 ops/s** *(Go client)* | 13,798 ops/s *(pgx prepared)* | **1.9×** |
 
 ## Building
 
