@@ -110,7 +110,8 @@ def run_functional_and_crash_tests(srv_bin):
             op, pay = rpc(s, OP_VERIFY, 6)
             assert op == OP_VERIFY_DATA
             checked, corrupted, first_bad = struct.unpack(">III", pay)
-            assert checked > 5 and corrupted == 0
+            # 1 MUTATE row + 1,000 PUT_BATCH rows exist; VERIFY must cover all of them
+            assert checked >= 1001 and corrupted == 0, (checked, corrupted)
 
             # 6. SIGKILL mid-flight without checkpoint!
             s.close()
@@ -143,7 +144,7 @@ def run_functional_and_crash_tests(srv_bin):
             assert op == OP_OK
             s.close()
             proc.wait(timeout=3)
-            print(f"[E2E + SIGKILL Recovery] PASS! rows={posts} epoch={epoch} checked_pages={checked} toast=6000B")
+            print(f"[E2E + SIGKILL Recovery] PASS! rows={posts} epoch={epoch} verify_checked={checked} toast=6000B")
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -202,11 +203,13 @@ def bench_server(label, cmd, port, n_rows=20000, n_gets=10000):
 
 
 if __name__ == "__main__":
-    lat_bin = os.path.join(os.path.dirname(__file__), "..", "build", "strata-lats-server")
-    odin_bin = "/home/pavel/Projects/strata/build/strata-server"
+    repo = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+    lat_bin = os.path.join(repo, "build", "strata-lats-server")
+    # Optional Odin implementation to compare against (sibling ../strata checkout)
+    odin_bin = os.environ.get("STRATA_ODIN_BIN", os.path.join(repo, "..", "strata", "build", "strata-server"))
     run_functional_and_crash_tests(lat_bin)
 
-    print("\n[Head-to-Head Benchmark: --no-fsync, single TCP client, 20k PUT_BATCH + 10k GET + 2k MUTATE]")
+    print("\n[Head-to-Head Benchmark: --no-fsync, single TCP client, 20k PUT_BATCH + 10k GET + 1k MUTATE]")
     with tempfile.TemporaryDirectory(prefix="strata_bench_") as td:
         bench_server(
             "strata-lattice",
