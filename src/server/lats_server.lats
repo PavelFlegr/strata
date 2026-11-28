@@ -216,6 +216,13 @@
 (global SRV_SUB_QLOCKS 1024)
 (global SRV_SUB_QLEN 128)
 (global SRV_SUB_QBUF 1048576)
+; Per queued delta (parallel to SRV_SUB_QBUF, 56 bytes per delta): the shard and
+; absolute WAL record number of the row write it describes. 16 bytes x 1170 deltas
+; x 16 subscribers.
+(global SRV_SUB_QPOS 299520)
+; Per shard: absolute WAL record count known to be on disk (written by
+; shard_commit_wal). One i64 store, so readers need no shard lock.
+(global SRV_SHARD_DURABLE_RECS 128)
 (global SRV_SUB_SBUF 1048576)
 (global SRV_DIR_PATH 512)
 (global SRV_TXLOG_FD 8)
@@ -557,9 +564,19 @@
     (if (&& sync_io (!= (fdatasync (arrow sh wal_fd)) 0)) (fatal_exit "WAL fdatasync failed"))
     (set (arrow sh wal_flushed) cur_wl)
     (set (arrow sh gc_epoch) cur_wl)
+    (shard_publish_durable sh)
   )
   (pthread_mutex_unlock (arrow sh gc_lock))
   (return 1)
+)
+
+; Publishes how many of the shard's WAL records are on disk, for subscriber delta
+; gating (see sub_ready_bytes_locked). Rotation keeps the count unchanged (it
+; flushes first, and the new base equals old base + flushed records).
+(fn shard_publish_durable ((sh ShardSlot))
+  (store64 (+ SRV_SHARD_DURABLE_RECS (* (arrow sh sid) 8))
+           (+ (arrow sh wal_base_rec) (udiv (arrow sh wal_flushed) 32)))
+  (return 0)
 )
 
 ; Cuts a shard WAL file down to keep_bytes, durably, then re-extends it with zeros
@@ -1108,16 +1125,47 @@
   (return 0)
 )
 
-; Caller holds the slot's send lock. Writes all queued deltas without blocking;
-; a subscriber whose socket buffer is full is disconnected.
+(fn sub_delta_pos (slot i)
+  (return (+ SRV_SUB_QPOS (* slot (udiv SUB_QUEUE_CAP 56) 16) (* i 16))))
+
+; Caller holds the slot's queue lock. Bytes at the head of the queue whose row
+; writes are durable. Stops at the first delta that isn't, so deltas are never
+; reordered: a later durable one waits behind it.
+(fn sub_ready_bytes_locked (slot)
+  (let n (load64 (+ SRV_SUB_QLEN (* slot 8))))
+  (let ready 0)
+  (while (< ready n)
+    (let pos (sub_delta_pos slot (udiv ready 56)))
+    (let durable (load64 (+ SRV_SHARD_DURABLE_RECS (* (load64 pos) 8))))
+    (if (> (load64 (+ pos 8)) durable) (break))
+    (set ready (+ ready 56))
+  )
+  (return ready)
+)
+
+; Caller holds the slot's send lock. Writes the durable queued deltas without
+; blocking; a subscriber whose socket buffer is full is disconnected.
 (fn sub_flush_locked (slot)
   (let ql (sub_queue_lock slot))
   (pthread_mutex_lock ql)
-  (let n (load64 (+ SRV_SUB_QLEN (* slot 8))))
+  (let qlen (load64 (+ SRV_SUB_QLEN (* slot 8))))
+  (let n (sub_ready_bytes_locked slot))
   (let sfd (load64 (+ SRV_SUB_FDS (* slot 8))))
   (let stage (+ SRV_SUB_SBUF (* slot SUB_QUEUE_CAP)))
-  (if (> n 0) (memcpy stage (+ SRV_SUB_QBUF (* slot SUB_QUEUE_CAP)) n))
-  (store64 (+ SRV_SUB_QLEN (* slot 8)) 0)
+  (let qbuf (+ SRV_SUB_QBUF (* slot SUB_QUEUE_CAP)))
+  (if (> n 0)
+    (do
+      (memcpy stage qbuf n)
+      ; Keep the not-yet-durable tail queued, in order
+      (if (> qlen n)
+        (do
+          (memmove qbuf (+ qbuf n) (- qlen n))
+          (memmove (sub_delta_pos slot 0) (sub_delta_pos slot (udiv n 56)) (* (udiv (- qlen n) 56) 16))
+        )
+      )
+    )
+  )
+  (store64 (+ SRV_SUB_QLEN (* slot 8)) (- qlen n))
   (pthread_mutex_unlock ql)
   (if (|| (<= n 0) (<= sfd 0)) (return 0))
   ; The fd can't be closed meanwhile: the connection unregisters under the send lock
@@ -1137,10 +1185,11 @@
   (return 0)
 )
 
+; Queued deltas that are ready to send (their row writes are durable).
 (fn sub_queue_pending (slot)
   (let ql (sub_queue_lock slot))
   (pthread_mutex_lock ql)
-  (let n (load64 (+ SRV_SUB_QLEN (* slot 8))))
+  (let n (sub_ready_bytes_locked slot))
   (pthread_mutex_unlock ql)
   (return n)
 )
@@ -1158,8 +1207,9 @@
   (return 0)
 )
 
-; Queues a 56-byte delta for every subscriber of db_id (flush_subscribers sends it).
-(fn queue_delta (db_id raw_id k1 k2 weight)
+; Queues a 56-byte delta for every subscriber of db_id (flush_subscribers sends it
+; once WAL record wal_rec of shard sid is durable).
+(fn queue_delta (db_id raw_id k1 k2 weight sid wal_rec)
   (if (<= (load64 SRV_SUB_COUNT) 0) (return 0))
   (let dframe (array 56 u8))
   (wire_write_header dframe OP_DELTA 0 44)
@@ -1181,6 +1231,9 @@
           (sub_disconnect_locked si)
           (do
             (memcpy (+ SRV_SUB_QBUF (* si SUB_QUEUE_CAP) qn) dframe 56)
+            (let pos (sub_delta_pos si (udiv qn 56)))
+            (store64 pos sid)
+            (store64 (+ pos 8) wal_rec)
             (store64 (+ SRV_SUB_QLEN (* si 8)) (+ qn 56))
           )
         )
@@ -1211,6 +1264,9 @@
 ; there was no row (stored k1 is never negative), is_delete means there is none now.
 ; Every applied write bumps the epoch; subscribers get a -1 retracting the old row
 ; and a +1 for the new one, so a no-op delete or an identical rewrite sends nothing.
+; The write's WAL record was just appended, so the shard's current record count is
+; the position that must be durable before subscribers may see the change (a crash
+; could otherwise lose a write a subscriber already acted on).
 (fn record_row_change (key old_k1 old_k2 is_delete new_k1 new_k2)
   (let had_row (!= old_k1 -1))
   (if (&& is_delete (! had_row)) (return 0))
@@ -1218,8 +1274,11 @@
   (if (&& had_row (! is_delete) (== old_k1 new_k1) (== old_k2 new_k2)) (return 0))
   (let db_id (key_db_id key))
   (let raw_id (unscope_key key))
-  (if had_row (queue_delta db_id raw_id old_k1 old_k2 -1))
-  (if (! is_delete) (queue_delta db_id raw_id new_k1 new_k2 1))
+  (let sid (shard_for_key key))
+  (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) sid))
+  (let wal_rec (+ (arrow sh wal_base_rec) (udiv (arrow (arrow sh idx) wal_len) 32)))
+  (if had_row (queue_delta db_id raw_id old_k1 old_k2 -1 sid wal_rec))
+  (if (! is_delete) (queue_delta db_id raw_id new_k1 new_k2 1 sid wal_rec))
   (return 0)
 )
 
@@ -1315,7 +1374,9 @@
 ; META_RWLOCK (wrlock). Applies the blob/TTL side effects in memory and appends
 ; their log records, coupled to this row write's WAL position. Returns -code (see
 ; blob_replace) if the blob couldn't be stored (nothing changed), 1 if records were
-; appended (caller must meta_sync before phase 2), else 0.
+; appended, else 0. The appended records need no sync here: shard_commit_wal runs
+; meta_sync before it writes this row's WAL record, and the row only reaches disk
+; through that WAL record (the .idx file is a checkpoint written after a WAL flush).
 (fn mutate_side_effects ((m MutateReq) (sh ShardSlot))
   (let id (arrow m id))
   (let is_delete (== (arrow m kind) MUT_DELETE))
@@ -1396,7 +1457,6 @@
       (let se (mutate_side_effects m sh))
       (pthread_rwlock_unlock META_RWLOCK)
       (if (< se 0) (return (- 0 se)))
-      (if (> se 0) (meta_sync))
     )
   )
   (mutate_row m sh)
@@ -1448,8 +1508,7 @@
   (pthread_rwlock_wrlock META_RWLOCK)
   (let exp (ttl_hash_lookup TTL_IDX id))
   (let expired (&& (> exp 0) (>= (now_ms) exp)))
-  (let se 0)
-  (if expired (set se (mutate_side_effects m sh)))
+  (if expired (mutate_side_effects m sh))
   (pthread_rwlock_unlock META_RWLOCK)
   (if (! expired)
     (do
@@ -1457,7 +1516,6 @@
       (return 0)
     )
   )
-  (if (> se 0) (meta_sync))
   (mutate_row m sh)
   (let tw (arrow (arrow sh idx) wal_len))
   (pthread_rwlock_unlock (arrow sh rwlock))
@@ -4303,6 +4361,7 @@
         (set (arrow (arrow sh idx) wal_len) valid_bytes)
         (set (arrow sh wal_flushed) valid_bytes)
         (set (arrow sh gc_epoch) valid_bytes)
+        (shard_publish_durable sh)
         (set (arrow sh pitr_archived) 0)
         (set total_replayed (+ total_replayed rep_s))
       )
