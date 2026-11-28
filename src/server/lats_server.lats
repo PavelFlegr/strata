@@ -1803,7 +1803,6 @@
         (if (== (load64 (arrow sh seq)) s1) (break))
       )
       (if (== k1 -1) (return (wire_build_err rep req_id 404)))
-      (if (== k2 -1) (set k2 0))
       (let blen 0)
       (if (> (arrow BLOBS_IDX len) 0)
         (do
@@ -2657,7 +2656,6 @@
           (pthread_rwlock_unlock (arrow sh rwlock))
           (mvcc_set_read_image SRV_MVCC tid key (!= sk1 -1) sk1 sk2)
           (if (== sk1 -1) (return (wire_build_err rep req_id 404)))
-          (if (== sk2 -1) (set sk2 0))
           (set (arrow row k0) key)
           (set (arrow row k1) sk1)
           (set (arrow row k2) sk2)
@@ -2847,7 +2845,6 @@
             (let out (+ tx tx_len))
             (if (!= k1 -1)
               (do
-                (if (== k2 -1) (set k2 0))
                 (store32 (+ out 0) 0x83015453)
                 (store32 (+ out 4) raw_rid)
                 (store32 (+ out 8) 0x1A000000)
@@ -3231,7 +3228,6 @@
           (let out (+ tx tx_len))
           (if (!= k1 -1)
             (do
-              (if (== k2 -1) (set k2 0))
               (store32 (+ out 0) 0x83015453)
               (store32 (+ out 4) raw_rid)
               (store32 (+ out 8) 0x1A000000)

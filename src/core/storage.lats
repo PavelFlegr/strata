@@ -90,6 +90,8 @@
   (return (load64 (+ vals (* slot 8))))
 )
 
+; -1 means "missing" but is also a legal stored aux (k2) value, so callers learn
+; existence from hash_lookup first and must return this result unchanged.
 (fn hash_lookup_aux (st key)
   (let slot (hash_lookup_slot st key))
   (if (< slot 0) (return -1))
