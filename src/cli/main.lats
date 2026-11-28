@@ -87,6 +87,23 @@
   (return 0)
 )
 
+; STATS payload: [epoch][posts][posts] then, in cluster mode, [role][term][leader id]
+; [commit index][applied index] (role 1 follower, 2 candidate, 3 leader; 0 standalone).
+(fn print_stats (pay)
+  (let role (wire_read_i64 pay 24))
+  (let name "standalone")
+  (if (== role 1) (set name "follower"))
+  (if (== role 2) (set name "candidate"))
+  (if (== role 3) (set name "leader"))
+  (printf "STATS epoch=%lld posts=%lld role=%s" (wire_read_i64 pay 0) (wire_read_i64 pay 8) name 0)
+  (if (!= role 0)
+    (printf " term=%lld leader=%lld commit=%lld applied=%lld" (wire_read_i64 pay 32) (wire_read_i64 pay 40)
+            (wire_read_i64 pay 48) (wire_read_i64 pay 56))
+  )
+  (printf "\n" 0 0 0 0)
+  (return 0)
+)
+
 (fn main (argc argv)
   (let port 7430)
   (let secret 0)
@@ -163,7 +180,7 @@
   (if (== rop OP_OK)
     (printf "OK epoch=%lld rows=%lld\n" (wire_read_i64 pay 0) (wire_read_u32 pay 8) 0 0)
     (if (== rop OP_STATS_DATA)
-      (printf "STATS epoch=%lld posts=%lld\n" (wire_read_i64 pay 0) (wire_read_i64 pay 8) 0 0)
+      (print_stats pay)
       (if (== rop OP_VERIFY_DATA)
         (printf "VERIFY checked=%lld corrupted=%lld\n" (wire_read_u32 pay 0) (wire_read_u32 pay 4) 0 0)
         (if (== rop OP_VIEW_LIST)
