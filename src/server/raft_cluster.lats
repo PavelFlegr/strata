@@ -31,8 +31,8 @@
 ; RAFT_MTX guards SRV_RAFT and the log index and is never held while taking
 ; META_MTX, a shard lock or SNAP_MTX.
 
-(extern connect (fd addr addrlen))
-(extern execv (path argv))
+(extern connect (fd addr addrlen) -> i32)
+(extern execv (path argv) -> i32)
 
 (const CLOCK_MONOTONIC 1)
 

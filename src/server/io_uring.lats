@@ -2,7 +2,7 @@
 
 (extern syscall (num a1 a2 a3 a4 a5 a6))
 (extern mmap (addr length prot flags fd offset))
-(extern close (fd))
+(extern close (fd) -> i32)
 (extern memset (p v n))
 
 (const URING_PROT_RW 3)

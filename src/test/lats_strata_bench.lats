@@ -5,7 +5,7 @@
 (extern calloc (n sz))
 (extern free (p))
 (extern memset (p v n))
-(extern clock_gettime (clk_id ts))
+(extern clock_gettime (clk_id ts) -> i32)
 (extern printf (fmt a b c d))
 
 (const CLOCK_MONOTONIC 1)
