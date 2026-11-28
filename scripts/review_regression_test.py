@@ -27,6 +27,7 @@ OP_USE_DB = 0x0C
 OP_DEFINE_VIEW = 0x10
 OP_MUTATE = 0x11
 OP_GET = 0x12
+OP_EVAL_PLAN = 0x16
 OP_READ_VIEW = 0x17
 OP_TX_BATCH = 0x18
 OP_DROP_VIEW = 0x19
@@ -41,6 +42,7 @@ OP_PUT_BATCH = 0x29
 OP_OK = 0x80
 OP_ERR = 0x81
 OP_ROW_DATA = 0x83
+OP_QUERY_RESULT = 0x85
 OP_VIEW_ROWS = 0x86
 OP_REPL_BATCH = 0x8A
 OP_TX_ID = 0x8C
@@ -484,6 +486,144 @@ def test_udp_healthz_rbac_shutdown(td):
     print("  [PASS] UDP read-only, /healthz routing, --user RBAC, SHUTDOWN exits (TCP + io_uring)")
 
 
+def scan_rows(pay):
+    # EVAL_PLAN / READ_VIEW payload: [epoch i64][count u16] then (k0, k1, k2) i64 rows
+    cnt = struct.unpack(">H", pay[8:10])[0]
+    return [struct.unpack(">qqq", pay[10 + 24 * i:34 + 24 * i]) for i in range(cnt)]
+
+
+def test_k2_minus_one_round_trips(td):
+    port = 17471
+    for mode in ((), ("--uring",)):
+        p = start_srv(port, os.path.join(td, f"k2neg{len(mode)}.img"), extra=mode)
+        c = Conn(port)
+        # No blobs or TTLs exist yet, so this GET takes the connection's fast path
+        assert c.rpc(OP_MUTATE, mutate_pay(50, 1, -1))[0] == OP_OK
+        assert get_row(c, 50)[:2] == (1, -1), f"fast GET rewrote a stored k2=-1 ({mode})"
+        t = tx_begin(c)
+        op, pay = c.rpc(OP_TX_READ, struct.pack(">qq", t, 50))
+        assert op == OP_ROW_DATA and struct.unpack(">qq", pay[8:24]) == (1, -1), "TX_READ rewrote k2=-1"
+        assert c.rpc(OP_TX_WRITE, struct.pack(">qqqq", t, 51, 2, 0))[0] == OP_OK
+        assert c.rpc(OP_TX_COMMIT, struct.pack(">q", t))[0] == OP_OK
+        # With a blob present GET takes the general path
+        assert c.rpc(OP_MUTATE, mutate_pay(52, 1, blob=b"b"))[0] == OP_OK
+        assert get_row(c, 50)[:2] == (1, -1), "GET rewrote a stored k2=-1"
+        c.close()
+        kill(p)
+    print("  [PASS] A stored k2 of -1 is returned as -1 by every GET path and TX_READ")
+
+
+def test_expired_keys_absent_everywhere(td):
+    port = 17472
+    p = start_srv(port, os.path.join(td, "ttl.img"))
+    c = Conn(port)
+    assert c.rpc(OP_MUTATE, mutate_pay(60, 1))[0] == OP_OK
+    assert c.rpc(OP_MUTATE, mutate_pay(61, 1))[0] == OP_OK
+    assert c.rpc(OP_SET_TTL, struct.pack(">Iqq", 0, 60, 200))[0] == OP_OK
+    assert c.rpc(OP_DEFINE_VIEW, name_pay(b"All") + struct.pack(">BBq", 0, 0, 0))[0] == OP_OK
+    time.sleep(0.4)
+    # Scans first: they hide expired keys without deleting them
+    op, pay = c.rpc(OP_EVAL_PLAN, b"\0" * 8)
+    assert op == OP_QUERY_RESULT and [r[0] for r in scan_rows(pay)] == [61], "EVAL_PLAN returned an expired key"
+    op, pay = c.rpc(OP_READ_VIEW, name_pay(b"All"))
+    assert op == OP_VIEW_ROWS and [r[0] for r in scan_rows(pay)] == [61], "READ_VIEW returned an expired key"
+    t = tx_begin(c)
+    op, pay = c.rpc(OP_TX_READ, struct.pack(">qq", t, 60))
+    assert op == OP_ERR and err_code(pay) == 404, "TX_READ returned an expired key"
+    # The TX saw the key absent and it is: commit must not report a conflict
+    assert c.rpc(OP_TX_WRITE, struct.pack(">qqqq", t, 60, 5, 0))[0] == OP_OK
+    assert c.rpc(OP_TX_COMMIT, struct.pack(">q", t))[0] == OP_OK
+    assert get_row(c, 60)[0] == 5
+
+    op, pay = c.rpc(OP_SET_TTL, struct.pack(">Iqq", 0, 62, 1000))
+    assert op == OP_ERR and err_code(pay) == 404, "SET_TTL created a TTL for a missing key"
+    op, pay = c.rpc(OP_SET_TTL, struct.pack(">Iqq", 0, 62, 0))
+    assert op == OP_ERR and err_code(pay) == 404
+    assert c.rpc(OP_SET_TTL, struct.pack(">Iqq", 0, 61, 0))[0] == OP_OK
+    c.close()
+    kill(p)
+    print("  [PASS] Expired keys are absent for TX_READ/EVAL_PLAN/READ_VIEW; SET_TTL on a missing key is 404")
+
+
+def test_distinct_write_error_codes(td):
+    port = 17473
+    p = start_srv(port, os.path.join(td, "codes.img"))
+    c = Conn(port)
+    # Blob arena is 32 MiB: ~512 distinct 64 KiB blobs fill it
+    blob = b"z" * 65000
+    code = None
+    for i in range(600):
+        op, pay = c.rpc(OP_MUTATE, mutate_pay(10000 + i, 1, blob=blob))
+        if op == OP_ERR:
+            code = err_code(pay)
+            break
+    assert code == 507, f"full blob arena reported {code}, want 507"
+    op, pay = c.rpc(OP_MUTATE, mutate_pay(-1, 1))
+    assert op == OP_ERR and err_code(pay) == 409
+
+    # Two open TXs with 256 writes each use all 512 MVCC version slots
+    tids = [tx_begin(c) for _ in range(3)]
+    for n, t in enumerate(tids[:2]):
+        for k in range(256):
+            assert c.rpc(OP_TX_WRITE, struct.pack(">qqqq", t, 20000 + n * 256 + k, 1, 0))[0] == OP_OK
+    op, pay = c.rpc(OP_TX_WRITE, struct.pack(">qqqq", tids[2], 30000, 1, 0))
+    assert op == OP_ERR and err_code(pay) == 503, f"out of MVCC version slots reported {err_code(pay)}, want 503"
+    c.close()
+    kill(p)
+    print("  [PASS] MUTATE reports a full blob arena as 507; TX_WRITE out of version slots as 503")
+
+
+def test_get_row_blob_consistent(td):
+    # Needs real fsyncs: they widen the gap between a MUTATE's blob and row phases
+    port = 17474
+    p = subprocess.Popen([SRV_BIN, "--port", str(port), "--data", os.path.join(td, "pair.img")],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(100):
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=1).close()
+            break
+        except OSError:
+            time.sleep(0.05)
+    w = Conn(port)
+    assert w.rpc(OP_MUTATE, mutate_pay(90, 0, blob=b"v0"))[0] == OP_OK
+    done = threading.Event()
+    mixed = []
+
+    def reader():
+        r = Conn(port)
+        while not done.is_set():
+            k1, _, b = get_row(r, 90)
+            if b != b"v%d" % k1:
+                mixed.append((k1, b))
+        r.close()
+
+    th = threading.Thread(target=reader)
+    th.start()
+    for i in range(1, 150):
+        assert w.rpc(OP_MUTATE, mutate_pay(90, i, blob=b"v%d" % i))[0] == OP_OK
+    done.set()
+    th.join()
+    w.close()
+    kill(p)
+    assert not mixed, f"GET returned a row with another write's blob: {mixed[:3]}"
+    print("  [PASS] GET never pairs a row with another write's blob")
+
+
+def test_repl_pull_huge_position(td):
+    port = 17475
+    p = start_srv(port, os.path.join(td, "replhuge.img"))
+    c = Conn(port)
+    assert c.rpc(OP_MUTATE, mutate_pay(16, 1))[0] == OP_OK
+    # (from_ep * 32) wraps to 32, 0 and -32 bytes for these positions
+    for from_ep in (2 ** 59 + 1, 2 ** 62, 2 ** 63 - 1):
+        op, pay = repl_pull(c, from_ep, 0)
+        assert op == OP_ERR and err_code(pay) == 416, f"REPL_PULL from {from_ep} answered {op:#x}"
+    assert c.rpc(OP_PING)[0] == OP_OK
+    c.close()
+    kill(p)
+    print("  [PASS] REPL_PULL rejects positions whose byte offset would overflow")
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="strata_review_") as td:
         port = 17461
@@ -517,6 +657,11 @@ def main():
         test_legacy_meta_logs_migrate(td)
         test_txlog_recovery(td)
         test_udp_healthz_rbac_shutdown(td)
+        test_k2_minus_one_round_trips(td)
+        test_expired_keys_absent_everywhere(td)
+        test_distinct_write_error_codes(td)
+        test_get_row_blob_consistent(td)
+        test_repl_pull_huge_position(td)
     print("ALL REVIEW REGRESSION TESTS PASSED!")
 
 
