@@ -1,19 +1,33 @@
 ; Strata Freestanding Raft Consensus State Machine
 ;
-; Limitations: the log is a fixed MAX_RAFT_LOG-entry in-memory array with no
-; snapshotting or log compaction, so raft_leader_propose fails once it is full.
-; Only current_term/voted_for are made durable (by the server, see
-; raft_persist_hard_state in lats_server.lats); the log itself is not persisted.
+; Pure decision logic: elections, the log index/term bookkeeping, follower append
+; checks, leader acks/commit and compaction. No I/O, threads or allocation happen
+; here (the core must stay freestanding), so the server (src/server/raft_cluster.lats)
+; owns everything around it:
+;   - the entry payloads and their durable log file (<data>.raftlog). The core only
+;     tracks each entry's term, in a caller-provided i64 array (terms/terms_cap)
+;     that the server grows as the log grows;
+;   - persisting current_term/voted_for (<data>.raft) before replying, and fsyncing
+;     appended entries before acking them or counting the leader's own copy;
+;   - networking, timers, applying committed entries, snapshots.
+;
+; Log layout: entries snap_index+1 .. last_index are retained; terms[k] is the term of
+; entry snap_index+1+k. Entries up to snap_index were compacted into a snapshot whose
+; last entry had term snap_term. Index 0 is the empty log (term 0).
 
 (import "hal.lats")
 (import "wire.lats")
 
 (const MAX_RAFT_PEERS 5)
-(const MAX_RAFT_LOG 128)
-(const RAFT_ENT_SIZE 64)
 (const RAFT_FOLLOWER 0)
 (const RAFT_CANDIDATE 1)
 (const RAFT_LEADER 2)
+
+; raft_follower_entry_action results
+(const RAFT_ENTRY_INVALID -1)
+(const RAFT_ENTRY_SKIP 0)
+(const RAFT_ENTRY_APPEND 1)
+(const RAFT_ENTRY_CONFLICT 2)
 
 (struct RaftVoteReq
   (term i64)
@@ -35,18 +49,23 @@
   (current_term i64)
   (voted_for i64)
   (votes_mask i64)
-  (log_len i64)
+  ; Leader of current_term as far as this node knows, -1 if unknown
+  (leader_id i64)
+  (snap_index i64)
+  (snap_term i64)
+  (last_index i64)
   (commit_index i64)
   (last_applied i64)
+  (terms ptr)
+  (terms_cap i64)
   (next_index (array 40 u8))
   (match_index (array 40 u8))
-  (log (array 8192 u8))
 )
 
 ; Returns 0, or -1 if cluster_size/id are out of range. next_index/match_index hold
 ; MAX_RAFT_PEERS 8-byte slots indexed by node id (and votes_mask is a bitmask of
-; ids), so an id outside [0, cluster_size) would write past them into the log.
-(fn raft_init ((n RaftNode) id cluster_size)
+; ids), so an id outside [0, cluster_size) would write past them.
+(fn raft_init ((n RaftNode) id cluster_size terms terms_cap)
   (if (|| (< cluster_size 1) (> cluster_size MAX_RAFT_PEERS)) (return -1))
   (if (|| (< id 0) (>= id cluster_size)) (return -1))
   (set (arrow n id) id)
@@ -55,18 +74,41 @@
   (set (arrow n current_term) 0)
   (set (arrow n voted_for) -1)
   (set (arrow n votes_mask) 0)
-  (set (arrow n log_len) 0)
+  (set (arrow n leader_id) -1)
+  (set (arrow n snap_index) 0)
+  (set (arrow n snap_term) 0)
+  (set (arrow n last_index) 0)
   (set (arrow n commit_index) 0)
   (set (arrow n last_applied) 0)
+  (set (arrow n terms) terms)
+  (set (arrow n terms_cap) terms_cap)
   (mem_zero (arrow n next_index) 40)
   (mem_zero (arrow n match_index) 40)
-  (mem_zero (arrow n log) (* MAX_RAFT_LOG RAFT_ENT_SIZE))
   (return 0)
 )
 
+; Number of retained (not compacted) entries.
+(fn raft_log_count ((n RaftNode))
+  (return (- (arrow n last_index) (arrow n snap_index)))
+)
+
+; Switches to a larger term array. The caller has copied the raft_log_count terms.
+(fn raft_set_term_buffer ((n RaftNode) terms terms_cap)
+  (set (arrow n terms) terms)
+  (set (arrow n terms_cap) terms_cap)
+  (return 0)
+)
+
+; Term of entry idx, or -1 if it is compacted away (below snap_index) or beyond the log.
+(fn raft_entry_term ((n RaftNode) idx)
+  (if (== idx 0) (return 0))
+  (if (== idx (arrow n snap_index)) (return (arrow n snap_term)))
+  (if (|| (< idx (arrow n snap_index)) (> idx (arrow n last_index))) (return -1))
+  (return (load64 (+ (arrow n terms) (* (- idx (arrow n snap_index) 1) 8))))
+)
+
 (fn raft_last_log_term ((n RaftNode))
-  (if (== (arrow n log_len) 0) (return 0))
-  (return (load64 (+ (arrow n log) (* (arrow n log_len) RAFT_ENT_SIZE))))
+  (return (raft_entry_term n (arrow n last_index)))
 )
 
 (fn raft_quorum ((n RaftNode))
@@ -90,20 +132,35 @@
       (set (arrow n role) RAFT_FOLLOWER)
       (set (arrow n voted_for) -1)
       (set (arrow n votes_mask) 0)
+      (set (arrow n leader_id) -1)
     )
   )
   (return 0)
 )
 
+; A leader that lost contact with a quorum stops serving (no term change), so clients
+; are redirected instead of waiting on writes that cannot commit.
+(fn raft_abdicate ((n RaftNode))
+  (if (== (arrow n role) RAFT_LEADER)
+    (do
+      (set (arrow n role) RAFT_FOLLOWER)
+      (set (arrow n leader_id) -1)
+    )
+  )
+  (return 0)
+)
+
+; match_index starts at 0 for every node, the leader included: the server counts the
+; leader's own entries (raft_leader_ack with its own id) only once they are fsynced.
 (fn raft_become_leader ((n RaftNode))
   (set (arrow n role) RAFT_LEADER)
+  (set (arrow n leader_id) (arrow n id))
   (let i 0)
   (while (< i MAX_RAFT_PEERS)
-    (store64 (+ (arrow n next_index) (* i 8)) (+ (arrow n log_len) 1))
+    (store64 (+ (arrow n next_index) (* i 8)) (+ (arrow n last_index) 1))
     (store64 (+ (arrow n match_index) (* i 8)) 0)
     (set i (+ i 1))
   )
-  (store64 (+ (arrow n match_index) (* (arrow n id) 8)) (arrow n log_len))
   (return 0)
 )
 
@@ -113,10 +170,11 @@
   (set (arrow n current_term) (+ (arrow n current_term) 1))
   (set (arrow n role) RAFT_CANDIDATE)
   (set (arrow n voted_for) (arrow n id))
+  (set (arrow n leader_id) -1)
   (set (arrow n votes_mask) (<< 1 (arrow n id)))
   (set (arrow out_req term) (arrow n current_term))
   (set (arrow out_req candidate_id) (arrow n id))
-  (set (arrow out_req last_log_index) (arrow n log_len))
+  (set (arrow out_req last_log_index) (arrow n last_index))
   (set (arrow out_req last_log_term) (raft_last_log_term n))
   (if (>= (raft_popcount (arrow n votes_mask)) (raft_quorum n))
     (do
@@ -128,11 +186,11 @@
 )
 
 (fn raft_handle_vote_req ((n RaftNode) (req RaftVoteReq) (out_resp RaftVoteResp))
+  (set (arrow out_resp voter_id) (arrow n id))
+  (set (arrow out_resp vote_granted) 0)
   (if (< (arrow req term) (arrow n current_term))
     (do
       (set (arrow out_resp term) (arrow n current_term))
-      (set (arrow out_resp voter_id) (arrow n id))
-      (set (arrow out_resp vote_granted) 0)
       (return 0)
     )
   )
@@ -143,20 +201,16 @@
   ; A vote for an id outside the cluster would be persisted as voted_for and could
   ; never be matched by a real candidate's retry.
   (let valid_candidate (&& (>= (arrow req candidate_id) 0) (< (arrow req candidate_id) (arrow n cluster_size))))
-  (let up_to_date (|| (> (arrow req last_log_term) my_term) (&& (== (arrow req last_log_term) my_term) (>= (arrow req last_log_index) (arrow n log_len)))))
+  (let up_to_date (|| (> (arrow req last_log_term) my_term) (&& (== (arrow req last_log_term) my_term) (>= (arrow req last_log_index) (arrow n last_index)))))
   (let can_vote (&& valid_candidate (|| (== (arrow n voted_for) -1) (== (arrow n voted_for) (arrow req candidate_id))) up_to_date))
+  (set (arrow out_resp term) (arrow n current_term))
   (if can_vote
     (do
       (set (arrow n voted_for) (arrow req candidate_id))
-      (set (arrow out_resp term) (arrow n current_term))
-      (set (arrow out_resp voter_id) (arrow n id))
       (set (arrow out_resp vote_granted) 1)
       (return 1)
     )
   )
-  (set (arrow out_resp term) (arrow n current_term))
-  (set (arrow out_resp voter_id) (arrow n id))
-  (set (arrow out_resp vote_granted) 0)
   (return 0)
 )
 
@@ -186,76 +240,82 @@
   (return 0)
 )
 
-(fn raft_leader_propose ((n RaftNode) wal_rec_ptr)
-  (if (|| (!= (arrow n role) RAFT_LEADER) (>= (+ (arrow n log_len) 1) MAX_RAFT_LOG))
-    (return 0)
-  )
-  (let idx (+ (arrow n log_len) 1))
-  (let dst (+ (arrow n log) (* idx RAFT_ENT_SIZE)))
-  (store64 dst (arrow n current_term))
-  (mem_copy (+ dst 8) wal_rec_ptr WAL_REC_SIZE)
-  (set (arrow n log_len) idx)
-  (store64 (+ (arrow n match_index) (* (arrow n id) 8)) idx)
-  (return idx)
+; Appends one entry of the given term to the index. Returns its index, or 0 if the
+; term array is full (the server grows it before appending, so that is a bug).
+(fn raft_append_term ((n RaftNode) term)
+  (let k (raft_log_count n))
+  (if (>= k (arrow n terms_cap)) (return 0))
+  (store64 (+ (arrow n terms) (* k 8)) term)
+  (set (arrow n last_index) (+ (arrow n last_index) 1))
+  (return (arrow n last_index))
 )
 
-; Handles an AppendEntries carrying zero entries (wal_rec_ptr == 0, a heartbeat)
-; or one entry. Returns -1 if rejected, otherwise the last log index this request
-; verified matches the leader (prev_idx + number of entries). That, not log_len,
-; is what the follower may report as its match index: entries past it were never
-; checked against the leader and may belong to a stale term.
-(fn raft_follower_append ((n RaftNode) term prev_idx prev_term leader_commit entry_term wal_rec_ptr)
-  (if (< term (arrow n current_term)) (return -1))
+; Leader: reserves the next index for a new entry in the current term. Returns the
+; index, or 0 if not leader or out of room.
+(fn raft_leader_propose ((n RaftNode))
+  (if (!= (arrow n role) RAFT_LEADER) (return 0))
+  (return (raft_append_term n (arrow n current_term)))
+)
+
+; First half of a follower's AppendEntries: term and prev-entry checks (Raft §5.1,
+; §5.3). Returns 1 if the leader's log matches ours up to prev_idx, else 0. A valid
+; leader for our term also reverts a candidate (or stale leader) to follower.
+; Entries at or below snap_index are committed, and committed entries are identical
+; on every node, so a prev_idx inside our snapshot always matches.
+(fn raft_follower_begin_append ((n RaftNode) term leader_id prev_idx prev_term)
+  (if (< term (arrow n current_term)) (return 0))
   (if (> term (arrow n current_term)) (raft_step_down n term))
-  ; Raft §5.2: a candidate (or stale leader) that sees a valid leader for its own
-  ; term reverts to follower; raft_step_down only acts on a strictly newer term.
   (if (!= (arrow n role) RAFT_FOLLOWER)
     (do
       (set (arrow n role) RAFT_FOLLOWER)
       (set (arrow n votes_mask) 0)
     )
   )
-  (if (|| (< prev_idx 0) (> prev_idx (arrow n log_len))) (return -1))
-  (if (> prev_idx 0)
-    (do
-      (let have_term (load64 (+ (arrow n log) (* prev_idx RAFT_ENT_SIZE))))
-      (if (!= have_term prev_term) (return -1))
-    )
-  )
-  (let last_new_idx prev_idx)
-  (if (!= wal_rec_ptr 0)
-    (do
-      (let idx (+ prev_idx 1))
-      (if (>= idx MAX_RAFT_LOG) (return -1))
-      (let dst (+ (arrow n log) (* idx RAFT_ENT_SIZE)))
-      ; Raft §5.3: a new entry is appended; an existing entry that conflicts (same
-      ; index, different term) is replaced and the whole suffix after it deleted
-      ; (log_len = idx). A matching entry is kept along with its suffix, so a
-      ; delayed older append can't truncate entries a newer one already added.
-      (if (|| (> idx (arrow n log_len)) (!= (load64 dst) entry_term))
-        (do
-          (store64 dst entry_term)
-          (mem_copy (+ dst 8) wal_rec_ptr WAL_REC_SIZE)
-          (set (arrow n log_len) idx)
-        )
-      )
-      (set last_new_idx idx)
-    )
-  )
-  (if (> leader_commit (arrow n commit_index))
-    (do
-      (let new_ci last_new_idx)
-      (if (< leader_commit new_ci) (set new_ci leader_commit))
-      (if (> new_ci (arrow n commit_index))
-        (set (arrow n commit_index) new_ci)
-      )
-    )
-  )
-  (return last_new_idx)
+  (if (&& (>= leader_id 0) (< leader_id (arrow n cluster_size))) (set (arrow n leader_id) leader_id))
+  (if (|| (< prev_idx 0) (> prev_idx (arrow n last_index))) (return 0))
+  (if (<= prev_idx (arrow n snap_index)) (return 1))
+  (if (!= (raft_entry_term n prev_idx) prev_term) (return 0))
+  (return 1)
+)
+
+; What a follower must do with the leader's entry idx of term entry_term (§5.3):
+; SKIP an entry it already has (same term) or that is compacted (committed), APPEND
+; the next new entry, or on CONFLICT (same index, different term) delete it and its
+; whole suffix (raft_truncate_suffix) and then append. Keeping a matching entry with
+; its suffix means a delayed older append can't truncate newer entries. INVALID: a
+; gap, or a conflict on a committed entry, which a correct leader never sends.
+(fn raft_follower_entry_action ((n RaftNode) idx entry_term)
+  (if (<= idx (arrow n snap_index)) (return RAFT_ENTRY_SKIP))
+  (if (== idx (+ (arrow n last_index) 1)) (return RAFT_ENTRY_APPEND))
+  (if (> idx (arrow n last_index)) (return RAFT_ENTRY_INVALID))
+  (if (== (raft_entry_term n idx) entry_term) (return RAFT_ENTRY_SKIP))
+  (if (<= idx (arrow n commit_index)) (return RAFT_ENTRY_INVALID))
+  (return RAFT_ENTRY_CONFLICT)
+)
+
+; Drops entries idx..last_index. Returns 0 (and changes nothing) if that would drop
+; a committed or compacted entry.
+(fn raft_truncate_suffix ((n RaftNode) idx)
+  (if (|| (<= idx (arrow n commit_index)) (<= idx (arrow n snap_index))) (return 0))
+  (if (> idx (arrow n last_index)) (return 1))
+  (set (arrow n last_index) (- idx 1))
+  (return 1)
+)
+
+; Advances the commit index from the leader's, but never past verified_idx, the last
+; index this append proved matches the leader (entries past it may be stale).
+(fn raft_follower_commit ((n RaftNode) leader_commit verified_idx)
+  (let new_ci leader_commit)
+  (if (> new_ci verified_idx) (set new_ci verified_idx))
+  (if (> new_ci (arrow n last_index)) (set new_ci (arrow n last_index)))
+  (if (> new_ci (arrow n commit_index)) (set (arrow n commit_index) new_ci))
+  (return (arrow n commit_index))
 )
 
 ; resp_term is the term the follower acked in. A delayed ack from an earlier term
 ; must not advance match_index (that follower may since have truncated the entry).
+; Returns 1 if the commit index advanced. Only entries of the current term are
+; committed by counting replicas (§5.4.2); earlier ones commit with them.
 (fn raft_leader_ack ((n RaftNode) resp_term follower_id match_idx)
   (if (> resp_term (arrow n current_term))
     (do
@@ -267,29 +327,25 @@
   (if (|| (!= (arrow n role) RAFT_LEADER) (< follower_id 0) (>= follower_id (arrow n cluster_size)))
     (return 0)
   )
-  (if (|| (< match_idx 0) (> match_idx (arrow n log_len))) (return 0))
+  (if (|| (< match_idx 0) (> match_idx (arrow n last_index))) (return 0))
   (if (> match_idx (load64 (+ (arrow n match_index) (* follower_id 8))))
-    (do
-      (store64 (+ (arrow n match_index) (* follower_id 8)) match_idx)
-      (store64 (+ (arrow n next_index) (* follower_id 8)) (+ match_idx 1))
-    )
+    (store64 (+ (arrow n match_index) (* follower_id 8)) match_idx)
   )
-  (let cand (arrow n log_len))
+  (let next_slot (+ (arrow n next_index) (* follower_id 8)))
+  (if (<= (load64 next_slot) match_idx) (store64 next_slot (+ match_idx 1)))
+  (let cand (arrow n last_index))
   (while (> cand (arrow n commit_index))
-    (if (== (load64 (+ (arrow n log) (* cand RAFT_ENT_SIZE))) (arrow n current_term))
+    (if (!= (raft_entry_term n cand) (arrow n current_term)) (break))
+    (let cnt 0)
+    (let p 0)
+    (while (< p (arrow n cluster_size))
+      (if (>= (load64 (+ (arrow n match_index) (* p 8))) cand) (set cnt (+ cnt 1)))
+      (set p (+ p 1))
+    )
+    (if (>= cnt (raft_quorum n))
       (do
-        (let cnt 0)
-        (let p 0)
-        (while (< p (arrow n cluster_size))
-          (if (>= (load64 (+ (arrow n match_index) (* p 8))) cand) (set cnt (+ cnt 1)))
-          (set p (+ p 1))
-        )
-        (if (>= cnt (raft_quorum n))
-          (do
-            (set (arrow n commit_index) cand)
-            (return 1)
-          )
-        )
+        (set (arrow n commit_index) cand)
+        (return 1)
       )
     )
     (set cand (- cand 1))
@@ -298,9 +354,10 @@
 )
 
 ; The follower rejected an append because its log doesn't contain the entry at
-; next_index - 1 with the leader's term (Raft §5.3). Back next_index off by one so
-; the next append probes an earlier prev_idx. Returns 1 if next_index moved.
-(fn raft_leader_handle_reject ((n RaftNode) resp_term follower_id)
+; next_index - 1 with the leader's term (§5.3). Back next_index off: by one, or
+; straight past the follower's last entry when its log is shorter. Returns 1 if
+; next_index moved.
+(fn raft_leader_handle_reject ((n RaftNode) resp_term follower_id follower_last)
   (if (> resp_term (arrow n current_term))
     (do
       (raft_step_down n resp_term)
@@ -312,7 +369,38 @@
     (return 0)
   )
   (let next_slot (+ (arrow n next_index) (* follower_id 8)))
-  (if (<= (load64 next_slot) 1) (return 0))
-  (store64 next_slot (- (load64 next_slot) 1))
+  (let cur (load64 next_slot))
+  (let next (- cur 1))
+  (if (&& (>= follower_last 0) (< (+ follower_last 1) next)) (set next (+ follower_last 1)))
+  (if (< next 1) (set next 1))
+  (if (>= next cur) (return 0))
+  (store64 next_slot next)
   (return 1)
+)
+
+; 1 if the entries a follower needs next were compacted: it must get a snapshot.
+(fn raft_peer_needs_snapshot ((n RaftNode) peer)
+  (return (<= (load64 (+ (arrow n next_index) (* peer 8))) (arrow n snap_index)))
+)
+
+; Discards the log through idx, whose term must be idx_term. If the log holds that
+; entry (same term) the entries after it are kept (compaction, or a snapshot that
+; matches our log); otherwise the whole log is replaced by an empty one starting
+; after idx (an installed snapshot, Raft §7). The snapshot's entries are committed
+; and applied. Returns 1 if the suffix was kept, 0 if the log was emptied.
+(fn raft_compact_log ((n RaftNode) idx idx_term)
+  (let keep (== (raft_entry_term n idx) idx_term))
+  (if (&& keep (> idx (arrow n snap_index)))
+    (do
+      (let drop (- idx (arrow n snap_index)))
+      (let remain (- (arrow n last_index) idx))
+      (mem_move (arrow n terms) (+ (arrow n terms) (* drop 8)) (* remain 8))
+    )
+  )
+  (if (! keep) (set (arrow n last_index) idx))
+  (set (arrow n snap_index) idx)
+  (set (arrow n snap_term) idx_term)
+  (if (< (arrow n commit_index) idx) (set (arrow n commit_index) idx))
+  (if (< (arrow n last_applied) idx) (set (arrow n last_applied) idx))
+  (return keep)
 )
