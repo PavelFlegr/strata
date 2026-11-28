@@ -234,7 +234,12 @@
   (return 0)
 )
 
+; Returns 0, or -1 (writing nothing) if the message would need a block counter
+; past 2^32 - 1. The counter is a 32-bit word in the ChaCha20 state, so wrapping it
+; would reuse keystream already used for block 0 under the same key and nonce.
 (fn chacha20_xor (key32 counter nonce12 src dst n)
+  (let n_blocks (>>> (+ n 63) 6))
+  (if (|| (< counter 0) (< n 0) (> (+ counter n_blocks) 0x100000000)) (return -1))
   (let ks (array 64 u8))
   (let pos 0)
   (let ctr counter)
