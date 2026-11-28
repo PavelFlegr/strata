@@ -3657,6 +3657,7 @@
   (store64 SRV_SYNC_IO 1)
   (store64 SRV_AUTH_SECRET 0)
   (rbac_init SRV_RBAC)
+  (let user_count 0)
   (let i 1)
   (while (< i argc)
     (let a (idx argv i))
@@ -3708,6 +3709,7 @@
                           (exit 2)
                         )
                       )
+                      (set user_count (+ user_count 1))
                       (set i (+ i 2))
                     )
                     (set i (+ i 1))
@@ -3721,6 +3723,14 @@
     )
   )
 )
+  ; Authentication is only enforced when a secret is set; without one every client is
+  ; implicitly unrestricted, so --user roles would silently grant nothing.
+  (if (&& (> user_count 0) (== (load64 SRV_AUTH_SECRET) 0))
+    (do
+      (printf "[strata-lats] --user requires --auth-secret (without it unauthenticated clients get unrestricted access)\n" 0 0 0 0)
+      (exit 2)
+    )
+  )
   (store64 SRV_DATA_PATH data_path)
   (init_data_dir_path data_path)
   (let rbpath (array 512 u8))
