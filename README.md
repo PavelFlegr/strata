@@ -17,14 +17,16 @@ A high-performance, multi-database relational & key-value storage engine written
 
 ## Benchmarks
 
-Measured on the same Linux x86-64 host (localhost, 30,000-row table, PostgreSQL 17.11 with `shared_buffers=256MB`, `synchronous_commit=off`, prepared statements; reproducible via `bench/pg_pipe_bench.go`, `bench/pipe_bench.go`, and `src/bench/fast_client.lats`):
+Measured on the same Linux x86-64 host (localhost, 30,000-row table, 16 clients, varying keys across all 30,000 rows, validating every response; PostgreSQL 17.11 with `shared_buffers=256MB`, `synchronous_commit=off`, prepared statements; reproducible via `bench/pg_pipe_bench.go`, `bench/pipe_bench.go`, and `src/bench/fast_client.lats`):
 
-| Workload (16 clients) | Strata (`.lats`) | PostgreSQL 17.11 | Speedup |
+| Workload (16 clients, matched depth=64) | Strata (`.lats`) | PostgreSQL 17.11 | Speedup |
 | :--- | ---: | ---: | ---: |
-| Pipelined `GET` (`AF_UNIX`) | **57,200,000 ops/s** *(native client)* | 836,841 ops/s *(pgx batch=64)* | **68.4×** |
-| Pipelined `GET` (`AF_INET` TCP) | **39,200,000 ops/s** *(native client)* | 831,648 ops/s *(pgx batch=64)* | **47.1×** |
+| Pipelined `GET` (`AF_UNIX`, depth=64) | **18,852,903 ops/s** *(native client)* | 836,841 ops/s *(pgx batch=64)* | **22.5×** |
+| Pipelined `GET` (`AF_INET` TCP, depth=64) | **11,732,165 ops/s** *(native client)* | 831,648 ops/s *(pgx batch=64)* | **14.1×** |
 | Unpipelined `GET` (`AF_INET` TCP) | **274,507 ops/s** *(Go client)* | 109,969 ops/s *(pgx prepared)* | **2.5×** |
 | Async `MUTATE` (`--no-fsync` / `sync_commit=off`) | **25,610 ops/s** *(Go client)* | 13,798 ops/s *(pgx prepared)* | **1.9×** |
+
+*Note: PostgreSQL is a full SQL RDBMS while Strata is a specialized binary-protocol point-lookup/KV/relational engine; the unpipelined (2.5×) and async write (1.9×) figures are more representative of typical single-request application workloads. Non-default multi-DB namespaces (`OP_USE_DB`) scope keys into the upper 16 bits and enforce a 48-bit key domain (`0..2^48-1`, returning `400` otherwise).*
 
 ## Building
 
