@@ -580,6 +580,11 @@
   ; and finalize after. Startup resolves a pending rotation (see replbase_recover).
   (if (== (replbase_write sid (arrow sh wal_base_rec) new_base (load32 (arrow (arrow sh idx) wal_buf)) 1) 0)
     (do
+      ; The pending mark may have been written anyway. Left there, a restart would
+      ; discard this WAL, including writes acked after this abandoned rotation.
+      (if (== (replbase_write sid (arrow sh wal_base_rec) 0 0 0) 0)
+        (fatal_exit "cannot retire the pending .replbase mark of an abandoned rotation")
+      )
       (pthread_mutex_unlock (arrow sh gc_lock))
       (return 0)
     )
