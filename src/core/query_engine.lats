@@ -223,6 +223,7 @@
 
 (struct FtsIndex
   (count i64)
+  (live i64)
   (postings (array FTS_MAX_POSTINGS FtsPosting))
 )
 
@@ -255,6 +256,9 @@
 )
 
 (fn fts_add_posting ((f FtsIndex) tok_hash doc_id)
+  ; O(1) fast-out when the posting table is full so blob writes and startup
+  ; rebuild don't scan all FTS_MAX_POSTINGS slots on every token.
+  (if (>= (arrow f live) FTS_MAX_POSTINGS) (return 0))
   (let free_slot -1)
   (let i 0)
   (while (< i (arrow f count))
@@ -277,6 +281,7 @@
   (set (arrow np doc_id) doc_id)
   (set (arrow np used) 1)
   (if (== dst (arrow f count)) (set (arrow f count) (+ dst 1)))
+  (set (arrow f live) (+ (arrow f live) 1))
   (return 1)
 )
 
@@ -285,7 +290,12 @@
   (let i 0)
   (while (< i (arrow f count))
     (let p (struct FtsPosting) (idx (arrow f postings) i))
-    (if (&& (!= (arrow p used) 0) (== (arrow p doc_id) doc_id)) (set (arrow p used) 0))
+    (if (&& (!= (arrow p used) 0) (== (arrow p doc_id) doc_id))
+      (do
+        (set (arrow p used) 0)
+        (set (arrow f live) (- (arrow f live) 1))
+      )
+    )
     (set i (+ i 1))
   )
   ; Shrink count past trailing free slots so scans stay short
@@ -296,6 +306,7 @@
 )
 
 (fn fts_index_doc ((f FtsIndex) doc_id text tlen)
+  (if (>= (arrow f live) FTS_MAX_POSTINGS) (return 0))
   (let i 0)
   (while (< i tlen)
     (while (&& (< i tlen) (== (fts_is_alnum (load8 (+ text i))) 0))
@@ -309,7 +320,7 @@
     (if (>= wlen 2)
       (do
         (let th (fts_hash_token (+ text start) wlen))
-        (fts_add_posting f th doc_id)
+        (if (== (fts_add_posting f th doc_id) 0) (return 0))
       )
     )
   )

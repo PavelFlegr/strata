@@ -3557,7 +3557,7 @@
 ; The FTS index is in-memory only; rebuild it from the recovered blobs.
 (fn rebuild_fts_index ()
   (let i 0)
-  (while (< i (arrow BLOBS_IDX capacity))
+  (while (&& (< i (arrow BLOBS_IDX capacity)) (< (arrow SRV_FTS live) FTS_MAX_POSTINGS))
     (let sk (load64 (+ (arrow BLOBS_IDX keys) (* i 8))))
     (if (> sk 0)
       (do
