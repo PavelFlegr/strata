@@ -10,6 +10,10 @@
 (const MVCC_ACTIVE 1)
 (const MVCC_COMMITTED 2)
 (const MVCC_ABORTED 3)
+; Read-image states recorded for keys a TX read from the live shard
+(const READ_IMG_NONE 0)
+(const READ_IMG_ABSENT 1)
+(const READ_IMG_PRESENT 2)
 
 (struct MvccTx
   (id i64)
@@ -21,8 +25,14 @@
   (write_count i64)
   (rw_in i64)
   (rw_out i64)
+  (last_active_ms i64)
   (read_keys (array MAX_TX_KEYS i64))
   (write_keys (array MAX_TX_KEYS i64))
+  ; Shard values observed by TX_READ, indexed like read_keys. Commit re-validates
+  ; them against the shard so non-transactional writes can't be silently overwritten.
+  (read_img_state (array MAX_TX_KEYS i64))
+  (read_img_k1 (array MAX_TX_KEYS i64))
+  (read_img_k2 (array MAX_TX_KEYS i64))
 )
 
 (struct MvccVersion
@@ -239,6 +249,11 @@
   (return 0)
 )
 
+; Returns 1 with the TX's own uncommitted write, 0 when the caller must read the
+; live shard, -1 when a TX that committed after our snapshot wrote the key
+; (snapshot conflict), -2 when the TX is not active.
+; Committed versions of other TXs are never returned: they are already persisted
+; into the shards, and the shard may hold a newer non-transactional write.
 (fn mvcc_read ((m MvccStore) tx_id key (out_row Row))
   (let tp (struct MvccTx) (mvcc_find_tx m tx_id))
   (if (|| (== tp 0) (!= (arrow tp state) MVCC_ACTIVE)) (return -2))
@@ -256,10 +271,7 @@
     (if (&& (!= (arrow vp used) 0) (== (arrow vp key) key))
       (do
         (let xmin (arrow vp xmin))
-        (let xmax (arrow vp xmax))
-        (let created_vis (|| (== xmin tx_id) (== (mvcc_is_committed_before m xmin snap) 1)))
-        (let deleted_vis (&& (!= xmax 0) (|| (== xmax tx_id) (== (mvcc_is_committed_before m xmax snap) 1))))
-        (if (&& created_vis (! deleted_vis))
+        (if (&& (== xmin tx_id) (!= (arrow vp xmax) tx_id))
           (do
             (let vr (struct Row) (arrow vp row))
             (set (arrow out_row k0) (arrow vr k0))
@@ -268,9 +280,7 @@
             (return 1)
           )
         )
-        ; Only block live-shard fallback if a NEWER COMMITTED version exists (commit_ts > snap).
-        ; Uncommitted or aborted writes must NOT hide the committed value in the durable shard.
-        (if (! created_vis)
+        (if (!= xmin tx_id)
           (do
             (let xtp (struct MvccTx) (mvcc_find_tx m xmin))
             (if (&& (!= xtp 0) (== (arrow xtp state) MVCC_COMMITTED) (> (arrow xtp commit_ts) snap))
@@ -284,6 +294,56 @@
   )
   (if (!= saw_newer 0) (return -1))
   (return 0)
+)
+
+; Records the shard value a TX observed for key (first observation wins).
+(fn mvcc_set_read_image ((m MvccStore) tx_id key present k1 k2)
+  (let tp (struct MvccTx) (mvcc_find_tx m tx_id))
+  (if (== tp 0) (return 0))
+  (let i 0)
+  (while (< i (arrow tp read_count))
+    (if (== (idx (arrow tp read_keys) i) key)
+      (do
+        (if (== (idx (arrow tp read_img_state) i) READ_IMG_NONE)
+          (do
+            (if (!= present 0)
+              (set (idx (arrow tp read_img_state) i) READ_IMG_PRESENT)
+              (set (idx (arrow tp read_img_state) i) READ_IMG_ABSENT)
+            )
+            (set (idx (arrow tp read_img_k1) i) k1)
+            (set (idx (arrow tp read_img_k2) i) k2)
+          )
+        )
+        (return 1)
+      )
+    )
+    (set i (+ i 1))
+  )
+  (return 0)
+)
+
+(fn mvcc_touch ((m MvccStore) tx_id now_ms)
+  (let tp (struct MvccTx) (mvcc_find_tx m tx_id))
+  (if (!= tp 0) (set (arrow tp last_active_ms) now_ms))
+  (return 0)
+)
+
+; Aborts ACTIVE TXs idle since before cutoff_ms so one abandoned TX can't pin
+; version GC and exhaust the 64 TX slots. Returns the number aborted.
+(fn mvcc_reap_idle ((m MvccStore) cutoff_ms)
+  (let reaped 0)
+  (let i 0)
+  (while (< i MAX_MVCC_TX)
+    (let tp (struct MvccTx) (idx (arrow m txs) i))
+    (if (&& (== (arrow tp state) MVCC_ACTIVE) (< (arrow tp last_active_ms) cutoff_ms))
+      (do
+        (mvcc_abort m (arrow tp id))
+        (set reaped (+ reaped 1))
+      )
+    )
+    (set i (+ i 1))
+  )
+  (return reaped)
 )
 
 (fn mvcc_write ((m MvccStore) tx_id key k1 k2)
@@ -378,62 +438,93 @@
   (return 1)
 )
 
-(fn mvcc_commit ((m MvccStore) tx_id)
+; SSI commit. Every abort condition is evaluated in a side-effect-free first pass;
+; rw-antidependency flags on other TXs are only set once this commit is certain to
+; succeed, so an aborted commit never causes spurious aborts elsewhere.
+(fn mvcc_commit_check ((m MvccStore) tx_id)
   (let tp (struct MvccTx) (mvcc_find_tx m tx_id))
   (if (|| (== tp 0) (!= (arrow tp state) MVCC_ACTIVE)) (return 0))
   (let my_snap (arrow tp snapshot))
   (let my_rc (arrow tp read_count))
   (let my_wc (arrow tp write_count))
+  (let my_in (arrow tp rw_in))
+  (let my_out (arrow tp rw_out))
   (let i 0)
   (while (< i MAX_MVCC_TX)
     (let op (struct MvccTx) (idx (arrow m txs) i))
     (let ost (arrow op state))
     (if (&& (!= op tp) (|| (== ost MVCC_ACTIVE) (&& (== ost MVCC_COMMITTED) (> (arrow op commit_ts) my_snap))))
       (do
-        (let orc (arrow op read_count))
-        (let owc (arrow op write_count))
-        (if (&& (== ost MVCC_COMMITTED) (== (mvcc_sets_overlap (arrow tp write_keys) my_wc (arrow op write_keys) owc) 1))
+        (let committed (== ost MVCC_COMMITTED))
+        (if (&& committed (== (mvcc_sets_overlap (arrow tp write_keys) my_wc (arrow op write_keys) (arrow op write_count)) 1))
+          (return 0)
+        )
+        (let they_read_my_writes (mvcc_sets_overlap (arrow op read_keys) (arrow op read_count) (arrow tp write_keys) my_wc))
+        (let i_read_their_writes (mvcc_sets_overlap (arrow tp read_keys) my_rc (arrow op write_keys) (arrow op write_count)))
+        (if (== they_read_my_writes 1)
           (do
-            (mvcc_abort m tx_id)
-            (return 0)
+            (set my_in 1)
+            (if (&& committed (!= (arrow op rw_in) 0)) (return 0))
           )
         )
-        (if (== (mvcc_sets_overlap (arrow op read_keys) orc (arrow tp write_keys) my_wc) 1)
+        (if (== i_read_their_writes 1)
           (do
-            (set (arrow op rw_out) 1)
-            (set (arrow tp rw_in) 1)
-            (if (&& (== ost MVCC_COMMITTED) (!= (arrow op rw_in) 0))
-              (do
-                (mvcc_abort m tx_id)
-                (return 0)
-              )
-            )
-          )
-        )
-        (if (== (mvcc_sets_overlap (arrow tp read_keys) my_rc (arrow op write_keys) owc) 1)
-          (do
-            (set (arrow tp rw_out) 1)
-            (set (arrow op rw_in) 1)
-            (if (&& (== ost MVCC_COMMITTED) (!= (arrow op rw_out) 0))
-              (do
-                (mvcc_abort m tx_id)
-                (return 0)
-              )
-            )
+            (set my_out 1)
+            (if (&& committed (|| (!= (arrow op rw_out) 0) (== they_read_my_writes 1))) (return 0))
           )
         )
       )
     )
     (set i (+ i 1))
   )
-  (if (&& (!= (arrow tp rw_in) 0) (!= (arrow tp rw_out) 0))
+  (if (&& (!= my_in 0) (!= my_out 0)) (return 0))
+  (return 1)
+)
+
+(fn mvcc_commit_apply_flags ((m MvccStore) (tp MvccTx))
+  (let my_snap (arrow tp snapshot))
+  (let i 0)
+  (while (< i MAX_MVCC_TX)
+    (let op (struct MvccTx) (idx (arrow m txs) i))
+    (let ost (arrow op state))
+    (if (&& (!= op tp) (|| (== ost MVCC_ACTIVE) (&& (== ost MVCC_COMMITTED) (> (arrow op commit_ts) my_snap))))
+      (do
+        (if (== (mvcc_sets_overlap (arrow op read_keys) (arrow op read_count) (arrow tp write_keys) (arrow tp write_count)) 1)
+          (do
+            (set (arrow op rw_out) 1)
+            (set (arrow tp rw_in) 1)
+          )
+        )
+        (if (== (mvcc_sets_overlap (arrow tp read_keys) (arrow tp read_count) (arrow op write_keys) (arrow op write_count)) 1)
+          (do
+            (set (arrow tp rw_out) 1)
+            (set (arrow op rw_in) 1)
+          )
+        )
+      )
+    )
+    (set i (+ i 1))
+  )
+  (return 0)
+)
+
+; Commits tx_id after mvcc_commit_check passed (caller holds the same lock across both).
+(fn mvcc_commit_finalize ((m MvccStore) tx_id)
+  (let tp (struct MvccTx) (mvcc_find_tx m tx_id))
+  (if (|| (== tp 0) (!= (arrow tp state) MVCC_ACTIVE)) (return 0))
+  (mvcc_commit_apply_flags m tp)
+  (set (arrow m commit_clock) (+ (arrow m commit_clock) 1))
+  (set (arrow tp commit_ts) (arrow m commit_clock))
+  (set (arrow tp state) MVCC_COMMITTED)
+  (return 1)
+)
+
+(fn mvcc_commit ((m MvccStore) tx_id)
+  (if (== (mvcc_commit_check m tx_id) 0)
     (do
       (mvcc_abort m tx_id)
       (return 0)
     )
   )
-  (set (arrow m commit_clock) (+ (arrow m commit_clock) 1))
-  (set (arrow tp commit_ts) (arrow m commit_clock))
-  (set (arrow tp state) MVCC_COMMITTED)
-  (return 1)
+  (return (mvcc_commit_finalize m tx_id))
 )

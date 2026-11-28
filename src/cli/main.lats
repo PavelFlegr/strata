@@ -10,6 +10,7 @@
 (extern strcmp (a b))
 (extern atoi (s))
 (extern printf (fmt a b c d))
+(extern memset (p v n))
 (extern exit (code))
 
 (const AF_INET 2)
@@ -97,7 +98,19 @@
   (let rop (load8 (+ hdr 3)))
   (let rlen (wire_read_u32 hdr 8))
   (let pay (array 4096 u8))
-  (if (&& (> rlen 0) (<= rlen 4096)) (recv_exact fd pay rlen))
+  (memset pay 0 4096)
+  (if (> rlen 4096)
+    (do
+      (printf "error: reply too large (%lld bytes)\n" rlen 0 0 0)
+      (return 1)
+    )
+  )
+  (if (&& (> rlen 0) (== (recv_exact fd pay rlen) 0))
+    (do
+      (printf "error: EOF from server\n" 0 0 0 0)
+      (return 1)
+    )
+  )
   (if (== rop OP_OK)
     (printf "OK epoch=%lld rows=%lld\n" (wire_read_i64 pay 0) (wire_read_u32 pay 8) 0 0)
     (if (== rop OP_STATS_DATA)

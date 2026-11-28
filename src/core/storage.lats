@@ -156,6 +156,45 @@
   (return -1)
 )
 
+; Backward-shift deletion for linear probing: instead of leaving a tombstone, pull
+; later entries of the same probe chain back into the hole, so insert/delete churn
+; never accumulates tombstones. Only for purely in-memory tables (TTL, blobs): it
+; moves OTHER keys, which in a file-backed index is not crash-safe (a partially
+; written-back move would corrupt rows that have no WAL record to repair them).
+; -1 tombstones are skipped (they stay non-empty, so they never break a chain).
+(fn hash_remove_slot (st slot)
+  (let keys (load64 (+ st 0)))
+  (let vals (load64 (+ st 8)))
+  (let auxp (load64 (+ st 48)))
+  (let cap (load64 (+ st 24)))
+  (let mask (load64 (+ st 32)))
+  (let hole slot)
+  (let j slot)
+  (let scanned 1)
+  (while (< scanned cap)
+    (set j (& (+ j 1) mask))
+    (set scanned (+ scanned 1))
+    (let sk (load64 (+ keys (* j 8))))
+    (if (== sk 0) (break))
+    (if (> sk 0)
+      (do
+        (let home (& (storage_hash64 (- sk 1)) mask))
+        ; Move the entry when the hole lies cyclically within [home, j)
+        (if (>= (& (- j home) mask) (& (- j hole) mask))
+          (do
+            (store64 (+ keys (* hole 8)) sk)
+            (store64 (+ vals (* hole 8)) (load64 (+ vals (* j 8))))
+            (if (!= auxp 0) (store64 (+ auxp (* hole 8)) (load64 (+ auxp (* j 8)))))
+            (set hole j)
+          )
+        )
+      )
+    )
+  )
+  (store64 (+ keys (* hole 8)) 0)
+  (return 0)
+)
+
 (fn hash_delete_raw (st key log_wal)
   (if (!= log_wal 0)
     (do
@@ -167,10 +206,19 @@
   )
   (let slot (hash_lookup_slot st key))
   (if (< slot 0) (return 0))
-  (let keys (load64 (+ st 0)))
-  (store64 (+ keys (* slot 8)) -1)
+  ; Tombstone: only this key's own slot changes (crash-safe for the mmap'd shard index)
+  (store64 (+ (load64 (+ st 0)) (* slot 8)) -1)
   (store64 (+ st 16) (- (load64 (+ st 16)) 1))
   (if (!= log_wal 0) (storage_wal_append st STORAGE_WAL_OP_DELETE key 0 0))
+  (return 1)
+)
+
+; Tombstone-free delete for in-memory tables (see hash_remove_slot).
+(fn hash_delete_shift (st key)
+  (let slot (hash_lookup_slot st key))
+  (if (< slot 0) (return 0))
+  (hash_remove_slot st slot)
+  (store64 (+ st 16) (- (load64 (+ st 16)) 1))
   (return 1)
 )
 
@@ -194,16 +242,50 @@
   (return inserted)
 )
 
+(fn storage_wal_rec_valid (rec)
+  (let op (load32 (+ rec 4)))
+  (if (&& (!= op STORAGE_WAL_OP_UPSERT) (!= op STORAGE_WAL_OP_DELETE)) (return 0))
+  (if (!= (load32 (+ rec 0)) (crc32_ieee (+ rec 4) 28)) (return 0))
+  (return 1)
+)
+
+(fn storage_wal_rec_zero (rec)
+  (if (|| (!= (load64 (+ rec 0)) 0) (!= (load64 (+ rec 8)) 0) (!= (load64 (+ rec 16)) 0) (!= (load64 (+ rec 24)) 0)) (return 0))
+  (return 1)
+)
+
+; Returns 1 if any CRC-valid record exists at or after byte offset `from`.
+(fn storage_wal_has_valid_after (wal_buf from wal_len)
+  (let pos from)
+  (while (<= (+ pos STORAGE_WAL_REC_SIZE) wal_len)
+    (if (== (storage_wal_rec_valid (+ wal_buf pos)) 1) (return 1))
+    (set pos (+ pos STORAGE_WAL_REC_SIZE))
+  )
+  (return 0)
+)
+
+; Mid-log corruption = a NON-ZERO invalid record followed by a valid one. A torn
+; multi-page write can leave zero holes before later pages that did reach disk;
+; those records were never acked, so a zero hole is truncated like a torn tail.
+(fn storage_wal_corrupt_at (wal_buf pos wal_len)
+  (if (== (storage_wal_rec_zero (+ wal_buf pos)) 1) (return 0))
+  (return (storage_wal_has_valid_after wal_buf (+ pos STORAGE_WAL_REC_SIZE) wal_len))
+)
+
+; Replays the WAL into st. Returns the number of records replayed, or -1 on
+; mid-log corruption (which must not be silently truncated away like a torn tail).
 (fn posts_hash_recover (st wal_buf wal_len)
   (let pos 0)
   (let replayed 0)
   (while (<= (+ pos STORAGE_WAL_REC_SIZE) wal_len)
     (let rec (+ wal_buf pos))
+    (if (== (storage_wal_rec_valid rec) 0)
+      (do
+        (if (== (storage_wal_corrupt_at wal_buf pos wal_len) 1) (return -1))
+        (break)
+      )
+    )
     (let op (load32 (+ rec 4)))
-    (if (&& (!= op STORAGE_WAL_OP_UPSERT) (!= op STORAGE_WAL_OP_DELETE)) (break))
-    (let stored_crc (load32 (+ rec 0)))
-    (let calc_crc (crc32_ieee (+ rec 4) 28))
-    (if (!= stored_crc calc_crc) (break))
     (let key (load64 (+ rec 8)))
     (let val (load64 (+ rec 16)))
     (let aux (load64 (+ rec 24)))
@@ -219,7 +301,7 @@
 
 (fn ttl_hash_lookup (st key) (return (hash_lookup st key)))
 (fn ttl_hash_upsert (st key val aux) (return (hash_upsert_raw st key val aux 0 0)))
-(fn ttl_hash_delete (st key) (return (hash_delete_raw st key 0)))
+(fn ttl_hash_delete (st key) (return (hash_delete_shift st key)))
 
 (fn cats_hash_lookup (st key) (return (hash_lookup st key)))
 (fn cats_hash_upsert (st key val aux) (return (hash_upsert_raw st key val aux 0 0)))
@@ -253,7 +335,7 @@
 
 (fn blobs_hash_upsert_blob (st key data dlen aux) (return (hash_upsert_blob st key data dlen aux)))
 (fn blobs_hash_lookup_blob (st key out_len_ptr) (return (hash_lookup_blob st key out_len_ptr)))
-(fn blobs_hash_delete (st key) (return (hash_delete_raw st key 0)))
+(fn blobs_hash_delete (st key) (return (hash_delete_shift st key)))
 
 (fn blobs_compact_arena (st tmp_arena)
   ; Copies all live blobs into tmp_arena, updates packed (off<<24)|len handles,

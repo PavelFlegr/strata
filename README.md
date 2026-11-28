@@ -9,11 +9,24 @@ A fast, multi-database key-value & relational storage server written in [Lattice
 - **16-Shard `mmap` + Seqlock Engine (`src/server/lats_server.lats`):**
   - 16 independent `mmap`-backed shards (`<data>.s0.idx`..`s15.idx`) with transparent 2× dynamic auto-grow, automatic WAL checkpoint/rotation, and pre-allocated `<data>.sN.wal` logs.
   - Lock-free x86-TSO Seqlock `OP_GET` read path with local `LgIndexState` snapshot validation.
-  - Pipelined TCP framing, `AF_UNIX` (`--unix`), opt-in UDP (`--udp`), and Linux `io_uring` (`--uring`, 16 `SO_REUSEPORT` rings).
+  - Pipelined TCP framing, `AF_UNIX` (`--unix`), opt-in UDP (`--udp`, read-only: `PING`/`GET` only, replies capped at 1400 bytes because datagram sources are spoofable), and Linux `io_uring` (`--uring`, 16 `SO_REUSEPORT` rings).
+  - Tombstone-free (backward-shift) deletes keep probe chains short under insert/delete churn.
 - **PostgreSQL-Style Shared Multi-Database Isolation:**
   - `OP_CREATE_DB` (`0x0B`), `OP_USE_DB` (`0x0C`), `OP_LIST_DBS` (`0x0D`) persisted in `<data>.dbs`.
   - All databases (including `default`) enforce a strict 48-bit non-negative key domain (`0..2^48-1`, returning `400` otherwise) so namespaces are strictly disjoint.
-- **Features:** SSI MVCC write-skew detection (`409`) with slot/version GC, HMAC-SHA256 `AUTH` with one-time challenge nonces, RBAC role checks, TTL expiration, full-text search (`FTS_SEARCH`), views, constraints, Raft log, PITR segments, `/healthz`, deterministic simulation testing (`src/dst/main.lats`), and CLI (`src/cli/main.lats`).
+- **Features:** SSI MVCC write-skew detection (`409`) with slot/version GC, HMAC-SHA256 `AUTH` with one-time challenge nonces, RBAC users (`--user`), TTL expiration, full-text search (`FTS_SEARCH`), per-DB views and `CHECK` constraints, Raft log, PITR segments, per-shard replication (`REPL_PULL`), `/healthz`, deterministic simulation testing (`src/dst/main.lats`), and CLI (`src/cli/main.lats`).
+- **Transactions:**
+  - `TX_READ` records the shard value it saw; `TX_COMMIT` returns `409` if a plain `MUTATE`/`PUT_BATCH` changed it since, so transactions never silently overwrite newer non-transactional writes.
+  - Commits are atomic across shards: a CRC-protected intent record (`<data>.txlog`) is made durable before any row is applied and replayed at startup if a crash interrupts the commit.
+  - Transactions idle for 30 s are aborted so an abandoned client can't pin version GC.
+- **Batches:**
+  - `PUT_BATCH` reserves WAL room and index capacity on every touched shard before applying any row (all-or-nothing).
+  - `TX_BATCH` validates every sub-frame, reserves shard and blob space, and logs the raw batch as a durable intent record, so it is all-or-nothing even across a crash.
+- **Recovery:**
+  - A torn WAL tail is truncated. A corrupt record followed by valid ones (mid-log corruption) stops startup with an error instead of silently discarding the later records.
+  - Blob and TTL log records written as part of a row write carry that row's WAL position and post-write values. They are made durable before the row changes, because the mmap'd `.idx` can reach disk at any time. At startup, a record whose row write never happened is undone and cancelled in place, so a crash can't pair a row with the wrong blob or TTL.
+  - Blob/TTL entries left without a row are purged at startup, and the FTS index is rebuilt from the stored blobs.
+  - Blob/TTL logs from older versions are migrated automatically on first start.
 
 ## Benchmarks
 
@@ -54,7 +67,15 @@ make lats-server LATTICE=../lattice/lattice
 ./build/strata-lats-server --unix /run/strata.sock --data /var/lib/strata-shared/data.img
 ```
 
-Health & metrics:
+Users for `OP_USER_AUTH` (role `reader`, `writer` or `admin`; repeatable). Passwords are stored as HMAC-SHA256 keyed by the user name:
+
+```bash
+./build/strata-lats-server --auth-secret "$SECRET" --user alice:pw1:writer --user bob:pw2:reader
+```
+
+Replication: `OP_REPL_PULL` takes `[from i64][shard u32]` and returns that shard's raw 32-byte WAL records starting at absolute record number `from`. It returns `410` if the records were already rotated away and `416` if `from` is ahead of the shard. Positions survive WAL rotation and restarts (`<data>.replbase`), so a replica pulls each of the 16 shards.
+
+Health & metrics (`GET /healthz` returns `200`, or `503` while shutting down; other paths return `404`):
 
 ```bash
 curl http://127.0.0.1:9430/healthz

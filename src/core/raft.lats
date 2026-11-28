@@ -40,7 +40,11 @@
 
 (fn raft_init ((n RaftNode) id cluster_size)
   (set (arrow n id) id)
-  (set (arrow n cluster_size) cluster_size)
+  ; next_index/match_index hold MAX_RAFT_PEERS entries
+  (let csz cluster_size)
+  (if (> csz MAX_RAFT_PEERS) (set csz MAX_RAFT_PEERS))
+  (if (< csz 1) (set csz 1))
+  (set (arrow n cluster_size) csz)
   (set (arrow n role) RAFT_FOLLOWER)
   (set (arrow n current_term) 0)
   (set (arrow n voted_for) -1)
@@ -137,6 +141,8 @@
   (if (|| (!= (arrow n role) RAFT_CANDIDATE) (!= (arrow resp term) (arrow n current_term)))
     (return 0)
   )
+  ; A forged or out-of-range voter id must not add votes (or shift by >= 64)
+  (if (|| (< (arrow resp voter_id) 0) (>= (arrow resp voter_id) (arrow n cluster_size))) (return 0))
   (if (!= (arrow resp vote_granted) 0)
     (do
       (set (arrow n votes_mask) (| (arrow n votes_mask) (<< 1 (arrow resp voter_id))))
@@ -173,10 +179,16 @@
 
 (fn raft_follower_append ((n RaftNode) term prev_idx prev_term leader_commit entry_term wal_rec_ptr)
   (if (< term (arrow n current_term)) (return 0))
-  (if (|| (> term (arrow n current_term)) (!= (arrow n role) RAFT_FOLLOWER))
-    (raft_step_down n term)
+  (if (> term (arrow n current_term)) (raft_step_down n term))
+  ; Raft §5.2: a candidate (or stale leader) that sees a valid leader for its own
+  ; term reverts to follower; raft_step_down only acts on a strictly newer term.
+  (if (!= (arrow n role) RAFT_FOLLOWER)
+    (do
+      (set (arrow n role) RAFT_FOLLOWER)
+      (set (arrow n votes_mask) 0)
+    )
   )
-  (if (> prev_idx (arrow n log_len)) (return 0))
+  (if (|| (< prev_idx 0) (> prev_idx (arrow n log_len))) (return 0))
   (if (> prev_idx 0)
     (do
       (let have_term (load64 (+ (arrow n log) (* prev_idx RAFT_ENT_SIZE))))
@@ -212,10 +224,20 @@
   (return 1)
 )
 
-(fn raft_leader_ack ((n RaftNode) follower_id match_idx)
-  (if (|| (!= (arrow n role) RAFT_LEADER) (< follower_id 0) (>= follower_id MAX_RAFT_PEERS))
+; resp_term is the term the follower acked in. A delayed ack from an earlier term
+; must not advance match_index (that follower may since have truncated the entry).
+(fn raft_leader_ack ((n RaftNode) resp_term follower_id match_idx)
+  (if (> resp_term (arrow n current_term))
+    (do
+      (raft_step_down n resp_term)
+      (return 0)
+    )
+  )
+  (if (!= resp_term (arrow n current_term)) (return 0))
+  (if (|| (!= (arrow n role) RAFT_LEADER) (< follower_id 0) (>= follower_id (arrow n cluster_size)))
     (return 0)
   )
+  (if (|| (< match_idx 0) (> match_idx (arrow n log_len))) (return 0))
   (if (> match_idx (load64 (+ (arrow n match_index) (* follower_id 8))))
     (do
       (store64 (+ (arrow n match_index) (* follower_id 8)) match_idx)

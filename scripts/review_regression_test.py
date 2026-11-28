@@ -1,0 +1,524 @@
+#!/usr/bin/env python3
+"""Regression tests for the 2026-11-28 review findings (MVCC vs plain writes, per-shard
+replication, TTL/blob ordering, per-DB constraints/views/FTS, atomic batches, UDP/healthz
+hardening, WAL corruption detection, TX intent-log recovery, RBAC users, shutdown)."""
+import os
+import signal
+import socket
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+import zlib
+
+MAGIC = 0x5354
+VER = 1
+OP_PING = 0x01
+OP_SUBSCRIBE = 0x02
+OP_SHUTDOWN = 0x04
+OP_CHECKPOINT = 0x07
+OP_REPL_PULL = 0x09
+OP_USER_AUTH = 0x0A
+OP_CREATE_DB = 0x0B
+OP_USE_DB = 0x0C
+OP_DEFINE_VIEW = 0x10
+OP_MUTATE = 0x11
+OP_GET = 0x12
+OP_READ_VIEW = 0x17
+OP_TX_BATCH = 0x18
+OP_DROP_VIEW = 0x19
+OP_TX_BEGIN = 0x20
+OP_TX_READ = 0x21
+OP_TX_WRITE = 0x22
+OP_TX_COMMIT = 0x23
+OP_ADD_CONSTRAINT = 0x26
+OP_FTS_SEARCH = 0x27
+OP_SET_TTL = 0x28
+OP_PUT_BATCH = 0x29
+OP_OK = 0x80
+OP_ERR = 0x81
+OP_ROW_DATA = 0x83
+OP_VIEW_ROWS = 0x86
+OP_REPL_BATCH = 0x8A
+OP_TX_ID = 0x8C
+OP_DELTA = 0x90
+OP_FTS_HITS = 0x91
+
+SRV_BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build", "strata-lats-server")
+
+
+def recv_exact(s, n):
+    buf = bytearray()
+    while len(buf) < n:
+        c = s.recv(n - len(buf))
+        if not c:
+            raise ConnectionError("EOF")
+        buf.extend(c)
+    return bytes(buf)
+
+
+def frame(op, rid, pay=b""):
+    return struct.pack(">HBBII", MAGIC, VER, op, rid, len(pay)) + pay
+
+
+def read_frame(s):
+    magic, _, op, rid, plen = struct.unpack(">HBBII", recv_exact(s, 12))
+    assert magic == MAGIC, f"stream desynced: bad magic {magic:#x}"
+    return op, rid, (recv_exact(s, plen) if plen else b"")
+
+
+class Conn:
+    def __init__(self, port):
+        self.s = socket.create_connection(("127.0.0.1", port), timeout=5)
+        self.rid = 1
+
+    def rpc(self, op, pay=b""):
+        self.rid += 1
+        self.s.sendall(frame(op, self.rid, pay))
+        op_r, _, rpay = read_frame(self.s)
+        return op_r, rpay
+
+    def close(self):
+        self.s.close()
+
+
+def err_code(pay):
+    return struct.unpack(">I", pay[:4])[0]
+
+
+def mutate_pay(key, k1, k2=0, blob=b"", kind=1):
+    if kind == 3:
+        return struct.pack(">BIqH", 3, 0, key, 0)
+    return (struct.pack(">BIqH", kind, 0, key, 2) + struct.pack(">HBqHBq", 1, 0, k1, 2, 0, k2)
+            + struct.pack(">H", len(blob)) + blob)
+
+
+def name_pay(name):
+    return struct.pack(">H", len(name)) + name
+
+
+def get_row(c, key):
+    op, pay = c.rpc(OP_GET, struct.pack(">Iq", 0, key))
+    if op != OP_ROW_DATA:
+        return None
+    _, k1, k2, blen = struct.unpack(">qqqH", pay[:26])
+    return k1, k2, pay[26:26 + blen]
+
+
+def tx_begin(c):
+    op, pay = c.rpc(OP_TX_BEGIN)
+    assert op == OP_TX_ID, op
+    return struct.unpack(">q", pay[:8])[0]
+
+
+def start_srv(port, data, extra=(), wait=True):
+    p = subprocess.Popen([SRV_BIN, "--port", str(port), "--data", data, "--no-fsync", *extra],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if not wait:
+        return p
+    for _ in range(100):
+        if p.poll() is not None:
+            raise RuntimeError(f"server exited with {p.returncode}")
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=1).close()
+            return p
+        except OSError:
+            time.sleep(0.05)
+    raise RuntimeError("server failed to start")
+
+
+def kill(p):
+    p.send_signal(signal.SIGKILL)
+    p.wait()
+
+
+def test_mvcc_vs_plain_writes(c):
+    assert c.rpc(OP_MUTATE, mutate_pay(700, 10))[0] == OP_OK
+    t1 = tx_begin(c)
+    op, pay = c.rpc(OP_TX_READ, struct.pack(">qq", t1, 700))
+    assert op == OP_ROW_DATA and struct.unpack(">q", pay[8:16])[0] == 10
+    assert c.rpc(OP_MUTATE, mutate_pay(700, 50))[0] == OP_OK
+    assert c.rpc(OP_TX_WRITE, struct.pack(">qqqq", t1, 700, 11, 0))[0] == OP_OK
+    op, pay = c.rpc(OP_TX_COMMIT, struct.pack(">q", t1))
+    assert op == OP_ERR and err_code(pay) == 409, "lost update: TX overwrote a newer plain write"
+    assert get_row(c, 700)[0] == 50
+
+    t2 = tx_begin(c)
+    assert c.rpc(OP_TX_WRITE, struct.pack(">qqqq", t2, 701, 10, 0))[0] == OP_OK
+    assert c.rpc(OP_TX_COMMIT, struct.pack(">q", t2))[0] == OP_OK
+    assert c.rpc(OP_MUTATE, mutate_pay(701, 20))[0] == OP_OK
+    t3 = tx_begin(c)
+    op, pay = c.rpc(OP_TX_READ, struct.pack(">qq", t3, 701))
+    assert op == OP_ROW_DATA and struct.unpack(">q", pay[8:16])[0] == 20, "TX_READ returned stale MVCC version"
+    assert c.rpc(OP_TX_WRITE, struct.pack(">qqqq", t3, 701, 21, 0))[0] == OP_OK
+    assert c.rpc(OP_TX_COMMIT, struct.pack(">q", t3))[0] == OP_OK
+    assert get_row(c, 701)[0] == 21
+    print("  [PASS] TX commit rejects lost updates vs plain writes; TX_READ never stale")
+
+
+def test_ttl_kept_on_rejected_write(c):
+    assert c.rpc(OP_MUTATE, mutate_pay(800, 1))[0] == OP_OK
+    assert c.rpc(OP_SET_TTL, struct.pack(">Iqq", 0, 800, 400))[0] == OP_OK
+    assert c.rpc(OP_MUTATE, mutate_pay(800, -5))[0] == OP_ERR
+    time.sleep(0.6)
+    assert get_row(c, 800) is None, "rejected write stripped the TTL"
+    print("  [PASS] Rejected MUTATE keeps the key's TTL")
+
+
+def test_tenant_isolation(c, port):
+    assert c.rpc(OP_CREATE_DB, name_pay(b"tenant_a"))[0] == OP_OK
+    a = Conn(port)
+    assert a.rpc(OP_USE_DB, name_pay(b"tenant_a"))[0] == OP_OK
+    check_lt_100 = struct.pack(">BIBIq", 3, 0, 1, 5, 100)
+    assert a.rpc(OP_ADD_CONSTRAINT, check_lt_100)[0] == OP_OK
+    assert c.rpc(OP_MUTATE, mutate_pay(900, 500))[0] == OP_OK, "constraint leaked into another DB"
+    assert a.rpc(OP_MUTATE, mutate_pay(5, 50))[0] == OP_OK
+    assert a.rpc(OP_MUTATE, mutate_pay(5, 500))[0] == OP_ERR
+    assert a.rpc(OP_PUT_BATCH, struct.pack(">IIqqq", 0, 1, 6, 500, 0))[0] == OP_ERR, "PUT_BATCH bypassed constraint"
+    t = tx_begin(a)
+    assert a.rpc(OP_TX_WRITE, struct.pack(">qqqq", t, 7, 500, 0))[0] == OP_ERR, "TX bypassed constraint"
+    op, pay = a.rpc(OP_ADD_CONSTRAINT, struct.pack(">BIBIq", 1, 0, 1, 5, 0))
+    assert op == OP_ERR and err_code(pay) == 400, "unenforceable UNIQUE rule was accepted"
+
+    assert a.rpc(OP_DEFINE_VIEW, name_pay(b"MyView") + struct.pack(">BBq", 1, 3, 0))[0] == OP_OK
+    op, pay = c.rpc(OP_DROP_VIEW, name_pay(b"MyView"))
+    assert op == OP_ERR and err_code(pay) == 404, "another DB dropped tenant's view"
+    assert a.rpc(OP_READ_VIEW, name_pay(b"MyView"))[0] == OP_VIEW_ROWS
+    assert c.rpc(OP_READ_VIEW, name_pay(b"HotPostsSum"))[0] == OP_VIEW_ROWS
+    a.close()
+    print("  [PASS] Constraints and views are per-DB; unsupported rules rejected")
+
+
+def fts(c, term):
+    op, pay = c.rpc(OP_FTS_SEARCH, name_pay(term))
+    assert op == OP_FTS_HITS
+    n = struct.unpack(">H", pay[:2])[0]
+    return [struct.unpack(">q", pay[2 + 8 * i:10 + 8 * i])[0] for i in range(n)]
+
+
+def test_fts_and_batches(c):
+    assert c.rpc(OP_MUTATE, mutate_pay(1000, 1, blob=b"alpha secret"))[0] == OP_OK
+    assert fts(c, b"secret") == [1000]
+    assert c.rpc(OP_MUTATE, mutate_pay(1000, 1, blob=b"beta public"))[0] == OP_OK
+    assert fts(c, b"secret") == [], "overwritten doc still matches old term"
+    assert fts(c, b"public") == [1000]
+
+    good = mutate_pay(1100, 1)
+    bad = mutate_pay(-1, 1)
+    batch = struct.pack(">H", 2) + struct.pack(">H", len(good)) + good + struct.pack(">H", len(bad)) + bad
+    assert c.rpc(OP_TX_BATCH, batch)[0] == OP_ERR
+    assert get_row(c, 1100) is None, "TX_BATCH applied frames before a rejected one"
+    print("  [PASS] FTS drops overwritten postings; TX_BATCH validates before applying")
+
+
+def test_subscriber_stream(c, port):
+    sub = Conn(port)
+    assert sub.rpc(OP_SUBSCRIBE)[0] == OP_OK
+    done = threading.Event()
+
+    def writer():
+        w = Conn(port)
+        for i in range(400):
+            w.rpc(OP_MUTATE, mutate_pay(2000 + i, i))
+        w.close()
+        done.set()
+
+    th = threading.Thread(target=writer)
+    th.start()
+    pings = 0
+    for _ in range(40):
+        sub.s.sendall(b"".join(frame(OP_PING, 9000 + i) for i in range(10)))
+        got = 0
+        while got < 10:
+            op, _, _ = read_frame(sub.s)
+            assert op in (OP_OK, OP_DELTA), f"unexpected op {op:#x}"
+            if op == OP_OK:
+                got += 1
+        pings += got
+    th.join()
+    sub.close()
+    assert pings == 400
+    print("  [PASS] Subscriber stream stays framed while deltas interleave with responses")
+
+
+def test_slow_subscriber_does_not_stall_writers(port):
+    lazy = Conn(port)
+    assert lazy.rpc(OP_SUBSCRIBE)[0] == OP_OK
+    lazy.s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    w = Conn(port)
+    blob = b"x" * 900
+    t0 = time.time()
+    for i in range(3000):
+        assert w.rpc(OP_MUTATE, mutate_pay(5000 + i, i, blob=blob))[0] == OP_OK
+    elapsed = time.time() - t0
+    w.close()
+    lazy.close()
+    assert elapsed < 20, f"writers stalled behind a non-reading subscriber ({elapsed:.1f}s)"
+    print(f"  [PASS] Non-reading subscriber never stalls writers (3000 MUTATEs in {elapsed:.2f}s)")
+
+
+def test_delete_churn_rehash(td):
+    port = 17467
+    data = os.path.join(td, "churn.img")
+    p = start_srv(port, data)
+    c = Conn(port)
+    for i in range(1, 30001):
+        k = i * 16  # all in shard 0 (16,384-slot index)
+        assert c.rpc(OP_MUTATE, mutate_pay(k, i))[0] == OP_OK
+        if i % 10 != 0:
+            assert c.rpc(OP_MUTATE, mutate_pay(k, 0, kind=3))[0] == OP_OK
+    c.close()
+    kill(p)
+    size = os.path.getsize(data + ".s0.idx")
+    assert size <= 524288 * 2, f"delete churn grew the index to {size} bytes"
+    p = start_srv(port, data)
+    c = Conn(port)
+    assert get_row(c, 160)[0] == 10 and get_row(c, 16 * 29990)[0] == 29990
+    assert get_row(c, 16 * 29991) is None
+    c.close()
+    kill(p)
+    print(f"  [PASS] 27k deletes in one shard rehash tombstones away (idx {size // 1024} KiB), rows intact")
+
+
+def repl_pull(c, from_ep, shard):
+    return c.rpc(OP_REPL_PULL, struct.pack(">qI", from_ep, shard))
+
+
+def repl_keys(pay):
+    return [struct.unpack("<q", pay[i + 8:i + 16])[0] for i in range(0, len(pay), 32)]
+
+
+def test_replication(td):
+    port = 17462
+    data = os.path.join(td, "repl.img")
+    p = start_srv(port, data)
+    c = Conn(port)
+    for k in (3, 19, 4):
+        assert c.rpc(OP_MUTATE, mutate_pay(k, 1))[0] == OP_OK
+    op, pay = repl_pull(c, 0, 3)
+    assert op == OP_REPL_BATCH and repl_keys(pay) == [3, 19], repl_keys(pay)
+    op, pay = repl_pull(c, 0, 4)
+    assert op == OP_REPL_BATCH and repl_keys(pay) == [4]
+    assert c.rpc(OP_CHECKPOINT)[0] == OP_OK
+    op, pay = repl_pull(c, 0, 3)
+    assert op == OP_ERR and err_code(pay) == 410
+    c.close()
+    kill(p)
+    p = start_srv(port, data)
+    c = Conn(port)
+    op, pay = repl_pull(c, 0, 3)
+    assert op == OP_ERR and err_code(pay) == 410, "rotation base lost across restart"
+    assert c.rpc(OP_MUTATE, mutate_pay(35, 1))[0] == OP_OK
+    op, pay = repl_pull(c, 2, 3)
+    assert op == OP_REPL_BATCH and repl_keys(pay) == [35], repl_keys(pay)
+    op, pay = repl_pull(c, 9, 3)
+    assert op == OP_ERR and err_code(pay) == 416
+    c.close()
+    kill(p)
+    print("  [PASS] REPL_PULL covers every shard; positions survive rotation + restart")
+
+
+BLOB_MAGIC = 0x3330424F4C425453
+TTL_MAGIC = 0x333030544C545453
+COUPLED_UPSERT, COUPLED_DELETE = 1, 2
+
+
+def test_torn_blob_writes_undone(td):
+    port = 17468
+    data = os.path.join(td, "torn.img")
+    p = start_srv(port, data)
+    c = Conn(port)
+    assert c.rpc(OP_MUTATE, mutate_pay(6000, 1, 2, blob=b"original"))[0] == OP_OK
+    assert c.rpc(OP_MUTATE, mutate_pay(6001, 1, 2, blob=b"keep-me"))[0] == OP_OK
+    c.close()
+    kill(p)
+    far = 10 ** 12  # a WAL position that never became durable
+    torn_up = struct.pack("<qqqqqq", 6000, 6, far, 9, 9, COUPLED_UPSERT) + b"tornnn"
+    torn_del = struct.pack("<qqqqqq", 6001, 0, far, 0, 0, COUPLED_DELETE)
+    with open(data + ".blobs", "ab") as f:
+        f.write(torn_up + torn_del)
+    p = start_srv(port, data)
+    c = Conn(port)
+    assert get_row(c, 6000) == (1, 2, b"original"), "blob of a row write that never happened survived"
+    assert get_row(c, 6001)[2] == b"keep-me", "tombstone of a delete that never happened survived"
+    c.close()
+    kill(p)
+    raw = open(data + ".blobs", "rb").read()
+    assert raw.count(struct.pack("<q", -1)) >= 2, "undone records were not cancelled in place"
+    print("  [PASS] Blob records of crashed (never-durable) row writes are undone at startup")
+
+
+def test_tx_batch_intent_replay(td):
+    port = 17469
+    data = os.path.join(td, "txb.img")
+    f1 = mutate_pay(7000, 3, 4, blob=b"batch-blob")
+    f2 = mutate_pay(7001, 5, 6)
+    payload = struct.pack(">H", 2) + struct.pack(">H", len(f1)) + f1 + struct.pack(">H", len(f2)) + f2
+    body = struct.pack("<qq", 0, len(payload)) + payload
+    with open(data + ".txlog", "wb") as f:
+        f.write(struct.pack("<Q", 0x4843544258415453) + body + struct.pack("<Q", zlib.crc32(body)))
+    p = start_srv(port, data)
+    c = Conn(port)
+    assert get_row(c, 7000) == (3, 4, b"batch-blob") and get_row(c, 7001)[:2] == (5, 6), "TX_BATCH intent not replayed"
+    c.close()
+    kill(p)
+    print("  [PASS] Durable TX_BATCH intent record is replayed at startup")
+
+
+def test_legacy_meta_logs_migrate(td):
+    port = 17470
+    data = os.path.join(td, "legacy.img")
+    p = start_srv(port, data)
+    c = Conn(port)
+    assert c.rpc(OP_MUTATE, mutate_pay(8000, 1))[0] == OP_OK
+    c.close()
+    kill(p)
+    with open(data + ".blobs", "wb") as f:
+        f.write(struct.pack("<qq", 8000, 6) + b"legacy")
+    with open(data + ".ttls", "wb") as f:
+        f.write(struct.pack("<qq", 8000, 2 ** 62))
+    p = start_srv(port, data)
+    c = Conn(port)
+    assert get_row(c, 8000)[2] == b"legacy", "legacy blob log not migrated"
+    c.close()
+    kill(p)
+    assert struct.unpack("<Q", open(data + ".blobs", "rb").read(8))[0] == BLOB_MAGIC
+    assert struct.unpack("<Q", open(data + ".ttls", "rb").read(8))[0] == TTL_MAGIC
+    print("  [PASS] Legacy blob/TTL logs are migrated to the coupled format")
+
+
+def test_wal_corruption_refuses_start(td):
+    port = 17463
+    data = os.path.join(td, "corrupt.img")
+    p = start_srv(port, data)
+    c = Conn(port)
+    for i in range(1, 11):
+        assert c.rpc(OP_MUTATE, mutate_pay(i * 16, i))[0] == OP_OK
+    c.close()
+    kill(p)
+    with open(data + ".s0.wal", "r+b") as f:
+        f.seek(3 * 32 + 16)
+        b = f.read(1)
+        f.seek(3 * 32 + 16)
+        f.write(bytes([b[0] ^ 0xFF]))
+    p = start_srv(port, data, wait=False)
+    try:
+        rc = p.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        kill(p)
+        raise AssertionError("server started on a WAL with mid-log corruption")
+    assert rc != 0
+    print("  [PASS] Mid-log WAL corruption stops startup instead of truncating")
+
+
+def test_txlog_recovery(td):
+    port = 17464
+    data = os.path.join(td, "txlog.img")
+    rows = [(4242, 7, 8), (4243, 9, 10)]
+    body = struct.pack("<q", len(rows)) + b"".join(struct.pack("<qqq", *r) for r in rows)
+    with open(data + ".txlog", "wb") as f:
+        f.write(struct.pack("<Q", 0x474F4C5841525453) + body + struct.pack("<Q", zlib.crc32(body)))
+    p = start_srv(port, data)
+    c = Conn(port)
+    assert get_row(c, 4242)[:2] == (7, 8) and get_row(c, 4243)[:2] == (9, 10), "intent record not replayed"
+    c.close()
+    kill(p)
+    assert open(data + ".txlog", "rb").read(8) == b"\0" * 8, "intent record not retired"
+    print("  [PASS] Durable TX intent record is replayed at startup")
+
+
+def test_udp_healthz_rbac_shutdown(td):
+    port, mport = 17465, 17466
+    p = start_srv(port, os.path.join(td, "edge.img"),
+                  extra=("--udp", "--metrics-port", str(mport), "--auth-secret", "edge-secret",
+                         "--user", "bob:pw:reader"))
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    u.settimeout(0.5)
+    rep = b""
+    for _ in range(10):  # the UDP thread binds asynchronously after startup
+        u.sendto(frame(OP_MUTATE, 1, mutate_pay(1, 1)), ("127.0.0.1", port))
+        try:
+            rep = u.recv(2048)
+            break
+        except TimeoutError:
+            continue
+    assert rep[3] == OP_ERR and err_code(rep[12:]) == 403, "UDP accepted a write"
+    u.close()
+    for _ in range(50):
+        try:
+            assert urllib.request.urlopen(f"http://127.0.0.1:{mport}/healthz", timeout=2).status == 200
+            break
+        except (urllib.error.URLError, ConnectionError):
+            time.sleep(0.05)
+    try:
+        urllib.request.urlopen(f"http://127.0.0.1:{mport}/nope", timeout=2)
+        raise AssertionError("unknown path served 200")
+    except urllib.error.HTTPError as e:
+        assert e.code == 404
+    c = Conn(port)
+    assert c.rpc(OP_USER_AUTH, name_pay(b"bob") + name_pay(b"pw"))[0] == OP_OK
+    op, pay = c.rpc(OP_MUTATE, mutate_pay(1, 1))
+    assert op == OP_ERR and err_code(pay) == 403
+    op, pay = c.rpc(OP_USER_AUTH, name_pay(b"bob") + name_pay(b"bad"))
+    assert op == OP_ERR and err_code(pay) == 401
+    c.close()
+    p.terminate()
+    p.wait()
+
+    for mode in ((), ("--uring",)):
+        data = os.path.join(td, f"shut{len(mode)}.img")
+        p = start_srv(port, data, extra=mode)
+        c = Conn(port)
+        assert c.rpc(OP_MUTATE, mutate_pay(31, 5))[0] == OP_OK
+        assert c.rpc(OP_SHUTDOWN)[0] == OP_OK
+        c.close()
+        assert p.wait(timeout=5) == 0, f"SHUTDOWN did not exit cleanly ({mode})"
+        p = start_srv(port, data, extra=mode)
+        c = Conn(port)
+        assert get_row(c, 31)[0] == 5
+        c.close()
+        kill(p)
+    print("  [PASS] UDP read-only, /healthz routing, --user RBAC, SHUTDOWN exits (TCP + io_uring)")
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix="strata_review_") as td:
+        port = 17461
+        data = os.path.join(td, "main.img")
+        p = start_srv(port, data)
+        try:
+            c = Conn(port)
+            test_mvcc_vs_plain_writes(c)
+            test_ttl_kept_on_rejected_write(c)
+            test_tenant_isolation(c, port)
+            test_fts_and_batches(c)
+            test_subscriber_stream(c, port)
+            test_slow_subscriber_does_not_stall_writers(port)
+            c.close()
+        finally:
+            kill(p)
+        p = start_srv(port, data)
+        try:
+            c = Conn(port)
+            assert fts(c, b"public") == [1000], "FTS index not rebuilt after restart"
+            assert get_row(c, 701)[0] == 21
+            c.close()
+            print("  [PASS] FTS rebuilt and TX writes intact after SIGKILL restart")
+        finally:
+            kill(p)
+        test_replication(td)
+        test_delete_churn_rehash(td)
+        test_wal_corruption_refuses_start(td)
+        test_torn_blob_writes_undone(td)
+        test_tx_batch_intent_replay(td)
+        test_legacy_meta_logs_migrate(td)
+        test_txlog_recovery(td)
+        test_udp_healthz_rbac_shutdown(td)
+    print("ALL REVIEW REGRESSION TESTS PASSED!")
+
+
+if __name__ == "__main__":
+    main()
