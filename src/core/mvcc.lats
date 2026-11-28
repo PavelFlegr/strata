@@ -31,6 +31,7 @@
   (row Row)
   (xmin i64)
   (xmax i64)
+  (persisted i64)
 )
 
 (struct MvccStore
@@ -116,7 +117,7 @@
     (set i (+ i 1))
   )
   ; Compact version table: drop unused, aborted-xmin, deleted-before-min_snap,
-  ; AND committed versions older than min_snap (already persisted to durable shards!).
+  ; AND committed versions older than min_snap ONLY if already persisted to shards!
   (let w 0)
   (let vc (arrow m version_count))
   (set i 0)
@@ -129,9 +130,10 @@
         (let xmax (arrow vp xmax))
         (let xtp (struct MvccTx) (mvcc_find_tx m xmin))
         (let xmin_aborted (&& (!= xmin 0) (!= xtp 0) (== (arrow xtp state) MVCC_ABORTED)))
-        (let xmin_persisted (|| (== xmin 0) (== (mvcc_is_committed_before m xmin (- min_snap 1)) 1)))
+        (let xmin_old (|| (== xmin 0) (== (mvcc_is_committed_before m xmin (- min_snap 1)) 1)))
         (let xmax_old (&& (!= xmax 0) (== (mvcc_is_committed_before m xmax (- min_snap 1)) 1)))
-        (if (&& (! xmin_aborted) (! xmax_old) (! (&& xmin_persisted (== xmax 0))))
+        (let can_drop_persisted (&& xmin_old (== xmax 0) (!= (arrow vp persisted) 0)))
+        (if (&& (! xmin_aborted) (! xmax_old) (! can_drop_persisted))
           (set keep 1)
         )
       )
@@ -140,6 +142,12 @@
       (do
         (if (!= w i)
           (mem_copy (idx (arrow m versions) w) vp (sizeof MvccVersion))
+        )
+        ; Normalize xmin to 0 if creator committed before min_snap so TX slot can be freed safely
+        (let kw (struct MvccVersion) (idx (arrow m versions) w))
+        (let kxmin (arrow kw xmin))
+        (if (&& (!= kxmin 0) (== (mvcc_is_committed_before m kxmin (- min_snap 1)) 1))
+          (set (arrow kw xmin) 0)
         )
         (set w (+ w 1))
       )
@@ -241,6 +249,7 @@
     )
   )
   (let snap (arrow tp snapshot))
+  (let saw_newer 0)
   (let i (- (arrow m version_count) 1))
   (while (>= i 0)
     (let vp (struct MvccVersion) (idx (arrow m versions) i))
@@ -259,10 +268,13 @@
             (return 1)
           )
         )
+        ; Track if a newer committed version exists after our snapshot (blocks live-shard fallback!)
+        (if (! created_vis) (set saw_newer 1))
       )
     )
     (set i (- i 1))
   )
+  (if (!= saw_newer 0) (return -1))
   (return 0)
 )
 
@@ -335,6 +347,7 @@
   (set (arrow nr k2) k2)
   (set (arrow nv xmin) tx_id)
   (set (arrow nv xmax) 0)
+  (set (arrow nv persisted) 0)
   (set (arrow m version_count) (+ vc 1))
   (return 1)
 )
