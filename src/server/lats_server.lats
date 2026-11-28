@@ -186,6 +186,7 @@
 (global SRV_FTS (struct FtsIndex))
 (global SRV_RBAC (struct RbacStore))
 (global SRV_RAFT (struct RaftNode))
+(global SRV_RAFT_FD 8)
 (global SRV_SUB_FDS 128)
 (global SRV_SUB_DBS 128)
 (global SRV_SUB_COUNT 8)
@@ -243,6 +244,65 @@
     (if (<= w 0) (return 0))
     (set sent (+ sent w))
   )
+  (return 1)
+)
+
+; Raft term/vote must survive restarts: a node that forgets it voted in term T can
+; vote again for a different candidate in T, electing two leaders. The record is
+; [current_term i64][voted_for i64][crc32 of those 16 bytes, as i64] at offset 0.
+(const RAFT_STATE_BYTES 24)
+
+; Writes current_term/voted_for to <data>.raft and fsyncs (unless --no-fsync).
+; Must complete before replying to the request that changed them.
+(fn raft_persist_hard_state ()
+  (let rec (array 24 u8))
+  (store64 rec (arrow SRV_RAFT current_term))
+  (store64 (+ rec 8) (arrow SRV_RAFT voted_for))
+  (store64 (+ rec 16) (crc32_ieee rec 16))
+  (let fd (load64 SRV_RAFT_FD))
+  (if (== (pwrite_all fd rec RAFT_STATE_BYTES 0) 0) (return 0))
+  (if (&& (!= (load64 SRV_SYNC_IO) 0) (!= (fsync fd) 0)) (return 0))
+  (return 1)
+)
+
+; Persists the hard state if a request changed it. A failed write/fsync is fatal
+; (same policy as WAL fsync failure): replying would promise a vote or term we
+; might forget.
+(fn raft_sync_if_changed (old_term old_vote)
+  (if (&& (== (arrow SRV_RAFT current_term) old_term) (== (arrow SRV_RAFT voted_for) old_vote))
+    (return 0)
+  )
+  (if (== (raft_persist_hard_state) 0) (fatal_exit "cannot persist Raft term/vote to .raft"))
+  (return 1)
+)
+
+; Loads the persisted term/vote (if any) into SRV_RAFT after raft_init.
+(fn raft_load_hard_state (data_path)
+  (let path (array 512 u8))
+  (snprintf path 512 "%s.raft" data_path 0 0)
+  (let fd (open path O_RDWR_CREAT FILE_MODE))
+  (if (< fd 0) (fatal_exit "cannot open .raft"))
+  (store64 SRV_RAFT_FD fd)
+  (let size (lseek fd 0 2))
+  (if (== size 0)
+    (do
+      ; New file: make its directory entry durable before any vote is persisted in it
+      (fsync_data_dir)
+      (return 0)
+    )
+  )
+  (let rec (array 24 u8))
+  (if (|| (!= size RAFT_STATE_BYTES) (!= (pread fd rec RAFT_STATE_BYTES 0) RAFT_STATE_BYTES)
+          (!= (load64 (+ rec 16)) (crc32_ieee rec 16)))
+    (fatal_exit "corrupt .raft term/vote record")
+  )
+  (let term (load64 rec))
+  (let vote (load64 (+ rec 8)))
+  (if (|| (< term 0) (< vote -1) (>= vote (arrow SRV_RAFT cluster_size)))
+    (fatal_exit "invalid .raft term/vote record")
+  )
+  (set (arrow SRV_RAFT current_term) term)
+  (set (arrow SRV_RAFT voted_for) vote)
   (return 1)
 )
 
@@ -2595,7 +2655,10 @@
       (set (arrow vreq candidate_id) (wire_read_u32 payload 8))
       (set (arrow vreq last_log_index) (wire_read_u32 payload 12))
       (set (arrow vreq last_log_term) (wire_read_i64 payload 16))
+      (let old_term (arrow SRV_RAFT current_term))
+      (let old_vote (arrow SRV_RAFT voted_for))
       (raft_handle_vote_req SRV_RAFT vreq vresp)
+      (raft_sync_if_changed old_term old_vote)
       (wire_write_header rep OP_RAFT_VOTE_RESP req_id 13)
       (wire_put_i64 rep 12 (arrow vresp term))
       (wire_put_u32 rep 20 (arrow vresp voter_id))
@@ -2610,12 +2673,20 @@
       (let prev_idx (wire_read_u32 payload 8))
       (let prev_term (wire_read_i64 payload 12))
       (let lcommit (wire_read_u32 payload 20))
-      (let ok_a (raft_follower_append SRV_RAFT term prev_idx prev_term lcommit term 0))
+      (let old_term (arrow SRV_RAFT current_term))
+      (let old_vote (arrow SRV_RAFT voted_for))
+      ; Heartbeat only: no entries are carried over the wire (wal_rec_ptr = 0)
+      (let verified_idx (raft_follower_append SRV_RAFT term prev_idx prev_term lcommit term 0))
+      (raft_sync_if_changed old_term old_vote)
+      (let accepted (>= verified_idx 0))
+      (let match_idx 0)
+      (if accepted (set match_idx verified_idx))
+      ; Reply: [term i64][follower id u32][match index u32][success u8]
       (wire_write_header rep OP_RAFT_APPEND_RESP req_id 17)
       (wire_put_i64 rep 12 (arrow SRV_RAFT current_term))
       (wire_put_u32 rep 20 (arrow SRV_RAFT id))
-      (wire_put_u32 rep 24 (arrow SRV_RAFT log_len))
-      (store8 (+ rep 28) ok_a)
+      (wire_put_u32 rep 24 match_idx)
+      (store8 (+ rep 28) accepted)
       (return 29)
     )
   )
@@ -3861,7 +3932,8 @@
   (purge_orphan_meta BLOBS_IDX 1)
   (purge_orphan_meta TTL_IDX 0)
   (rebuild_fts_index)
-  (raft_init SRV_RAFT 0 3)
+  (if (!= (raft_init SRV_RAFT 0 3) 0) (fatal_exit "invalid Raft node id / cluster size"))
+  (raft_load_hard_state data_path)
   (if (!= use_udp 0)
     (do
       (let utid (array 8 u8))
