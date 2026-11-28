@@ -220,39 +220,46 @@ def main():
 
 
 def raft_vote(s, rid, term, candidate):
-    rop, rpay = rpc(s, OP_RAFT_VOTE, rid, struct.pack(">qIIq", term, candidate, 0, 0))
+    # [term i64][candidate u32][last_log_index i64][last_log_term i64]
+    rop, rpay = rpc(s, OP_RAFT_VOTE, rid, struct.pack(">qIqq", term, candidate, 0, 0))
     assert rop == OP_RAFT_VOTE_RESP
     resp_term, _, granted = struct.unpack(">qIB", rpay[:13])
     return resp_term, granted
 
 
 def raft_append(s, rid, term, prev_idx, prev_term):
-    # [term i64][prev_idx u32][prev_term i64][leader_commit u32] + 4 bytes the server requires
-    rop, rpay = rpc(s, OP_RAFT_APPEND, rid, struct.pack(">qIqII", term, prev_idx, prev_term, 0, 0))
+    # [term i64][leader u32][prev_idx i64][prev_term i64][leader_commit i64][count u32]
+    rop, rpay = rpc(s, OP_RAFT_APPEND, rid, struct.pack(">qIqqqI", term, 1, prev_idx, prev_term, 0, 0))
     assert rop == OP_RAFT_APPEND_RESP
-    resp_term, _, match_idx, ok = struct.unpack(">qIIB", rpay[:17])
+    resp_term, _, match_idx, ok = struct.unpack(">qIqB", rpay[:21])
     return resp_term, match_idx, ok
 
 
 def test_raft_hard_state_persists(srv_bin, data):
+    # Node 0 of a 3-node cluster whose other members never start: it keeps running
+    # elections, so terms are chosen far above the ones it reaches by itself.
     port = 17442
-    p = start_srv(srv_bin, port, data)
+    raft = ("--raft-id", "0", "--raft-peers", f"127.0.0.1:{port},127.0.0.1:17446,127.0.0.1:17447")
+    p = start_srv(srv_bin, port, data, extra=raft)
     try:
         s = socket.create_connection(("127.0.0.1", port), timeout=5)
-        assert raft_vote(s, 1, 5, 1) == (5, 1)
-        assert raft_vote(s, 2, 5, 2) == (5, 0), "voted twice in one term"
+        assert raft_vote(s, 1, 1000, 1) == (1000, 1)
+        assert raft_vote(s, 2, 1000, 2) == (1000, 0), "voted twice in one term"
         s.close()
     finally:
         p.send_signal(signal.SIGKILL)
         p.wait()
-    p = start_srv(srv_bin, port, data)
+    p = start_srv(srv_bin, port, data, extra=raft)
     try:
         s = socket.create_connection(("127.0.0.1", port), timeout=5)
-        # Term and vote survived the crash: no second vote in term 5, stale term rejected
-        assert raft_vote(s, 1, 5, 2) == (5, 0), "vote forgotten after restart"
-        assert raft_append(s, 2, 3, 0, 0) == (5, 0, 0)
-        # Heartbeat at prev_idx 0 verifies index 0 only
-        assert raft_append(s, 3, 6, 0, 0) == (6, 0, 1)
+        # Term and vote survived the crash: no second vote in term 1000 (a forgotten
+        # term would be 0 and grant it), and a stale term is rejected
+        resp_term, granted = raft_vote(s, 1, 1000, 2)
+        assert resp_term >= 1000 and granted == 0, "vote forgotten after restart"
+        resp_term, _, ok = raft_append(s, 2, 3, 0, 0)
+        assert resp_term >= 1000 and ok == 0
+        # A heartbeat at prev_idx 0 from a newer leader verifies index 0 only
+        assert raft_append(s, 3, resp_term + 10, 0, 0) == (resp_term + 10, 0, 1)
         s.close()
     finally:
         p.terminate()
