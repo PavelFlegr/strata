@@ -3302,6 +3302,8 @@
   (let conn_nonce (array 16 u8))
   (let conn_authed (array 8 u8))
   (let conn_db (array 8 u8))
+  ; All zero = no AUTH challenge outstanding (the stack may hold an earlier thread's)
+  (memset conn_nonce 0 16)
   (store64 conn_authed 0)
   (store64 conn_db 0)
   (let sub_slot -1)
