@@ -260,6 +260,10 @@ def test_snapshot_catch_up(nodes):
     c.close()
     wait_for(lambda: "log compacted" in leader.log_text(), "leader log compaction")
     assert os.path.exists(leader.data + ".snap.meta")
+    # The lagging node is the leader's only live follower during the transfer, so
+    # the cluster needs it back to commit anything
+    other = next(n for n in nodes if n is not leader and n is not lagger)
+    other.kill()
     lagger.start()
     wait_for(lambda: "installed snapshot" in lagger.log_text(), "snapshot install on the lagging node", 20)
     leader = wait_for_leader(nodes)
@@ -273,6 +277,11 @@ def test_snapshot_catch_up(nodes):
     assert get_row(r, 3105) == (1, 0, b""), "state from before the snapshot missing"
     assert get_row(r, 4500)[0] == 9, "entries after the snapshot not applied"
     assert r.rpc(OP_USE_DB, name_pay(b"tenant"))[0] == OP_OK and get_row(r, 1)[0] == 555
+    r.close()
+    other.start()
+    wait_caught_up(nodes, wait_for_leader(nodes))
+    r = other.conn(SECRET)
+    assert get_row(r, 4500)[0] == 9
     r.close()
     print(f"  [PASS] Node {lagger.nid} behind the compacted log caught up via snapshot transfer")
 
