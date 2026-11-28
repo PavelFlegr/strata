@@ -7,7 +7,7 @@ A fast, multi-database key-value & relational storage server written in [Lattice
 - **Pure `.lats` Source:** Every database module — storage indexes, CRC-32 WAL, blob arena, `io_uring` reactor, multi-DB server, CLI, and DST fuzzer — is written directly in `.lats` and compiled with `lattice` (user-space binaries link against glibc; the optional Ring-0 self-test ELF links against `boot.S`/`linker.ld`).
 - **Native Storage Core (`src/core/storage.lats`):** Open-addressed hash index with CRC-32 WAL (covering op + key + val + aux) + crash recovery, variable-length blob arena (`32 MiB`), TTL index, and sorted binary-search range scan.
 - **16-Shard `mmap` + Seqlock Engine (`src/server/lats_server.lats`):**
-  - 16 independent `mmap`-backed shards (`<data>.s0.idx`..`s15.idx`) with transparent 2× dynamic auto-grow, automatic WAL checkpoint/rotation, and pre-allocated `<data>.sN.wal` logs.
+  - 16 independent in-memory shards with transparent 2× dynamic auto-grow, automatic WAL checkpoint/rotation, and pre-allocated `<data>.sN.wal` logs. `<data>.s0.idx`..`s15.idx` are checkpoints, written only at WAL rotation (to a temp file, synced, then atomically renamed) and never modified in place, so after a crash recovery is always checkpoint + durable WAL.
   - Lock-free x86-TSO Seqlock `OP_GET` read path with local `LgIndexState` snapshot validation.
   - Pipelined TCP framing, `AF_UNIX` (`--unix`), opt-in UDP (`--udp`, read-only: `PING`/`GET` only, replies capped at 1400 bytes because datagram sources are spoofable), and Linux `io_uring` (`--uring`, 16 `SO_REUSEPORT` rings).
   - Tombstone-free (backward-shift) deletes keep probe chains short under insert/delete churn.
@@ -20,11 +20,11 @@ A fast, multi-database key-value & relational storage server written in [Lattice
   - Commits are atomic across shards: a CRC-protected intent record (`<data>.txlog`) is made durable before any row is applied and replayed at startup if a crash interrupts the commit.
   - Transactions idle for 30 s are aborted so an abandoned client can't pin version GC.
 - **Batches:**
-  - `PUT_BATCH` reserves WAL room and index capacity on every touched shard before applying any row (all-or-nothing).
+  - `PUT_BATCH` reserves WAL room and index capacity on every touched shard and writes a `.txlog` intent record before applying any row, so it is all-or-nothing across crashes too (a live intent record is replayed at startup).
   - `TX_BATCH` validates every sub-frame, reserves shard and blob space, and logs the raw batch as a durable intent record, so it is all-or-nothing even across a crash.
 - **Recovery:**
   - A torn WAL tail is truncated. A corrupt record followed by valid ones (mid-log corruption) stops startup with an error instead of silently discarding the later records.
-  - Blob and TTL log records written as part of a row write carry that row's WAL position and post-write values. They are made durable before the row changes, because the mmap'd `.idx` can reach disk at any time. At startup, a record whose row write never happened is undone and cancelled in place, so a crash can't pair a row with the wrong blob or TTL.
+  - Blob and TTL log records written as part of a row write carry that row's WAL position and post-write values. They are made durable no later than the row's WAL record. At startup, a record whose row write never happened is undone and cancelled in place, so a crash can't pair a row with the wrong blob or TTL.
   - Blob/TTL entries left without a row are purged at startup, and the FTS index is rebuilt from the stored blobs.
   - Blob/TTL logs from older versions are migrated automatically on first start.
 

@@ -315,10 +315,13 @@
   (let alen (load64 (+ st 64)))
   (let acap (load64 (+ st 72)))
   (if (|| (== arena 0) (> (+ alen dlen) acap)) (return -4))
+  ; The bytes go past arena_len first and are only claimed (arena_len advanced) once
+  ; the index has accepted the handle; a full index must not leak arena space.
   (if (> dlen 0) (mem_copy (+ arena alen) data dlen))
   (let handle (| (<< alen 24) (& dlen 0xFFFFFF)))
-  (store64 (+ st 64) (+ alen dlen))
-  (return (hash_upsert_raw st key handle aux 0 0))
+  (let r (hash_upsert_raw st key handle aux 0 0))
+  (if (>= r 0) (store64 (+ st 64) (+ alen dlen)))
+  (return r)
 )
 
 (fn hash_lookup_blob (st key out_len_ptr)
