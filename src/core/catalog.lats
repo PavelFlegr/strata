@@ -1,4 +1,8 @@
 ; Strata Relation & Schema Catalog
+;
+; Relations belong to one DB (db_id): names only need to be unique within a DB and
+; one tenant can't see or extend another tenant's relations. The 16 slots are a
+; shared pool, like views. The server persists the whole Catalog struct.
 
 (import "hal.lats")
 (import "wire.lats")
@@ -6,6 +10,12 @@
 (const MAX_CATALOG_RELS 16)
 (const MAX_CATALOG_ATTRS 8)
 (const MAX_NAME_LEN 32)
+; RESERVE_IDS keeps CATALOG_SEQS_PER_DB id sequences per DB: 0..2 are free-form
+; client sequences and catalog slot i owns sequence CATALOG_FIRST_SEQ_ID + i, so
+; seq ids are unique within every DB and stable across restarts (the catalog is
+; persisted). CATALOG_SEQS_PER_DB = CATALOG_FIRST_SEQ_ID + MAX_CATALOG_RELS.
+(const CATALOG_FIRST_SEQ_ID 3)
+(const CATALOG_SEQS_PER_DB 19)
 
 (struct CatalogAttr
   (id i64)
@@ -15,6 +25,7 @@
 
 (struct CatalogRel
   (used i64)
+  (db_id i64)
   (id i64)
   (seq_id i64)
   (name_len i64)
@@ -25,14 +36,12 @@
 
 (struct Catalog
   (next_rel_id i64)
-  (next_seq_id i64)
   (rels (array MAX_CATALOG_RELS CatalogRel))
 )
 
 (fn catalog_init ((c Catalog))
   (mem_zero c (sizeof Catalog))
   (set (arrow c next_rel_id) 3)
-  (set (arrow c next_seq_id) 3)
   (return 0)
 )
 
@@ -41,47 +50,70 @@
   (return (bytes_equal buf s slen))
 )
 
-(fn catalog_find_rel ((c Catalog) name nlen)
+(fn catalog_find_slot ((c Catalog) db_id name nlen)
   (let i 0)
   (while (< i MAX_CATALOG_RELS)
-    (if (!= (arrow (idx (arrow c rels) i) used) 0)
-      (if (== (catalog_name_eq (arrow (idx (arrow c rels) i) name) (arrow (idx (arrow c rels) i) name_len) name nlen) 1)
-        (return (idx (arrow c rels) i))
+    (let rp (struct CatalogRel) (idx (arrow c rels) i))
+    (if (&& (!= (arrow rp used) 0) (== (arrow rp db_id) db_id))
+      (if (== (catalog_name_eq (arrow rp name) (arrow rp name_len) name nlen) 1)
+        (return i)
       )
     )
     (set i (+ i 1))
   )
-  (return 0)
+  (return -1)
 )
 
-(fn catalog_register_rel ((c Catalog) name nlen)
-  (let existing (catalog_find_rel c name nlen))
-  (if (!= existing 0) (return existing))
-  (if (|| (<= nlen 0) (> nlen MAX_NAME_LEN)) (return 0))
+(fn catalog_find_rel ((c Catalog) db_id name nlen)
+  (let slot (catalog_find_slot c db_id name nlen))
+  (if (< slot 0) (return 0))
+  (return (idx (arrow c rels) slot))
+)
+
+; Starts a registration without touching the catalog: fills draft with db_id's
+; existing relation `name` or, if there is none, with a new relation in a free
+; slot. Attributes are then added to the draft and catalog_commit_rel installs it,
+; so a rejected request leaves the catalog unchanged. Returns the slot, -1 if the
+; name is invalid, -2 if every slot is taken.
+(fn catalog_draft_rel ((c Catalog) (draft CatalogRel) db_id name nlen)
+  (if (|| (<= nlen 0) (> nlen MAX_NAME_LEN)) (return -1))
+  (let existing (catalog_find_slot c db_id name nlen))
+  (if (>= existing 0)
+    (do
+      (mem_copy draft (idx (arrow c rels) existing) (sizeof CatalogRel))
+      (return existing)
+    )
+  )
   (let i 0)
   (while (< i MAX_CATALOG_RELS)
     (if (== (arrow (idx (arrow c rels) i) used) 0)
       (do
-        (let rp (struct CatalogRel) (idx (arrow c rels) i))
-        (mem_zero rp (sizeof CatalogRel))
-        (let rid (arrow c next_rel_id))
-        (let sid (arrow c next_seq_id))
-        (set (arrow c next_rel_id) (+ rid 1))
-        (set (arrow c next_seq_id) (+ sid 1))
-        (set (arrow rp used) 1)
-        (set (arrow rp id) rid)
-        (set (arrow rp seq_id) sid)
-        (set (arrow rp name_len) nlen)
-        (mem_copy (arrow rp name) name nlen)
-        (set (arrow rp attr_count) 0)
-        (return rp)
+        (mem_zero draft (sizeof CatalogRel))
+        (set (arrow draft used) 1)
+        (set (arrow draft db_id) db_id)
+        (set (arrow draft id) (arrow c next_rel_id))
+        (set (arrow draft seq_id) (+ CATALOG_FIRST_SEQ_ID i))
+        (set (arrow draft name_len) nlen)
+        (mem_copy (arrow draft name) name nlen)
+        (return i)
       )
     )
     (set i (+ i 1))
   )
+  (return -2)
+)
+
+; Installs a draft from catalog_draft_rel into its slot.
+(fn catalog_commit_rel ((c Catalog) slot (draft CatalogRel))
+  (if (== (arrow (idx (arrow c rels) slot) used) 0)
+    (set (arrow c next_rel_id) (+ (arrow c next_rel_id) 1))
+  )
+  (mem_copy (idx (arrow c rels) slot) draft (sizeof CatalogRel))
   (return 0)
 )
 
+; Returns the id (>= 1) of attribute aname, adding it if new; 0 if the name is
+; empty or longer than MAX_NAME_LEN, or the relation already has MAX_CATALOG_ATTRS.
 (fn catalog_add_attr ((rp CatalogRel) aname alen)
   (if (|| (<= alen 0) (> alen MAX_NAME_LEN)) (return 0))
   (let acnt (arrow rp attr_count))

@@ -176,16 +176,20 @@
 (global SRV_TTL_FD 8)
 (global SRV_TTL_WP 8)
 (global SRV_PITR_FD 8)
-(global SRV_DB_SEQS 2048)
+; MAX_DBS x CATALOG_SEQS_PER_DB i64 RESERVE_IDS counters, mirrored in .seqs
+(global SRV_DB_SEQS 9728)
 (global META_MTX 64)
 (global META_RWLOCK 64)
 (global BLOBS_IDX (struct LgIndexState))
 (global TTL_IDX (struct LgIndexState))
 (global SRV_CAT (struct Catalog))
+(global SRV_CAT_PATH 512)
 (global SRV_MVCC (struct MvccStore))
 (global SRV_VIEWS (struct ViewRegistry))
 (global SRV_CONS (struct ConstraintSet))
 (global SRV_FTS (struct FtsIndex))
+; Blob writes that could not be indexed because the FTS index was full
+(global SRV_FTS_REJECTED 8)
 (global SRV_RBAC (struct RbacStore))
 (global SRV_RAFT (struct RaftNode))
 (global SRV_SUB_FDS 128)
@@ -834,6 +838,22 @@
   (return cnt)
 )
 
+; Startup replay of one blob log record. The FTS index is in-memory only and is
+; rebuilt by replaying its updates in log order, which is the order they were
+; applied live (both happen under META_RWLOCK). So the rebuilt index is exactly the
+; live one, including which docs were left out because it was full.
+(fn blob_replay_upsert (key data blen)
+  (blobs_upsert_with_compact key data blen)
+  (if (== (fts_index_doc SRV_FTS key data blen) 0) (atomic_add64 SRV_FTS_REJECTED 1))
+  (return 0)
+)
+
+(fn blob_replay_delete (key)
+  (blobs_hash_delete BLOBS_IDX key)
+  (fts_remove_doc SRV_FTS key)
+  (return 0)
+)
+
 (fn recover_blobs_legacy (fd tmp)
   (let off 0)
   (let hdr (array 16 u8))
@@ -842,10 +862,10 @@
     (let blen (load64 (+ hdr 8)))
     (if (|| (< blen 0) (> blen 65536)) (break))
     (if (== blen 0)
-      (blobs_hash_delete BLOBS_IDX key)
+      (blob_replay_delete key)
       (do
         (if (!= (pread fd tmp blen (+ off 16)) blen) (break))
-        (blobs_upsert_with_compact key tmp blen)
+        (blob_replay_upsert key tmp blen)
       )
     )
     (set off (+ off 16 blen))
@@ -912,8 +932,8 @@
         (meta_record_cancel fd off)
         (do
           (if (== blen 0)
-            (blobs_hash_delete BLOBS_IDX key)
-            (blobs_upsert_with_compact key tmp blen)
+            (blob_replay_delete key)
+            (blob_replay_upsert key tmp blen)
           )
           (set cnt (+ cnt 1))
         )
@@ -1078,9 +1098,8 @@
   (return 0)
 )
 
-; Queues a 56-byte delta for every subscriber of db_id and flushes opportunistically.
-; Never blocks on a subscriber socket: a writer is never stalled by a slow reader.
-(fn publish_delta (db_id raw_id k1 k2 weight)
+; Queues a 56-byte delta for every subscriber of db_id (flush_subscribers sends it).
+(fn queue_delta (db_id raw_id k1 k2 weight)
   (if (<= (load64 SRV_SUB_COUNT) 0) (return 0))
   (let dframe (array 56 u8))
   (wire_write_header dframe OP_DELTA 0 44)
@@ -1093,7 +1112,6 @@
   (let si 0)
   (while (< si MAX_SUBSCRIBERS)
     (let ql (sub_queue_lock si))
-    (let queued 0)
     (pthread_mutex_lock ql)
     (let sfd (load64 (+ SRV_SUB_FDS (* si 8))))
     (if (&& (> sfd 0) (== (load64 (+ SRV_SUB_DBS (* si 8))) db_id))
@@ -1104,14 +1122,73 @@
           (do
             (memcpy (+ SRV_SUB_QBUF (* si SUB_QUEUE_CAP) qn) dframe 56)
             (store64 (+ SRV_SUB_QLEN (* si 8)) (+ qn 56))
-            (set queued 1)
           )
         )
       )
     )
     (pthread_mutex_unlock ql)
-    (if (!= queued 0) (sub_try_flush si))
     (set si (+ si 1))
+  )
+  (return 0)
+)
+
+; Sends every subscriber's queued deltas. Never blocks on a subscriber socket: a
+; writer is never stalled by a slow reader. Call after releasing the shard locks.
+(fn flush_subscribers ()
+  (if (<= (load64 SRV_SUB_COUNT) 0) (return 0))
+  (let si 0)
+  (while (< si MAX_SUBSCRIBERS)
+    (if (> (sub_queue_pending si) 0) (sub_try_flush si))
+    (set si (+ si 1))
+  )
+  (return 0)
+)
+
+; Called right after a row write is applied, with the key's shard wrlock still held:
+; writes to one key are serialised by that lock, so their deltas are queued in apply
+; order (publishing after the unlock let concurrent writes reach subscribers out of
+; order). The row went from (old_k1, old_k2) to (new_k1, new_k2); old_k1 = -1 means
+; there was no row (stored k1 is never negative), is_delete means there is none now.
+; Every applied write bumps the epoch; subscribers get a -1 retracting the old row
+; and a +1 for the new one, so a no-op delete or an identical rewrite sends nothing.
+(fn record_row_change (key old_k1 old_k2 is_delete new_k1 new_k2)
+  (let had_row (!= old_k1 -1))
+  (if (&& is_delete (! had_row)) (return 0))
+  (atomic_add64 SRV_EPOCH 1)
+  (if (&& had_row (! is_delete) (== old_k1 new_k1) (== old_k2 new_k2)) (return 0))
+  (let db_id (key_db_id key))
+  (let raw_id (unscope_key key))
+  (if had_row (queue_delta db_id raw_id old_k1 old_k2 -1))
+  (if (! is_delete) (queue_delta db_id raw_id new_k1 new_k2 1))
+  (return 0)
+)
+
+; posts_hash_upsert / posts_hash_delete on a shard index plus record_row_change.
+; Caller holds the key's shard wrlock (shard prepared); same return values.
+(fn shard_upsert_row ((st LgIndexState) key k1 k2)
+  (let old_k1 (posts_hash_lookup st key))
+  (let old_k2 (posts_hash_lookup_aux st key))
+  (let rc (posts_hash_upsert st key k1 k2))
+  (if (>= rc 0) (record_row_change key old_k1 old_k2 0 k1 k2))
+  (return rc)
+)
+
+(fn shard_delete_row ((st LgIndexState) key)
+  (let old_k1 (posts_hash_lookup st key))
+  (let old_k2 (posts_hash_lookup_aux st key))
+  (let rc (posts_hash_delete st key))
+  (if (> rc 0) (record_row_change key old_k1 old_k2 1 0 0))
+  (return rc)
+)
+
+; posts_hash_upsert_batch_be (rows are big-endian (key, k1, k2) triples) through
+; shard_upsert_row, in order, so duplicate keys in one batch are recorded correctly.
+(fn shard_upsert_rows_be ((st LgIndexState) rows_be count)
+  (let i 0)
+  (while (< i count)
+    (let p (+ rows_be (* i 24)))
+    (shard_upsert_row st (bswap64 (load64 p)) (bswap64 (load64 (+ p 8))) (bswap64 (load64 (+ p 16))))
+    (set i (+ i 1))
   )
   (return 0)
 )
@@ -1192,8 +1269,15 @@
     (do
       (let brc (blob_replace id (arrow m bptr) blen lsn k1 k2))
       (if (!= brc 0) (return (- 0 brc)))
-      (fts_remove_doc SRV_FTS id)
-      (fts_index_doc SRV_FTS id (arrow m bptr) blen)
+      ; fts_index_doc replaces the doc's previous postings itself
+      (if (== (fts_index_doc SRV_FTS id (arrow m bptr) blen) 0)
+        (do
+          (atomic_add64 SRV_FTS_REJECTED 1)
+          (printf "[strata-lats] FTS index full (%lld postings): db %lld key %lld is not searchable\n"
+                  FTS_MAX_POSTINGS (key_db_id id) (unscope_key id) 0)
+          (fflush 0)
+        )
+      )
       (set coupled 1)
     )
   )
@@ -1228,11 +1312,11 @@
   (let ok 1)
   (if (== (arrow m kind) MUT_DELETE)
     (do
-      (let drc (posts_hash_delete (arrow sh idx) id))
+      (let drc (shard_delete_row (arrow sh idx) id))
       (if (< drc 0) (set ok 0))
       (if (> drc 0) (set (arrow sh tombs) (+ (arrow sh tombs) 1)))
     )
-    (if (< (posts_hash_upsert (arrow sh idx) id (arrow m k1) (arrow m k2)) 0) (set ok 0))
+    (if (< (shard_upsert_row (arrow sh idx) id (arrow m k1) (arrow m k2)) 0) (set ok 0))
   )
   (mfence)
   (atomic_add64 (arrow sh seq) 1)
@@ -1279,10 +1363,7 @@
   (pthread_rwlock_unlock (arrow sh rwlock))
   (if (!= rc 0) (return rc))
   (shard_commit_wal sid target_wal)
-  (atomic_add64 SRV_EPOCH 1)
-  (let weight 1)
-  (if (== (arrow m kind) MUT_DELETE) (set weight -1))
-  (publish_delta db_id (arrow m raw_id) (arrow m k1) (arrow m k2) weight)
+  (flush_subscribers)
   (return 0)
 )
 
@@ -1321,6 +1402,7 @@
   (let tw (arrow (arrow sh idx) wal_len))
   (pthread_rwlock_unlock (arrow sh rwlock))
   (shard_commit_wal sid tw)
+  (flush_subscribers)
   (return 404)
 )
 
@@ -1531,7 +1613,7 @@
     (let rp (+ rows (* wi 24)))
     (let wkey (load64 rp))
     (let wsh (struct ShardSlot) (idx (arrow SHARDS_T slots) (shard_for_key wkey)))
-    (posts_hash_upsert (arrow wsh idx) wkey (load64 (+ rp 8)) (load64 (+ rp 16)))
+    (shard_upsert_row (arrow wsh idx) wkey (load64 (+ rp 8)) (load64 (+ rp 16)))
     (let pvp (struct MvccVersion) (idx (arrow SRV_MVCC versions) (load64 (+ vidx (* wi 8)))))
     (set (arrow pvp persisted) 1)
     (set wi (+ wi 1))
@@ -1577,7 +1659,7 @@
     (fatal_exit "cannot retire .txlog intent record; restart to replay it")
   )
   (unlock_shards touched)
-  (atomic_add64 SRV_EPOCH wcnt)
+  (flush_subscribers)
   (free rows)
   (free vidx)
   (return 0)
@@ -1855,21 +1937,125 @@
     )
   )
   (unlock_shards touched)
-  (if (== rc 0)
-    (do
-      (atomic_add64 SRV_EPOCH cnt)
-      (set i 0)
-      (while (< i cnt)
-        (let m (struct MutateReq) (+ reqs (* i msz)))
-        (let weight 1)
-        (if (== (arrow m kind) MUT_DELETE) (set weight -1))
-        (publish_delta db_id (arrow m raw_id) (arrow m k1) (arrow m k2) weight)
-        (set i (+ i 1))
-      )
-    )
-  )
+  (flush_subscribers)
   (free reqs)
   (return rc)
+)
+
+; .catalog file: [magic][Catalog struct][crc32 of the struct]
+(const CATALOG_FILE_MAGIC 0x3130475441435453)
+
+; Persists the catalog crash-safely: a complete new file is fsynced and then renamed
+; over .catalog, so a crash leaves the old or the new catalog, never a mix. Without
+; it a restart would hand a relation's slot (and so its RESERVE_IDS sequence) to a
+; differently named relation, which would get ids that were already issued.
+; Caller holds META_MTX. Returns 1 on success.
+(fn catalog_persist ()
+  (let n (sizeof Catalog))
+  (let buf (calloc 1 (+ n 16)))
+  (if (== buf 0) (return 0))
+  (store64 buf CATALOG_FILE_MAGIC)
+  (memcpy (+ buf 8) SRV_CAT n)
+  (store64 (+ buf 8 n) (crc32_ieee (+ buf 8) n))
+  (let tmp (array 520 u8))
+  (snprintf tmp 520 "%s.new" SRV_CAT_PATH 0 0)
+  (let fd (open tmp O_RDWR_CREAT_TRUNC FILE_MODE))
+  (let ok 0)
+  (if (>= fd 0)
+    (do
+      (set ok (pwrite_all fd buf (+ n 16) 0))
+      (if (&& (!= ok 0) (!= (load64 SRV_SYNC_IO) 0) (!= (fsync fd) 0)) (set ok 0))
+      (close fd)
+    )
+  )
+  (free buf)
+  (if (&& (!= ok 0) (< (rename tmp SRV_CAT_PATH) 0)) (set ok 0))
+  (if (&& (!= ok 0) (== (fsync_data_dir) 0)) (set ok 0))
+  (return ok)
+)
+
+; Installs a REGISTER_RELATION draft into its slot and persists the catalog,
+; restoring the previous in-memory state if that fails. Caller holds META_MTX.
+; Returns 0 on success or a wire error code.
+(fn catalog_install_persisted (slot (draft CatalogRel))
+  (let target (struct CatalogRel) (idx (arrow SRV_CAT rels) slot))
+  ; Re-registering a relation with only known attributes changes nothing
+  (if (== (bytes_equal target draft (sizeof CatalogRel)) 1) (return 0))
+  (let prev (struct CatalogRel))
+  (memcpy prev target (sizeof CatalogRel))
+  (let prev_next_rel_id (arrow SRV_CAT next_rel_id))
+  (catalog_commit_rel SRV_CAT slot draft)
+  (if (== (catalog_persist) 1) (return 0))
+  (memcpy target prev (sizeof CatalogRel))
+  (set (arrow SRV_CAT next_rel_id) prev_next_rel_id)
+  (return 500)
+)
+
+; Startup: loads .catalog (none yet = empty catalog). A damaged file is fatal:
+; starting with a partial catalog would re-issue relation ids and sequences.
+(fn catalog_load (data_path)
+  (catalog_init SRV_CAT)
+  (snprintf SRV_CAT_PATH 512 "%s.catalog" data_path 0 0)
+  (let fd (open SRV_CAT_PATH 0 0))
+  (if (< fd 0) (return 0))
+  (let n (sizeof Catalog))
+  (let buf (calloc 1 (+ n 16)))
+  (if (== buf 0) (fatal_exit "cannot load .catalog"))
+  (let r (pread fd buf (+ n 16) 0))
+  (close fd)
+  (if (> r 0)
+    (do
+      (if (|| (!= r (+ n 16)) (!= (load64 buf) CATALOG_FILE_MAGIC)
+              (!= (load64 (+ buf 8 n)) (crc32_ieee (+ buf 8) n)))
+        (fatal_exit "corrupt .catalog")
+      )
+      (memcpy SRV_CAT (+ buf 8) n)
+    )
+  )
+  (free buf)
+  (return 0)
+)
+
+; Startup: loads the RESERVE_IDS counters. Files from before relations got their
+; own sequences hold 4 counters per DB; they are migrated (tmp + rename) to
+; CATALOG_SEQS_PER_DB per DB, keeping every counter. Current files are extended to
+; full size before first use, so a file of exactly the legacy size is a legacy one.
+(fn seqs_load (data_path)
+  (let seq_path (array 512 u8))
+  (snprintf seq_path 512 "%s.seqs" data_path 0 0)
+  (let fd (open seq_path O_RDWR_CREAT FILE_MODE))
+  (if (< fd 0) (fatal_exit "cannot open .seqs"))
+  (let full_bytes (* MAX_DBS CATALOG_SEQS_PER_DB 8))
+  (let legacy_bytes (* MAX_DBS 4 8))
+  (if (== (lseek fd 0 2) legacy_bytes)
+    (do
+      (let legacy (array 2048 u8))
+      (if (!= (pread fd legacy legacy_bytes 0) legacy_bytes) (fatal_exit "cannot read legacy .seqs"))
+      (memset SRV_DB_SEQS 0 full_bytes)
+      (let i 0)
+      (while (< i (* MAX_DBS 4))
+        (let db (udiv i 4))
+        (let seq (- i (* db 4)))
+        (store64 (+ SRV_DB_SEQS (* (+ (* db CATALOG_SEQS_PER_DB) seq) 8)) (load64 (+ legacy (* i 8))))
+        (set i (+ i 1))
+      )
+      (let tmp (array 520 u8))
+      (snprintf tmp 520 "%s.new" seq_path 0 0)
+      (let nfd (open tmp O_RDWR_CREAT_TRUNC FILE_MODE))
+      (if (|| (< nfd 0) (== (pwrite_all nfd SRV_DB_SEQS full_bytes 0) 0) (!= (fsync nfd) 0)
+              (< (rename tmp seq_path) 0))
+        (fatal_exit "cannot migrate .seqs")
+      )
+      (fsync_data_dir)
+      (close fd)
+      (store64 SRV_SEQ_FD nfd)
+      (return 0)
+    )
+  )
+  (if (!= (ftruncate fd full_bytes) 0) (fatal_exit "cannot size .seqs"))
+  (pread fd SRV_DB_SEQS full_bytes 0)
+  (store64 SRV_SEQ_FD fd)
+  (return 0)
 )
 
 ; Every request runs inside the in-flight gate: once shutdown starts, new requests
@@ -2133,7 +2319,7 @@
             (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) s))
             (atomic_add64 (arrow sh seq) 1)
             (mfence)
-            (posts_hash_upsert_batch_be (arrow sh idx) (+ scratch (idx boffs s)) bc)
+            (shard_upsert_rows_be (arrow sh idx) (+ scratch (idx boffs s)) bc)
             (mfence)
             (atomic_add64 (arrow sh seq) 1)
           )
@@ -2151,7 +2337,7 @@
       (if (== (txlog_clear) 0) (fatal_exit "cannot retire .txlog intent record; restart to replay it"))
       (unlock_shards bcnts)
       (pthread_mutex_unlock META_MTX)
-      (atomic_add64 SRV_EPOCH cnt)
+      (flush_subscribers)
       (return (wire_build_ok rep req_id (load64 SRV_EPOCH) (total_post_count) cnt cnt))
     )
   )
@@ -2306,8 +2492,8 @@
       (if (< plen 8) (return (wire_build_err rep req_id 3)))
       (let seq_id (wire_read_u32 payload 0))
       (let cnt (wire_read_u32 payload 4))
-      (if (|| (>= seq_id 4) (<= cnt 0)) (return (wire_build_err rep req_id 4)))
-      (let soff (* (+ (* db_id 4) seq_id) 8))
+      (if (|| (>= seq_id CATALOG_SEQS_PER_DB) (<= cnt 0)) (return (wire_build_err rep req_id 4)))
+      (let soff (* (+ (* db_id CATALOG_SEQS_PER_DB) seq_id) 8))
       (let cur (load64 (+ SRV_DB_SEQS soff)))
       (if (<= cur 0) (set cur 1))
       (let next_val (+ cur cnt))
@@ -2315,7 +2501,8 @@
       (let sfd (load64 SRV_SEQ_FD))
       (if (>= sfd 0)
         (do
-          (let wok (pwrite_all sfd SRV_DB_SEQS 2048 0))
+          ; Only this counter changed: an aligned 8-byte write can't tear the others
+          (let wok (pwrite_all sfd (+ SRV_DB_SEQS soff) 8 soff))
           (let sok 1)
           (if (&& (!= wok 0) (!= (load64 SRV_SYNC_IO) 0) (!= (fdatasync sfd) 0)) (set sok 0))
           (if (|| (== wok 0) (== sok 0))
@@ -2513,12 +2700,15 @@
       (if (< plen 4) (return (wire_build_err rep req_id 3)))
       (let rlen (wire_read_u16 payload 0))
       (if (> (+ 2 rlen 2) plen) (return (wire_build_err rep req_id 3)))
-      (let rel (struct CatalogRel) (catalog_register_rel SRV_CAT (+ payload 2) rlen))
-      (if (== rel 0) (return (wire_build_err rep req_id 4)))
-      (let pos (+ 2 rlen))
-      (let acnt (wire_read_u16 payload pos))
+      (let acnt (wire_read_u16 payload (+ 2 rlen)))
       (if (> acnt 64) (return (wire_build_err rep req_id 400)))
-      (set pos (+ pos 2))
+      ; The request is applied to a draft that is installed only once all of it is
+      ; valid, so a rejected request burns no slot and adds no attributes.
+      (let draft (struct CatalogRel))
+      (let slot (catalog_draft_rel SRV_CAT draft db_id (+ payload 2) rlen))
+      (if (== slot -1) (return (wire_build_err rep req_id 400)))
+      (if (< slot 0) (return (wire_build_err rep req_id 4)))
+      (let pos (+ 2 rlen 2))
       (let wpos 22)
       (let i 0)
       (while (< i acnt)
@@ -2526,15 +2716,19 @@
         (let alen (wire_read_u16 payload pos))
         (set pos (+ pos 2))
         (if (> (+ pos alen) plen) (return (wire_build_err rep req_id 3)))
-        (let aid (catalog_add_attr rel (+ payload pos) alen))
+        (let aid (catalog_add_attr draft (+ payload pos) alen))
+        ; Empty or over-long name, or more than MAX_CATALOG_ATTRS distinct attributes
+        (if (== aid 0) (return (wire_build_err rep req_id 400)))
         (wire_put_u16 rep wpos aid)
         (set wpos (+ wpos 2))
         (set pos (+ pos alen))
         (set i (+ i 1))
       )
+      (let install_err (catalog_install_persisted slot draft))
+      (if (!= install_err 0) (return (wire_build_err rep req_id install_err)))
       (wire_write_header rep OP_RELATION_DESC req_id (+ 10 (* acnt 2)))
-      (wire_put_u32 rep 12 (arrow rel id))
-      (wire_put_u32 rep 16 (arrow rel seq_id))
+      (wire_put_u32 rep 12 (arrow draft id))
+      (wire_put_u32 rep 16 (arrow draft seq_id))
       (wire_put_u16 rep 20 acnt)
       (return wpos)
     )
@@ -2544,7 +2738,7 @@
       (if (< plen 2) (return (wire_build_err rep req_id 3)))
       (let rlen (wire_read_u16 payload 0))
       (if (> (+ 2 rlen) plen) (return (wire_build_err rep req_id 3)))
-      (let rel (struct CatalogRel) (catalog_find_rel SRV_CAT (+ payload 2) rlen))
+      (let rel (struct CatalogRel) (catalog_find_rel SRV_CAT db_id (+ payload 2) rlen))
       (if (== rel 0) (return (wire_build_err rep req_id 404)))
       (let wpos 12)
       (wire_put_u32 rep wpos (arrow rel id))
@@ -2966,7 +3160,7 @@
   (return -1)
 )
 
-; Releases slot if fd still owns it (publish_delta may already have cut a slow
+; Releases slot if fd still owns it (queue_delta may already have cut a slow
 ; subscriber off and the slot been reassigned). Takes the send lock too, so no
 ; flusher can be writing to fd when the caller closes it.
 (fn sub_unregister (slot fd)
@@ -3742,7 +3936,7 @@
     (let key (load64 (+ orphans (* i 8))))
     (if (!= is_blob 0)
       (do
-        (blobs_hash_delete BLOBS_IDX key)
+        (blob_replay_delete key)
         (persist_blob_record key 0 0 0 0 0 META_STANDALONE)
       )
       (do
@@ -3757,20 +3951,14 @@
   (return cnt)
 )
 
-; The FTS index is in-memory only; rebuild it from the recovered blobs.
-(fn rebuild_fts_index ()
-  (let i 0)
-  (while (&& (< i (arrow BLOBS_IDX capacity)) (< (arrow SRV_FTS live) FTS_MAX_POSTINGS))
-    (let sk (load64 (+ (arrow BLOBS_IDX keys) (* i 8))))
-    (if (> sk 0)
-      (do
-        (let key (- sk 1))
-        (let blen_buf (array 8 u8))
-        (let bptr (blobs_hash_lookup_blob BLOBS_IDX key blen_buf))
-        (if (&& (!= bptr 0) (> (load64 blen_buf) 0)) (fts_index_doc SRV_FTS key bptr (load64 blen_buf)))
-      )
+; Startup: reports blob writes that could not be indexed while replaying them.
+(fn report_fts_overflow ()
+  (if (> (load64 SRV_FTS_REJECTED) 0)
+    (do
+      (printf "[strata-lats] FTS index full (%lld postings): %lld replayed blob writes are not searchable\n"
+              FTS_MAX_POSTINGS (load64 SRV_FTS_REJECTED) 0 0)
+      (fflush 0)
     )
-    (set i (+ i 1))
   )
   (return 0)
 )
@@ -4012,11 +4200,7 @@
     (store64 SRV_PITR_SEQ pscan)
     (set pscan (+ pscan 1))
   )
-  (let seq_path (array 512 u8))
-  (snprintf seq_path 512 "%s.seqs" data_path 0 0)
-  (let seq_fd (open seq_path O_RDWR_CREAT FILE_MODE))
-  (store64 SRV_SEQ_FD seq_fd)
-  (if (>= seq_fd 0) (pread seq_fd SRV_DB_SEQS 2048 0))
+  (seqs_load data_path)
   (let ttl_path (array 512 u8))
   (snprintf ttl_path 512 "%s.ttls" data_path 0 0)
   (store64 SRV_TTL_FD (open ttl_path O_RDWR_CREAT FILE_MODE))
@@ -4040,6 +4224,8 @@
   (snprintf bpath 512 "%s.blobs" data_path 0 0)
   (store64 SRV_BLOB_FD (open bpath O_RDWR_CREAT FILE_MODE))
   (if (|| (< (load64 SRV_TTL_FD) 0) (< (load64 SRV_BLOB_FD) 0)) (fatal_exit "cannot open blob/TTL logs"))
+  ; Blob log replay rebuilds the FTS index as it goes
+  (fts_init SRV_FTS)
   ; Shards are replayed, so coupled blob/TTL records can be checked against them
   (recover_ttls_from_disk ttl_path)
   (recover_blobs_from_disk bpath)
@@ -4065,15 +4251,14 @@
       )
     )
   )
-  (catalog_init SRV_CAT)
+  (catalog_load data_path)
   (mvcc_init SRV_MVCC)
   (view_reg_init SRV_VIEWS)
   (constraints_init SRV_CONS)
-  (fts_init SRV_FTS)
   (if (< (recover_txlog) 0) (fatal_exit "cannot replay committed TX/batch from .txlog"))
   (purge_orphan_meta BLOBS_IDX 1)
   (purge_orphan_meta TTL_IDX 0)
-  (rebuild_fts_index)
+  (report_fts_overflow)
   (raft_init SRV_RAFT 0 3)
   (if (!= use_udp 0)
     (do
