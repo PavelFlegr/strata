@@ -1451,7 +1451,7 @@
   )
   (pthread_rwlock_wrlock META_RWLOCK)
   (let exp (ttl_hash_lookup TTL_IDX id))
-  (let expired (&& (> exp 0) (>= (now_ms) exp)))
+  (let expired (&& (> exp 0) (>= (op_clock_ms) exp)))
   (if expired (mutate_side_effects m sh))
   (pthread_rwlock_unlock META_RWLOCK)
   (if (! expired)
@@ -1468,11 +1468,22 @@
   (return 404)
 )
 
+; Called before a write that can keep a row's blob (upsert without one): an expired
+; row is absent, so it is deleted first instead of handing its blob to the new row,
+; which would otherwise depend on whether a read had reaped it yet. op_clock_ms
+; keeps this deterministic when Raft applies the write. Returns 1, or 0 if the
+; delete couldn't be logged. Caller holds no shard lock.
+(fn reap_if_expired (id)
+  (if (== (key_ttl_expired id (op_clock_ms)) 0) (return 1))
+  (return (!= (expire_key id) 500))
+)
+
 ; Returns 0 on success, 409 for an invalid frame or a constraint violation, else
 ; the code from apply_mutate.
 (fn apply_mutate_frame (payload plen db_id)
   (let m (struct MutateReq))
   (if (== (parse_mutate_frame payload plen db_id m) 0) (return 409))
+  (if (&& (!= (arrow m kind) MUT_DELETE) (== (reap_if_expired (arrow m id)) 0)) (return 500))
   (return (apply_mutate m db_id))
 )
 
@@ -1588,6 +1599,20 @@
       )
     )
     (set vi (+ vi 1))
+  )
+  ; Written keys that expired are deleted first (a TX that also read one then
+  ; fails validation below, as for any other change to it)
+  (let ei 0)
+  (while (< ei wcnt)
+    (if (== (reap_if_expired (load64 (+ rows (* ei 24)))) 0)
+      (do
+        (mvcc_abort SRV_MVCC tid)
+        (free rows)
+        (free vidx)
+        (return 500)
+      )
+    )
+    (set ei (+ ei 1))
   )
   (let wcounts (array 16 i64))
   (let touched (array 16 i64))
@@ -1874,6 +1899,17 @@
       (free reqs)
       (return rc)
     )
+  )
+  (set i 0)
+  (while (&& (!= write_intent 0) (< i cnt))
+    (let m (struct MutateReq) (+ reqs (* i msz)))
+    (if (&& (!= (arrow m kind) MUT_DELETE) (== (reap_if_expired (arrow m id)) 0))
+      (do
+        (free reqs)
+        (return 500)
+      )
+    )
+    (set i (+ i 1))
   )
   (let nrec (array 16 i64))
   (let ngrow (array 16 i64))
@@ -2328,6 +2364,13 @@
         (store64 (+ dst 8) (load64 (+ p 8)))
         (store64 (+ dst 16) (load64 (+ p 16)))
         (set (idx bcur sid) (+ (idx bcur sid) 24))
+        (set i (+ i 1))
+      )
+      (set i 0)
+      (while (< i cnt)
+        (if (== (reap_if_expired (bswap64 (load64 (+ scratch (* i 24))))) 0)
+          (return (wire_build_err rep req_id 500))
+        )
         (set i (+ i 1))
       )
       ; All-or-nothing, like TX_COMMIT: under META_MTX (the .txlog slot is shared
