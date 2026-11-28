@@ -1336,6 +1336,21 @@
   (return 0)
 )
 
+; Peer p accepted an RPC we sent at sent_us as leader of term. Caller holds RAFT_MTX.
+(fn raft_record_peer_ack (p term sent_us)
+  (if (&& (== (arrow SRV_RAFT current_term) term) (== (arrow SRV_RAFT role) RAFT_LEADER))
+    (store64 (+ SRV_RAFT_ACK_SENT_US (* p 8)) sent_us)
+  )
+  (return 0)
+)
+
+(fn raft_note_peer_ack (p term sent_us)
+  (pthread_mutex_lock RAFT_MTX)
+  (raft_record_peer_ack p term sent_us)
+  (pthread_mutex_unlock RAFT_MTX)
+  (return 0)
+)
+
 ; Leader: streams our snapshot to peer p (whose next entries were compacted). Returns
 ; 0 when done or to retry later, -1 on I/O error.
 (fn peer_send_snapshot (p fd req resp)
@@ -1356,8 +1371,6 @@
   (let leader (== (arrow SRV_RAFT role) RAFT_LEADER))
   (pthread_mutex_unlock RAFT_MTX)
   (if (! leader) (return 0))
-  (printf "[strata-lats] raft: sending snapshot at index %lld to node %lld\n" snap_index p 0 0)
-  (fflush 0)
   (let pay (+ req WIRE_HDR_SIZE))
   (let path (array 512 u8))
   (let installed 0)
@@ -1394,6 +1407,7 @@
       (wire_put_u32 pay 28 f)
       (wire_put_i64 pay 32 off)
       (store8 (+ pay 40) flags)
+      (let sent_us (mono_us))
       (if (!= (peer_rpc fd OP_RAFT_SNAPSHOT req (+ SNAP_REQ_HDR n) resp 64) OP_RAFT_SNAPSHOT_RESP)
         (do
           (if (>= sfd 0) (close sfd))
@@ -1414,10 +1428,20 @@
           (set ok 0)
         )
       )
+      ; An accepted chunk confirms our leadership like an append ack, so a long
+      ; transfer doesn't trip check-quorum (or stall read-index)
+      (if (!= ok 0) (raft_note_peer_ack p term sent_us))
       (if (|| (== ok 0) installed)
         (do
           (if (>= sfd 0) (close sfd))
-          (if (== ok 0) (return 0))
+          (if (== ok 0)
+            (do
+              ; Refused (e.g. the follower is restarting to load a snapshot): back
+              ; off instead of restarting the transfer in a tight loop
+              (usleep RAFT_HEARTBEAT_US)
+              (return 0)
+            )
+          )
           (set f SNAP_FILE_COUNT)
           (break)
         )
@@ -1433,6 +1457,8 @@
       (pthread_mutex_lock RAFT_MTX)
       (raft_leader_ack SRV_RAFT term p snap_index)
       (pthread_mutex_unlock RAFT_MTX)
+      (printf "[strata-lats] raft: node %lld has our snapshot at index %lld\n" p snap_index 0 0)
+      (fflush 0)
     )
   )
   (return 0)
@@ -1492,9 +1518,7 @@
   (if (!= success 0)
     (do
       (raft_leader_ack SRV_RAFT rterm p match_idx)
-      (if (&& (== rterm term) (== (arrow SRV_RAFT current_term) term) (== (arrow SRV_RAFT role) RAFT_LEADER))
-        (store64 (+ SRV_RAFT_ACK_SENT_US (* p 8)) sent_us)
-      )
+      (if (== rterm term) (raft_record_peer_ack p term sent_us))
     )
     (raft_leader_handle_reject SRV_RAFT rterm p follower_last)
   )
