@@ -10,11 +10,11 @@ A fast, multi-database key-value & relational storage server written in [Lattice
   - 16 independent `mmap`-backed shards (`<data>.s0.idx`..`s15.idx`) with transparent 2× dynamic auto-grow, automatic WAL checkpoint/rotation, and pre-allocated `<data>.sN.wal` logs.
   - Lock-free x86-TSO Seqlock `OP_GET` read path with local `LgIndexState` snapshot validation.
   - Pipelined TCP framing, `AF_UNIX` (`--unix`), opt-in UDP (`--udp`, read-only: `PING`/`GET` only, replies capped at 1400 bytes because datagram sources are spoofable), and Linux `io_uring` (`--uring`, 16 `SO_REUSEPORT` rings).
-  - Tombstone-free (backward-shift) deletes keep probe chains short under insert/delete churn.
+  - Shard deletes write a tombstone (`-1`) so only the deleted key's slot changes in the crash-exposed `mmap` index; tombstones count toward the 75% load factor, so delete churn triggers a same-size rehash that drops them. The in-memory TTL and blob tables use tombstone-free backward-shift deletes.
 - **PostgreSQL-Style Shared Multi-Database Isolation:**
   - `OP_CREATE_DB` (`0x0B`), `OP_USE_DB` (`0x0C`), `OP_LIST_DBS` (`0x0D`) persisted in `<data>.dbs`.
   - All databases (including `default`) enforce a strict 48-bit non-negative key domain (`0..2^48-1`, returning `400` otherwise) so namespaces are strictly disjoint.
-- **Features:** SSI MVCC write-skew detection (`409`) with slot/version GC, HMAC-SHA256 `AUTH` with one-time challenge nonces, RBAC users (`--user`), TTL expiration, full-text search (`FTS_SEARCH`), per-DB views and `CHECK` constraints, Raft log, PITR segments, per-shard replication (`REPL_PULL`), `/healthz`, deterministic simulation testing (`src/dst/main.lats`), and CLI (`src/cli/main.lats`).
+- **Features:** SSI MVCC write-skew detection (`409`) with slot/version GC, HMAC-SHA256 `AUTH` with one-time challenge nonces, RBAC users (`--user`), TTL expiration, full-text search (`FTS_SEARCH`), per-DB views and `CHECK` constraints, Raft log (term/vote persisted in `<data>.raft`), PITR segments, per-shard replication (`REPL_PULL`), `/healthz`, deterministic simulation testing (`src/dst/main.lats`), and CLI (`src/cli/main.lats`).
 - **Transactions:**
   - `TX_READ` records the shard value it saw; `TX_COMMIT` returns `409` if a plain `MUTATE`/`PUT_BATCH` changed it since, so transactions never silently overwrite newer non-transactional writes.
   - Commits are atomic across shards: a CRC-protected intent record (`<data>.txlog`) is made durable before any row is applied and replayed at startup if a crash interrupts the commit.
@@ -43,7 +43,7 @@ Measured on the same Linux x86-64 host (localhost, 30,000-row table; PostgreSQL 
 
 ## Building
 
-Requires only the [Lattice](https://github.com/PavelFlegr/lattice) compiler (`LATTICE=/path/to/lattice`):
+Requires the [Lattice](https://github.com/PavelFlegr/lattice) compiler (`LATTICE=/path/to/lattice`). Linking the optional Ring-0 ELF also needs `boot.S`/`linker.ld` from a sibling checkout of the Odin `strata` repo (`STRATA_KERNEL_DIR`, default `../strata/src/kernel`); without it `make kernel` only builds and checks `build/kernel.o`.
 
 ```bash
 # Build everything (freestanding core, tests, server, CLI, DST, Ring-0 kernel)
@@ -51,6 +51,12 @@ make LATTICE=../lattice/lattice
 
 # Or build just the server
 make lats-server LATTICE=../lattice/lattice
+
+# End-to-end regression suites against a live server (slower than `make test`)
+make regress LATTICE=../lattice/lattice
+
+# Benchmark binaries: pipelined GET client and storage microbenchmarks
+make bench-client microbench LATTICE=../lattice/lattice
 ```
 
 ## Running
@@ -73,6 +79,12 @@ Users for `OP_USER_AUTH` (role `reader`, `writer` or `admin`; repeatable). Passw
 ./build/strata-lats-server --auth-secret "$SECRET" --user alice:pw1:writer --user bob:pw2:reader
 ```
 
+`--user` requires `--auth-secret` (the server refuses to start otherwise, since without a secret authentication isn't enforced). The CLI authenticates with the shared secret via the `OP_AUTH` HMAC challenge:
+
+```bash
+./build/strata-lats-cli --port 7430 --auth-secret "$SECRET" stats
+```
+
 Replication: `OP_REPL_PULL` takes `[from i64][shard u32]` and returns that shard's raw 32-byte WAL records starting at absolute record number `from`. It returns `410` if the records were already rotated away and `416` if `from` is ahead of the shard. Positions survive WAL rotation and restarts (`<data>.replbase`), so a replica pulls each of the 16 shards.
 
 Health & metrics (`GET /healthz` returns `200`, or `503` while shutting down; other paths return `404`):
@@ -87,7 +99,7 @@ curl http://127.0.0.1:9430/healthz
 - `src/core/` — Freestanding core modules (`lats_core`, `hal`, `wire`, `catalog`, `crypto`, `mvcc`, `raft`, `query_engine`).
 - `src/server/lats_server.lats` — Multi-DB server (16-shard `mmap`, Seqlock, WAL, blobs, MVCC, Auth, HTTP `/healthz`).
 - `src/server/io_uring.lats` — Zero-dependency raw Linux `io_uring` reactor.
-- `src/cli/main.lats` — Lightweight native CLI (`18 KiB`).
+- `src/cli/main.lats` — Lightweight native CLI (`--auth-secret` for HMAC challenge auth).
 - `src/dst/main.lats` — Deterministic simulation tester (crash/recovery fuzzing).
 - `src/kernel/kernel.lats` — Freestanding Ring-0 KVM unikernel target.
 - `src/test/core_test.lats` — Self-test suite verifying storage, WAL recovery, range scans, blobs, SSI MVCC, and crypto.
