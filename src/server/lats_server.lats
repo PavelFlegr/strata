@@ -2567,14 +2567,16 @@
         )
       )
       (let wlen (arrow rsh wal_flushed))
-      (let off (* (- from_ep wbase) 32))
-      (if (> off wlen)
+      ; Compare in records before converting to bytes: a huge client-supplied from_ep
+      ; would overflow (* rec 32) to a small or negative offset into wal_buf.
+      (if (> (- from_ep wbase) (udiv wlen 32))
         (do
           ; Ahead of anything this shard has written: the replica's position is invalid
           (pthread_rwlock_unlock (arrow rsh rwlock))
           (return (wire_build_err rep req_id 416))
         )
       )
+      (let off (* (- from_ep wbase) 32))
       (let avail (- wlen off))
       (if (> avail 64992) (set avail 64992))
       (set avail (& avail (~ 31)))
