@@ -2174,24 +2174,46 @@
       (if (== (key_valid_for_db db_id raw_k) 0) (return (wire_build_err rep req_id 400)))
       (let key (scope_key db_id raw_k))
       (let ttl_ms (wire_read_i64 payload 12))
+      ; The shard rdlock keeps the row from being deleted (which clears its TTL)
+      ; between the existence check and the TTL change, so no TTL outlives its row.
+      ; Lock order: META_MTX (held) -> shard -> META_RWLOCK.
+      (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) (shard_for_key key)))
+      (pthread_rwlock_rdlock (arrow sh rwlock))
       (pthread_rwlock_wrlock META_RWLOCK)
+      (let now (now_ms))
+      (let prev_exp (ttl_hash_lookup TTL_IDX key))
       (let ttl_err 0)
-      (if (<= ttl_ms 0)
-        (do
-          (ttl_hash_delete TTL_IDX key)
-          (if (== (persist_ttl_record key 0 0 0 0 META_STANDALONE) 0) (set ttl_err 500))
-        )
-        (do
-          (let now (now_ms))
-          (let exp (+ now ttl_ms))
-          (if (< exp now) (set exp 0x7FFFFFFFFFFFFFFF))
-          (if (< (ttl_hash_upsert TTL_IDX key exp 0) 0)
-            (set ttl_err 503)
-            (if (== (persist_ttl_record key exp 0 0 0 META_STANDALONE) 0) (set ttl_err 500))
+      ; A key whose TTL already passed is absent, as on every read path
+      (if (|| (== (posts_hash_lookup (arrow sh idx) key) -1) (&& (> prev_exp 0) (>= now prev_exp)))
+        (set ttl_err 404)
+        (if (<= ttl_ms 0)
+          ; Log first: the in-memory delete can't fail, so memory and disk stay equal
+          (if (== (persist_ttl_record key 0 0 0 0 META_STANDALONE) 0)
+            (set ttl_err 500)
+            (ttl_hash_delete TTL_IDX key)
+          )
+          (do
+            (let exp (+ now ttl_ms))
+            (if (< exp now) (set exp 0x7FFFFFFFFFFFFFFF))
+            ; Memory first (it can run out of room), then log; if the log write
+            ; fails, restore the previous in-memory TTL so the 500 changes nothing.
+            (if (< (ttl_hash_upsert TTL_IDX key exp 0) 0)
+              (set ttl_err 503)
+              (if (== (persist_ttl_record key exp 0 0 0 META_STANDALONE) 0)
+                (do
+                  (set ttl_err 500)
+                  (if (> prev_exp 0)
+                    (ttl_hash_upsert TTL_IDX key prev_exp 0)
+                    (ttl_hash_delete TTL_IDX key)
+                  )
+                )
+              )
+            )
           )
         )
       )
       (pthread_rwlock_unlock META_RWLOCK)
+      (pthread_rwlock_unlock (arrow sh rwlock))
       (if (!= ttl_err 0) (return (wire_build_err rep req_id ttl_err)))
       (meta_sync)
       (return (wire_build_ok rep req_id (load64 SRV_EPOCH) 0 0 ttl_ms))
