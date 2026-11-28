@@ -26,11 +26,16 @@ OP_TX_WRITE = 0x22
 OP_TX_COMMIT = 0x23
 OP_TX_ABORT = 0x24
 OP_PUT_BATCH = 0x29
+OP_RAFT_VOTE = 0x30
+OP_RAFT_APPEND = 0x31
 OP_OK = 0x80
 OP_ERR = 0x81
 OP_ROW_DATA = 0x83
 OP_STATS_DATA = 0x87
 OP_TX_ID = 0x8C
+OP_RAFT_VOTE_RESP = 0x8D
+OP_RAFT_APPEND_RESP = 0x8E
+OP_PING = 0x01
 
 
 def recv_exact(s, n):
@@ -130,8 +135,10 @@ def main():
             rpc(s, OP_TX_ABORT, rid, struct.pack(">q", t_check)); rid += 1
             print("  [PASS] #4  TX_ABORT cannot undo committed TX")
 
-            # 5: Negative OP_REPL_PULL offset returns 400 (no SIGSEGV / memory leak)
-            rop, rpay = rpc(s, OP_REPL_PULL, rid, struct.pack(">q", -1000)); rid += 1
+            # 5: Negative OP_REPL_PULL offset returns 400 (no SIGSEGV / memory leak).
+            # Full 12-byte [from i64][shard u32] payload, so this hits the from < 0 check
+            # rather than the short-payload check.
+            rop, rpay = rpc(s, OP_REPL_PULL, rid, struct.pack(">qI", -1000, 0)); rid += 1
             assert rop == OP_ERR and err_code(rpay) == 400
             print("  [PASS] #5  Negative OP_REPL_PULL rejected with 400")
 
@@ -162,7 +169,7 @@ def main():
             p.send_signal(signal.SIGKILL)
             p.wait()
 
-        # Restart and verify ALL 40,001 rows survived SIGKILL!
+        # Restart and verify all 20,008 rows survived SIGKILL
         p2 = start_srv(srv_bin, port, data)
         try:
             s = socket.create_connection(("127.0.0.1", port), timeout=5)
@@ -204,7 +211,115 @@ def main():
             p3.terminate()
             p3.wait()
 
+        test_raft_hard_state_persists(srv_bin, os.path.join(td, "raft.img"))
+        test_user_requires_auth_secret(srv_bin, os.path.join(td, "users.img"))
+        test_cli_auth(os.path.join(td, "cli.img"))
+        test_uring_bad_frame_after_send_closes(srv_bin, os.path.join(td, "uring.img"))
+
     print("ALL AUDIT REGRESSION TESTS PASSED!")
+
+
+def raft_vote(s, rid, term, candidate):
+    rop, rpay = rpc(s, OP_RAFT_VOTE, rid, struct.pack(">qIIq", term, candidate, 0, 0))
+    assert rop == OP_RAFT_VOTE_RESP
+    resp_term, _, granted = struct.unpack(">qIB", rpay[:13])
+    return resp_term, granted
+
+
+def raft_append(s, rid, term, prev_idx, prev_term):
+    # [term i64][prev_idx u32][prev_term i64][leader_commit u32] + 4 bytes the server requires
+    rop, rpay = rpc(s, OP_RAFT_APPEND, rid, struct.pack(">qIqII", term, prev_idx, prev_term, 0, 0))
+    assert rop == OP_RAFT_APPEND_RESP
+    resp_term, _, match_idx, ok = struct.unpack(">qIIB", rpay[:17])
+    return resp_term, match_idx, ok
+
+
+def test_raft_hard_state_persists(srv_bin, data):
+    port = 17442
+    p = start_srv(srv_bin, port, data)
+    try:
+        s = socket.create_connection(("127.0.0.1", port), timeout=5)
+        assert raft_vote(s, 1, 5, 1) == (5, 1)
+        assert raft_vote(s, 2, 5, 2) == (5, 0), "voted twice in one term"
+        s.close()
+    finally:
+        p.send_signal(signal.SIGKILL)
+        p.wait()
+    p = start_srv(srv_bin, port, data)
+    try:
+        s = socket.create_connection(("127.0.0.1", port), timeout=5)
+        # Term and vote survived the crash: no second vote in term 5, stale term rejected
+        assert raft_vote(s, 1, 5, 2) == (5, 0), "vote forgotten after restart"
+        assert raft_append(s, 2, 3, 0, 0) == (5, 0, 0)
+        # Heartbeat at prev_idx 0 verifies index 0 only
+        assert raft_append(s, 3, 6, 0, 0) == (6, 0, 1)
+        s.close()
+    finally:
+        p.terminate()
+        p.wait()
+    print("  [PASS] Raft term/vote persisted across SIGKILL; append reports verified index")
+
+
+def test_user_requires_auth_secret(srv_bin, data):
+    r = subprocess.run([srv_bin, "--port", "17443", "--data", data, "--no-fsync", "--user", "bob:pw:reader"],
+                       capture_output=True, text=True, timeout=5)
+    assert r.returncode == 2 and "--auth-secret" in r.stdout, (r.returncode, r.stdout)
+    print("  [PASS] --user without --auth-secret refuses to start")
+
+
+def test_cli_auth(data):
+    build = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build")
+    srv_bin = os.path.join(build, "strata-lats-server")
+    cli_bin = os.path.join(build, "strata-lats-cli")
+    port = 17444
+    p = start_srv(srv_bin, port, data, extra=("--auth-secret", "cli-secret"))
+    try:
+        ok = subprocess.run([cli_bin, "--port", str(port), "--auth-secret", "cli-secret", "stats"],
+                            capture_output=True, text=True, timeout=5)
+        assert ok.returncode == 0 and ok.stdout.startswith("STATS"), ok.stdout
+        bad = subprocess.run([cli_bin, "--port", str(port), "--auth-secret", "wrong", "stats"],
+                             capture_output=True, text=True, timeout=5)
+        assert bad.returncode == 1 and "authentication failed" in bad.stdout, bad.stdout
+        none = subprocess.run([cli_bin, "--port", str(port), "stats"], capture_output=True, text=True, timeout=5)
+        assert none.returncode == 1 and "code=401" in none.stdout, none.stdout
+    finally:
+        p.terminate()
+        p.wait()
+    print("  [PASS] CLI --auth-secret completes the HMAC challenge (wrong/missing secret rejected)")
+
+
+def test_uring_bad_frame_after_send_closes(srv_bin, data):
+    # Enough pipelined PINGs that the reply buffer fills and the rest (ending in a
+    # bad-magic frame) is parsed only after the first send completes.
+    port = 17445
+    p = start_srv(srv_bin, port, data, extra=("--uring",))
+    try:
+        s = socket.create_connection(("127.0.0.1", port), timeout=5)
+        n_pings = 4000
+        pings = b"".join(struct.pack(">HBBII", MAGIC, VER, OP_PING, i + 1, 0) for i in range(n_pings))
+        # The server must close the connection, not wait for more input (which would
+        # hit the 5 s socket timeout). Closing with unread input sends a RST, so a
+        # reset counts as closed too. Replies built in the same pass as the bad
+        # frame are dropped, so fewer than n_pings may arrive.
+        got = 0
+        try:
+            s.sendall(pings + struct.pack(">HBBII", 0xDEAD, VER, OP_PING, 0, 0))
+            while True:
+                hdr = s.recv(12, socket.MSG_WAITALL)
+                if not hdr:
+                    break
+                _, _, rop, _, rlen = struct.unpack(">HBBII", hdr)
+                assert rop == OP_OK
+                recv_exact(s, rlen)
+                got += 1
+        except ConnectionResetError:
+            pass
+        assert got <= n_pings, got
+        s.close()
+    finally:
+        p.terminate()
+        p.wait()
+    print("  [PASS] io_uring closes the connection on a bad frame parsed after a send")
 
 
 if __name__ == "__main__":
