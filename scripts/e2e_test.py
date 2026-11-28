@@ -202,7 +202,7 @@ def bench_server(label, cmd, port, n_rows=20000, n_gets=10000):
 
 
 if __name__ == "__main__":
-    lat_bin = "/home/pavel/Projects/strata-lattice/build/strata-lattice-server"
+    lat_bin = os.path.join(os.path.dirname(__file__), "..", "build", "strata-lats-server")
     odin_bin = "/home/pavel/Projects/strata/build/strata-server"
     run_functional_and_crash_tests(lat_bin)
 

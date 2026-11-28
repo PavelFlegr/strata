@@ -202,7 +202,8 @@
   )
   (if (> leader_commit (arrow n commit_index))
     (do
-      (let new_ci (select (< leader_commit last_new_idx) leader_commit last_new_idx))
+      (let new_ci last_new_idx)
+      (if (< leader_commit new_ci) (set new_ci leader_commit))
       (if (> new_ci (arrow n commit_index))
         (set (arrow n commit_index) new_ci)
       )

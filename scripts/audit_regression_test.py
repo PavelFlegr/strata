@@ -169,12 +169,16 @@ def main():
             rop, rpay = rpc(s, OP_STATS, 1)
             assert rop == OP_STATS_DATA
             posts = struct.unpack(">q", rpay[8:16])[0]
-            assert posts == 20002, f"Expected 20002 rows after SIGKILL restart, got {posts}"
+            # 20000 shard-0 keys + 77777 + 99999 + 5 MVCC keys (100..104) + MVCC key 500 = 20008
+            assert posts == 20008, f"Expected 20008 rows after SIGKILL restart, got {posts}"
             rop, rpay = rpc(s, OP_GET, 2, struct.pack(">Iq", 0, 16))
             assert rop == OP_ROW_DATA and struct.unpack(">q", rpay[8:16])[0] == 32
             rop, rpay = rpc(s, OP_GET, 3, struct.pack(">Iq", 0, 320000))
             assert rop == OP_ROW_DATA and struct.unpack(">q", rpay[8:16])[0] == 640000
-            print(f"  [PASS] #1/#2 20,002 single-shard grown rows survived SIGKILL restart (exact)")
+            # Verify MVCC committed key 500 is visible to OP_GET AND survived SIGKILL!
+            rop, rpay = rpc(s, OP_GET, 4, struct.pack(">Iq", 0, 500))
+            assert rop == OP_ROW_DATA and struct.unpack(">q", rpay[8:16])[0] == 777
+            print(f"  [PASS] #1/#2/#3 20,008 rows (incl. committed MVCC key 500=777) survived SIGKILL restart")
             s.close()
         finally:
             p2.terminate()

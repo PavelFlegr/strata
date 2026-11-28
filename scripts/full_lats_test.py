@@ -104,13 +104,13 @@ def test_full_parity(lats_bin, cli_bin):
             op, pay = t.rpc(s, OP_EVAL_PLAN, 25, b"\x00" * 8)
             assert op == OP_QUERY_RESULT
             ep, rcnt = struct.unpack(">qH", pay[:10])
-            assert rcnt == 2  # rows 10 and 20 (row 30 expired!)
+            assert rcnt == 4  # rows 10, 20 + committed MVCC rows 1, 2 (row 30 expired!)
 
             # 6. HTTP /healthz check
             time.sleep(0.05)
             with urllib.request.urlopen(f"http://127.0.0.1:{mport}/healthz", timeout=2) as resp:
                 body = json.loads(resp.read().decode())
-                assert body["status"] == "ok" and body["posts"] == 2
+                assert body["status"] == "ok" and body["posts"] == 4
 
             # 7. Real Odin `strata-cli` TCP interop: lossless CRC32 `export`!
             if os.path.exists(cli_bin):

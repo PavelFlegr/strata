@@ -8,6 +8,8 @@
 (const BLK_IO_FAILURE 3)
 (const BLK_CORRUPT_DATA 4)
 
+(fn udiv (a b) (return (/ a b)))
+
 (struct BlockDevice
   (ctx ptr)
   (zone_count i32)
@@ -89,7 +91,7 @@
 
 (fn mem_move (dst src n)
   (if (|| (== dst src) (<= n 0)) (return 0))
-  (if (== (ult dst src) 1) (return (mem_copy dst src n)))
+  (if (< dst src) (return (mem_copy dst src n)))
   (let i n)
   (while (>= i 8)
     (set i (- i 8))
