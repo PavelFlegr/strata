@@ -1,6 +1,6 @@
 ; Strata .lats Microbenchmark Suite
 
-(import "../../strata.lats")
+(import "../core/storage.lats")
 
 (extern calloc (n sz))
 (extern free (p))

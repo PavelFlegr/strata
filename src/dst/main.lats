@@ -1,6 +1,6 @@
 ; Strata Deterministic Simulation Tester (Crash-Recovery Fuzzer)
 
-(import "../../strata.lats")
+(import "../core/storage.lats")
 (import "../core/query_engine.lats")
 
 (extern calloc (n sz))

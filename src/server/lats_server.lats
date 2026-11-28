@@ -1,6 +1,6 @@
 ; Strata Multi-DB Server — 16-Shard mmap, Seqlock, io_uring, WAL & HTTP /healthz
 
-(import "../../strata.lats")
+(import "../core/storage.lats")
 (import "../core/wire.lats")
 (import "../core/catalog.lats")
 (import "../core/mvcc.lats")

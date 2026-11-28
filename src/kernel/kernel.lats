@@ -1,6 +1,6 @@
 ; Strata Ring-0 Freestanding KVM Unikernel (.lats + virtio-blk/net)
 
-(import "../../strata.lats")
+(import "../core/storage.lats")
 (import "../core/hal.lats")
 
 (const COM1_PORT 0x3F8)

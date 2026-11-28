@@ -1,6 +1,6 @@
 ; Strata Freestanding Core — 100% .lats Storage Engine & Protocol Modules
 
-(import "../../strata.lats")
+(import "storage.lats")
 (import "hal.lats")
 (import "wire.lats")
 (import "catalog.lats")
