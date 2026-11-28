@@ -5,6 +5,10 @@
 
 (const COM1_PORT 0x3F8)
 (const K_CAP 1024)
+; isa-debug-exit (iobase 0xf4): QEMU exits with status (value << 1) | 1,
+; so pass = 33 and fail = 35
+(const QEMU_EXIT_PASS 0x10)
+(const QEMU_EXIT_FAIL 0x11)
 
 (struct LgIndexState
   (keys ptr)
@@ -144,9 +148,15 @@
   (let blen_out (array 8 u8))
   (let bptr (blobs_hash_lookup_blob K_BLOBS 7 blen_out))
   (if (&& (== chk_neg -2) (== replayed 200) (== (posts_hash_lookup K_POSTS 42) 420) (== scanned 10) (> hot_sum 0) (!= bptr 0) (== (load64 blen_out) 18))
-    (serial_puts "[strata-lats-kernel] Ring-0 .lats Hash+CRC32C-WAL+Recover+BTree+View+Blob PASS!\r\n" 81)
+    (do
+      (serial_puts "[strata-lats-kernel] Ring-0 .lats Hash+CRC32-WAL+Recover+BTree+View+Blob PASS!\r\n" 80)
+      (outb 0xf4 QEMU_EXIT_PASS)
+    )
+    (do
+      (serial_puts "[strata-lats-kernel] Ring-0 .lats self-test FAIL!\r\n" 51)
+      (outb 0xf4 QEMU_EXIT_FAIL)
+    )
   )
-  (outb 0xf4 0x10)
   (cli)
   (while (== 1 1)
     (hlt)
