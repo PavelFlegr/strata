@@ -28,6 +28,7 @@ Ports 17900-17944; data under a temp dir. Takes about two to three minutes."""
 import argparse
 import asyncio
 import collections
+import contextlib
 import ctypes
 import random
 import re
@@ -807,36 +808,61 @@ def scenario_partitioned_leader(td):
             "Clients cannot ask for a leader-only read.")
 
 
-def scenario_resumed_leader(td):
-    """A leader frozen (SIGSTOP) while the rest elect another and write: on waking
-    it still believes it leads, and its queued reads must not answer from old state."""
-    with Cluster(td, "resumed", 3, 2) as cluster:
+PTRACE_DETACH, PTRACE_SEIZE, PTRACE_INTERRUPT, WALL = 17, 0x4206, 0x4207, 0x40000000
+
+
+@contextlib.contextmanager
+def frozen_ticker(node):
+    """Stops only the node's ticker thread (no elections, no check-quorum). Threads
+    start in order main, apply, ticker (raft_cluster_start)."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    tid = sorted(int(t) for t in os.listdir(f"/proc/{node.proc.pid}/task"))[2]
+
+    def ptrace(request):
+        if libc.ptrace(request, tid, None, None) != 0:
+            raise OSError(ctypes.get_errno(), "ptrace")
+    ptrace(PTRACE_SEIZE)
+    ptrace(PTRACE_INTERRUPT)
+    os.waitpid(tid, WALL)
+    try:
+        yield
+    finally:
+        ptrace(PTRACE_DETACH)
+
+
+def scenario_stale_leader(td):
+    """A cut-off leader that still believes it leads, while the rest elect another
+    and write: read-index alone must keep it from answering. Check-quorum would
+    normally make it step down first, so its ticker thread is held stopped."""
+    with Cluster(td, "staleleader", 3, 2) as cluster:
         old = cluster.leader()
         put_value(old, 1, 1)
         wait_caught_up(cluster.nodes, old)
-        conns = [Conn(old.port) for _ in range(12)]
-        assert all(read_value(c, 1) == ("ok", 1) for c in conns)
-        old.proc.send_signal(signal.SIGSTOP)
+        term = old.health()["term"]
         try:
-            cluster.net.partition([old.nid])
-            new = cluster.leader([n for n in cluster.nodes if n is not old])
-            put_value(new, 1, 2)
-            for c in conns:
-                c.s.sendall(frame(OP_GET, 7, get_pay(1)))
-        finally:
-            old.proc.send_signal(signal.SIGCONT)
-        replies = [read_frame(c.s) for c in conns]
-        for c in conns:
-            c.close()
+            with frozen_ticker(old):
+                cluster.net.partition([old.nid])
+                new = cluster.leader([n for n in cluster.nodes if n is not old])
+                put_value(new, 1, 2)
+                h = old.health()
+                assert (h["role"], h["term"]) == ("leader", term), f"old leader stepped down anyway: {h}"
+                conns = [Conn(old.port) for _ in range(6)]
+                for c in conns:
+                    c.s.settimeout(10)
+                    c.s.sendall(frame(OP_GET, 7, get_pay(1)))
+                replies = [read_frame(c.s) for c in conns]
+                for c in conns:
+                    c.close()
+                h = old.health()
+                assert h["role"] == "leader", f"old leader changed role during the reads: {h}"
+        except PermissionError:
+            print("  [SKIP] read-index on a leader that never steps down (ptrace not permitted)")
+            return
         codes = collections.Counter(err_code(pay) if op == OP_ERR else "data" for op, _, pay in replies)
-        # Data is only acceptable from a node that has already stopped claiming to
-        # lead (follower reads are local); the known failure above covers that
-        led = old.log_text().find("stepping down") < 0
-        assert not (led and codes["data"]), f"a node still claiming to lead served stale reads: {codes}"
-        assert codes[ERR_NOT_LEADER] + codes[ERR_UNKNOWN] > 0, f"no queued read reached the read barrier: {codes}"
+        assert codes == {ERR_UNKNOWN: 6}, f"a cut-off leader must answer 504 to reads, got {dict(codes)}"
         cluster.converge()
         cluster.check_one_leader_per_term()
-    print(f"  [PASS] Resumed old leader refused queued reads: {dict(codes)}")
+    print("  [PASS] Leader that never steps down: reads after the majority moved on get 504, never old data")
 
 
 def scenario_overwritten_entry(td):
@@ -965,7 +991,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--seed", type=int, default=1, help="fault schedule and client choices (default 1)")
     ap.add_argument("--seconds", type=int, default=45, help="length of each random run (default 45)")
-    ap.add_argument("--only", action="append", help="run only these: partitioned_leader, resumed_leader, "
+    ap.add_argument("--only", action="append", help="run only these: partitioned_leader, stale_leader, "
                     "overwritten_entry, term_before_log, compaction_under_load, random3, random5")
     ap.add_argument("--strict", action="store_true", help="known failures fail the run")
     ap.add_argument("--keep", action="store_true", help="keep the data directory and node logs")
@@ -973,7 +999,7 @@ def main():
     checker_self_test()
     tests = {
         "partitioned_leader": scenario_partitioned_leader,
-        "resumed_leader": scenario_resumed_leader,
+        "stale_leader": scenario_stale_leader,
         "overwritten_entry": scenario_overwritten_entry,
         "term_before_log": scenario_term_before_log,
         "compaction_under_load": scenario_compaction_under_load,

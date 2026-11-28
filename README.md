@@ -160,4 +160,4 @@ Error codes (in the `OP_ERR` payload's first u32, as for every error):
 - `src/kernel/kernel.lats` — Freestanding Ring-0 KVM unikernel target.
 - `src/test/core_test.lats` — Self-test suite verifying storage, WAL recovery, range scans, blobs, SSI MVCC, and crypto.
 - `bench/` & `src/bench/fast_client.lats` — Go and native `.lats` throughput benchmarks.
-- `scripts/` — End-to-end and crash-recovery test suites (`raft_cluster_test.py`: 3-node cluster, failover, snapshot catch-up).
+- `scripts/` — End-to-end and crash-recovery test suites (`raft_cluster_test.py`: 3-node cluster, failover, snapshot catch-up; `raft_partition_test.py`: 3- and 5-node clusters under partitions, delays, resets and crashes, linearizability checked, `--seed N` to replay a fault schedule).
