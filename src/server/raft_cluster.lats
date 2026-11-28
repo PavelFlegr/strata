@@ -563,9 +563,11 @@
   )
   (raft_compact_log SRV_RAFT base_idx base_term)
   (store64 SRV_RLOG_END (+ RLOG_HDR tail_bytes))
-  ; The whole new file was synced
+  ; The whole new file was synced. A leader must count that here: a writer still
+  ; waiting in rlog_sync_to sees nothing left to sync and would not self-ack
   (store64 SRV_RLOG_SYNCED (arrow SRV_RAFT last_index))
   (atomic_add64 SRV_RLOG_GEN 1)
+  (raft_self_ack)
   (return keep)
 )
 
@@ -1124,6 +1126,9 @@
   (let old_vote (arrow SRV_RAFT voted_for))
   (let ok 0)
   (if (== (load64 SRV_RAFT_INSTALLING) 0) (set ok (raft_follower_begin_append SRV_RAFT term leader prev_idx prev_term)))
+  ; A new term must be durable before any entry of it reaches the log: after a crash
+  ; in between, we could lead an older term with newer entries in our log
+  (raft_sync_if_changed old_term old_vote)
   (let verified prev_idx)
   (if ok
     (do
@@ -1158,7 +1163,6 @@
       (if ok (raft_follower_commit SRV_RAFT leader_commit verified))
     )
   )
-  (raft_sync_if_changed old_term old_vote)
   ; Entries in our snapshot are committed, so they match the leader's as well
   (let match_idx verified)
   (if (< match_idx (arrow SRV_RAFT snap_index)) (set match_idx (arrow SRV_RAFT snap_index)))
@@ -1804,10 +1808,11 @@
   (return rlen)
 )
 
-; Waits until the apply thread has run our entry and returns its reply. If the entry
-; disappeared from the log (a new leader overwrote it) it never committed, so the
-; client may retry at the leader (421). On timeout or shutdown the outcome is
-; unknown (504): the entry may still commit.
+; Waits until the apply thread has run our entry and returns its reply. If another
+; entry committed at our index, ours never will, so the client may retry at the
+; leader (421). Being overwritten in our log alone does not prove that: another node
+; may still hold the entry, be elected and commit it (Raft figure 8), so we keep
+; waiting. On timeout or shutdown the outcome is unknown (504).
 (fn raft_wait_for_apply (slot index term rep req_id)
   (let sl (raft_pending_slot slot))
   (let deadline (+ (mono_us) RAFT_CLIENT_TIMEOUT_US))
@@ -1824,7 +1829,7 @@
     )
     (if (== state RAFT_PEND_WAITING)
       (do
-        (let lost (!= (raft_entry_term SRV_RAFT index) term))
+        (let lost (&& (>= (arrow SRV_RAFT commit_index) index) (!= (raft_entry_term SRV_RAFT index) term)))
         (if (|| lost (>= (mono_us) deadline) (!= (load64 SRV_SHUTDOWN) 0))
           (do
             (store64 (+ sl 32) RAFT_PEND_FREE)

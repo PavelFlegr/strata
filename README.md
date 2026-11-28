@@ -136,7 +136,7 @@ Error codes (in the `OP_ERR` payload's first u32, as for every error):
 
 | Code | Meaning |
 | :--- | :--- |
-| `421` | Not the leader. The payload continues with `[leader id i32][addr len u16][leader "host:port"]`; id `-1` / empty address while no leader is known. Also returned when a leader's uncommitted entry was overwritten by a new leader: the write did **not** happen and can be retried. |
+| `421` | Not the leader. The payload continues with `[leader id i32][addr len u16][leader "host:port"]`; id `-1` / empty address while no leader is known. Also returned when a different entry committed at the index of a deposed leader's write: the write did **not** happen and can be retried. |
 | `501` | Not supported in cluster mode: `TX_BEGIN`/`TX_READ`/`TX_WRITE`/`TX_COMMIT`/`TX_ABORT`, `ADD_CONSTRAINT`, `DEFINE_VIEW`/`DROP_VIEW`. Also any Raft RPC sent to a standalone server. |
 | `504` | No answer within 5 s (no quorum, or leadership lost while waiting). For a write the outcome is unknown: it may still commit. For a read, retry. |
 
@@ -180,4 +180,4 @@ Error codes (in the `OP_ERR` payload's first u32, as for every error):
 - `src/kernel/kernel.lats` — Freestanding Ring-0 KVM unikernel target.
 - `src/test/core_test.lats` — Self-test suite verifying storage, WAL recovery, range scans, blobs, SSI MVCC, and crypto.
 - `bench/` & `src/bench/fast_client.lats` — Go and native `.lats` throughput benchmarks.
-- `scripts/` — End-to-end and crash-recovery test suites (`raft_cluster_test.py`: 3-node cluster, failover, snapshot catch-up; `fault_injection_test.py`: disk errors, short writes, crashes and power loss at every disk call, using the `LD_PRELOAD` shim in `scripts/faultinject/`, needs gcc).
+- `scripts/` — End-to-end and crash-recovery test suites (`raft_cluster_test.py`: 3-node cluster, failover, snapshot catch-up; `fault_injection_test.py`: disk errors, short writes, crashes and power loss at every disk call, using the `LD_PRELOAD` shim in `scripts/faultinject/`, needs gcc; `raft_partition_test.py`: 3- and 5-node clusters under partitions, delays, resets and crashes, linearizability checked, `--seed N` to replay a fault schedule).
