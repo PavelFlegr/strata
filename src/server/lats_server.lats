@@ -898,6 +898,17 @@
   (return has)
 )
 
+; 1 if id's TTL has passed: every read path treats such a key as absent, whether or
+; not it can delete it on the spot (expire_key). Takes META_RWLOCK (rdlock), so the
+; caller may hold shard locks but must not hold META_RWLOCK.
+(fn key_ttl_expired (id now)
+  (if (== (arrow TTL_IDX len) 0) (return 0))
+  (pthread_rwlock_rdlock META_RWLOCK)
+  (let exp (ttl_hash_lookup TTL_IDX id))
+  (pthread_rwlock_unlock META_RWLOCK)
+  (return (&& (> exp 0) (>= now exp)))
+)
+
 ; Caller holds the key's shard wrlock and META_RWLOCK (wrlock). Installs a new
 ; blob in memory and appends its record coupled to the row write at lsn; if the
 ; append fails the previous blob is restored. Returns 1 on success.
@@ -1764,17 +1775,10 @@
       (let raw_id (wire_read_i64 payload 4))
       (if (== (key_valid_for_db db_id raw_id) 0) (return (wire_build_err rep req_id 400)))
       (let id (scope_key db_id raw_id))
-      (if (> (arrow TTL_IDX len) 0)
+      (if (key_ttl_expired id (now_ms))
         (do
-          (pthread_rwlock_rdlock META_RWLOCK)
-          (let exp (ttl_hash_lookup TTL_IDX id))
-          (pthread_rwlock_unlock META_RWLOCK)
-          (if (&& (> exp 0) (>= (now_ms) exp))
-            (do
-              (let exp_rc (expire_key id))
-              (if (!= exp_rc 0) (return (wire_build_err rep req_id exp_rc)))
-            )
-          )
+          (let exp_rc (expire_key id))
+          (if (!= exp_rc 0) (return (wire_build_err rep req_id exp_rc)))
         )
       )
       (let sid (shard_for_key id))
@@ -2215,6 +2219,7 @@
       (if (== tmp 0) (return (wire_build_err rep req_id 503)))
       (let total_got 0)
       (let oom 0)
+      (let scan_now (now_ms))
       (let s 0)
       (while (&& (< s NUM_SHARDS) (== oom 0))
         (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) s))
@@ -2228,7 +2233,9 @@
               (if (== (key_db_id full_k) db_id)
                 (do
                   (let uk (unscope_key full_k))
-                  (if (|| (== has_cursor 0) (> uk last_k0))
+                  ; Expired keys are absent, as for GET; deleting them needs the shard
+                  ; wrlock, so the scan just skips them and GET/expiry reaps them later.
+                  (if (&& (|| (== has_cursor 0) (> uk last_k0)) (== (key_ttl_expired full_k scan_now) 0))
                     (do
                       ; Dynamically grow scratch buffer; return 503 on OOM instead of truncating
                       (if (>= total_got cap_rows)
@@ -2450,6 +2457,7 @@
       )
       (let wpos 22)
       (let cnt 0)
+      (let scan_now (now_ms))
       (let s 0)
       (while (&& (< s NUM_SHARDS) (< cnt max_rows))
         (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) s))
@@ -2465,7 +2473,9 @@
                   (let raw_k0 (unscope_key k0))
                   (let k1 (load64 (+ (arrow (arrow sh idx) vals) (* i 8))))
                   (let k2 (load64 (+ (arrow (arrow sh idx) aux) (* i 8))))
-                  (if (!= (view_eval_filter raw_k0 k1 k2 (arrow v filter_col) (arrow v filter_op) (arrow v filter_val)) 0)
+                  ; Expired keys are absent, as for GET (skipped here; reaped later)
+                  (if (&& (!= (view_eval_filter raw_k0 k1 k2 (arrow v filter_col) (arrow v filter_op) (arrow v filter_val)) 0)
+                          (== (key_ttl_expired k0 scan_now) 0))
                     (do
                       (wire_put_i64 rep wpos raw_k0)
                       (wire_put_i64 rep (+ wpos 8) k1)
@@ -2648,6 +2658,14 @@
         (do
           ; Not written by this TX: read the live shard and remember what was seen,
           ; so TX_COMMIT can reject the TX if a plain write changed it meanwhile.
+          ; An expired key is deleted first (as GET does), so the "absent" image
+          ; recorded below matches the shard and doesn't fail validation at commit.
+          (if (key_ttl_expired key (now_ms))
+            (do
+              (let exp_rc (expire_key key))
+              (if (== exp_rc 500) (return (wire_build_err rep req_id 500)))
+            )
+          )
           (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) (shard_for_key key)))
           (pthread_rwlock_rdlock (arrow sh rwlock))
           (let sk1 (posts_hash_lookup (arrow sh idx) key))
