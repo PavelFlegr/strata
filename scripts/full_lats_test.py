@@ -158,9 +158,12 @@ def test_full_parity(lats_bin, cli_bin):
 
 
 if __name__ == "__main__":
-    lats_bin = "/home/pavel/Projects/strata-lattice/build/strata-lats-server"
-    odin_bin = "/home/pavel/Projects/strata/build/strata-server"
-    cli_bin = "/home/pavel/Projects/strata/build/strata-cli"
+    repo = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+    lats_bin = os.environ.get("STRATA_LATS_BIN", os.path.join(repo, "build", "strata-lats-server"))
+    # Optional Odin implementation (sibling ../strata checkout) for interop and comparison
+    odin_build = os.path.join(repo, "..", "strata", "build")
+    odin_bin = os.environ.get("STRATA_ODIN_BIN", os.path.join(odin_build, "strata-server"))
+    cli_bin = os.environ.get("STRATA_ODIN_CLI", os.path.join(odin_build, "strata-cli"))
 
     t.run_functional_and_crash_tests(lats_bin)
     test_full_parity(lats_bin, cli_bin)
@@ -168,4 +171,7 @@ if __name__ == "__main__":
     print("\n[Head-to-Head: Full-Parity strata-lats (single-recv) vs strata-odin]")
     with tempfile.TemporaryDirectory() as td:
         t.bench_server("strata-lats", [lats_bin, "--port", "17455", "--data", os.path.join(td, "lats.img"), "--no-fsync"], 17455)
-        t.bench_server("strata-odin", [odin_bin, "--port", "17456", "--data", os.path.join(td, "odin.img"), "--no-sync"], 17456)
+        if os.path.exists(odin_bin):
+            t.bench_server("strata-odin", [odin_bin, "--port", "17456", "--data", os.path.join(td, "odin.img"), "--no-sync"], 17456)
+        else:
+            print(f"  strata-odin: skipped ({odin_bin} not found; set STRATA_ODIN_BIN)")

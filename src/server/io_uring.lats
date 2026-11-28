@@ -151,17 +151,23 @@
   (return 1)
 )
 
+; Publishes the SQEs prepared since the last call and submits every published SQE
+; the kernel hasn't consumed yet. io_uring_enter may consume fewer than asked
+; (partial submission) or none (-EAGAIN, -EBUSY while the CQ overflows); those
+; stay between sq_head and sq_tail, so counting from sq_head retries them on the
+; next call instead of leaving them stuck in the ring.
+; Returns io_uring_enter's result (SQEs consumed, or -errno).
 (fn uring_submit_and_wait ((u IoUring) min_complete)
-  (let to_submit (arrow u pending_sq))
-  (if (> to_submit 0)
+  (if (> (arrow u pending_sq) 0)
     (do
-      (let new_tail (+ (load32 (arrow u sq_tail)) to_submit))
+      (let new_tail (+ (load32 (arrow u sq_tail)) (arrow u pending_sq)))
       (mfence)
       (store32 (arrow u sq_tail) new_tail)
       (set (arrow u pending_sq) 0)
     )
   )
+  (let unsubmitted (& (- (load32 (arrow u sq_tail)) (load32 (arrow u sq_head))) 0xFFFFFFFF))
   (let flags 0)
   (if (> min_complete 0) (set flags IORING_ENTER_GETEVENTS))
-  (return (syscall SYS_IO_URING_ENTER (arrow u ring_fd) to_submit min_complete flags 0 0))
+  (return (syscall SYS_IO_URING_ENTER (arrow u ring_fd) unsubmitted min_complete flags 0 0))
 )
