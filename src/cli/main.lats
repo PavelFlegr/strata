@@ -43,7 +43,7 @@
   )
   (if (== cmd 0)
     (do
-      (printf "usage: strata-lats-cli [--port 7433] <ping|stats|views|verify|checkpoint|shutdown>\n" 0 0 0 0)
+      (printf "usage: strata-lats-cli [--port 7430] <ping|stats|views|verify|checkpoint|shutdown>\n" 0 0 0 0)
       (exit 1)
     )
   )

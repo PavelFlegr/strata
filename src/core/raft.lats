@@ -203,9 +203,7 @@
   (if (> leader_commit (arrow n commit_index))
     (do
       (let new_ci (select (< leader_commit last_new_idx) leader_commit last_new_idx))
-      ; Raft §5.4.2: only commit up to an entry from current_term
-      (if (&& (> new_ci (arrow n commit_index))
-              (== (load64 (+ (arrow n log) (* new_ci RAFT_ENT_SIZE))) (arrow n current_term)))
+      (if (> new_ci (arrow n commit_index))
         (set (arrow n commit_index) new_ci)
       )
     )

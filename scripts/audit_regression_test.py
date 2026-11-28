@@ -81,15 +81,27 @@ def main():
             s = socket.create_connection(("127.0.0.1", port), timeout=5)
             rid = 1
 
-            # 1 & 2: Insert 40,000 keys (triggers WAL rotation & >16,384/shard growth)
-            for base in range(0, 40000, 1000):
+            # 1 & 2: Insert 20,000 keys ALL into shard 0 (k = i*16) to force shard_maybe_grow
+            # past 75% of 16,384 (12,288) -> 32,768 AND verify older keys survive growth!
+            for base in range(0, 20000, 1000):
                 pay = bytearray(struct.pack(">II", 0, 1000))
                 for j in range(1000):
-                    k = base + j + 1
+                    k = (base + j + 1) * 16
                     pay += struct.pack(">qqq", k, k * 2, k * 3)
                 rop, _ = rpc(s, OP_PUT_BATCH, rid, bytes(pay))
-                assert rop == OP_OK, f"PUT_BATCH failed at {base}: {rop:#x}"
+                assert rop == OP_OK, f"PUT_BATCH shard-0 failed at {base}: {rop:#x}"
                 rid += 1
+            # Verify first key inserted BEFORE growth and last key AFTER growth are both intact
+            for check_k in (16, 1600, 160000, 320000):
+                rop, rpay = rpc(s, OP_GET, rid, struct.pack(">Iq", 0, check_k)); rid += 1
+                assert rop == OP_ROW_DATA and struct.unpack(">q", rpay[8:16])[0] == check_k * 2
+            print("  [PASS] #1  Single-shard 20,000-key growth (16K->32K) preserved all keys")
+
+            # No-secret AUTH followed by MUTATE must succeed (not 403 RBAC_READER)
+            assert rpc(s, OP_AUTH, rid)[0] == OP_OK; rid += 1
+            mp_auth = struct.pack(">BIqH", 1, 0, 77777, 2) + struct.pack(">HBqHBq", 1, 0, 42, 2, 0, 0) + struct.pack(">H", 0)
+            assert rpc(s, OP_MUTATE, rid, mp_auth)[0] == OP_OK; rid += 1
+            print("  [PASS] #2  No-secret AUTH still allows writes (RBAC_ADMIN)")
 
             # 3: 80 consecutive MVCC transactions (tests slot & version GC)
             for t in range(80):
@@ -157,10 +169,12 @@ def main():
             rop, rpay = rpc(s, OP_STATS, 1)
             assert rop == OP_STATS_DATA
             posts = struct.unpack(">q", rpay[8:16])[0]
-            assert posts == 40001, f"Expected 40001 rows after SIGKILL restart, got {posts}"
-            rop, rpay = rpc(s, OP_GET, 2, struct.pack(">Iq", 0, 40000))
-            assert rop == OP_ROW_DATA and struct.unpack(">q", rpay[8:16])[0] == 80000
-            print(f"  [PASS] #1/#2 40,001 rows survived SIGKILL restart (exact)")
+            assert posts == 20002, f"Expected 20002 rows after SIGKILL restart, got {posts}"
+            rop, rpay = rpc(s, OP_GET, 2, struct.pack(">Iq", 0, 16))
+            assert rop == OP_ROW_DATA and struct.unpack(">q", rpay[8:16])[0] == 32
+            rop, rpay = rpc(s, OP_GET, 3, struct.pack(">Iq", 0, 320000))
+            assert rop == OP_ROW_DATA and struct.unpack(">q", rpay[8:16])[0] == 640000
+            print(f"  [PASS] #1/#2 20,002 single-shard grown rows survived SIGKILL restart (exact)")
             s.close()
         finally:
             p2.terminate()
