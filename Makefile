@@ -24,6 +24,7 @@ test: build
 regress: lats-server cli
 	python3 scripts/audit_regression_test.py
 	python3 scripts/review_regression_test.py
+	python3 scripts/raft_cluster_test.py
 
 server: lats-server
 
