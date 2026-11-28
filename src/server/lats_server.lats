@@ -672,8 +672,15 @@
   (store64 (+ hdr 24) k1)
   (store64 (+ hdr 32) k2)
   (store64 (+ hdr 40) kind)
-  (if (== (pwrite_all fd hdr META_REC wp) 0) (return 0))
-  (if (&& (> dlen 0) (== (pwrite_all fd data dlen (+ wp META_REC)) 0)) (return 0))
+  (if (|| (== (pwrite_all fd hdr META_REC wp) 0)
+          (&& (> dlen 0) (== (pwrite_all fd data dlen (+ wp META_REC)) 0)))
+    (do
+      ; A shorter record written over this one later would leave its tail behind,
+      ; which startup reads as records (and refuses to start)
+      (if (!= (ftruncate fd wp) 0) (fatal_exit "cannot cut a partial record off the blob/TTL log"))
+      (return 0)
+    )
+  )
   (store64 wp_global (+ wp META_REC dlen))
   ; Counted after the write completes; WAL flushes sync these files first (meta_sync)
   (atomic_add64 SRV_META_DIRTY 1)
