@@ -1,15 +1,11 @@
-; Auto-transpiled to Unified .lats S-Expressions from main.lat
+; Strata Deterministic Simulation Tester (Crash-Recovery Fuzzer)
 
 (import "../../strata.lats")
-
 (import "../core/query_engine.lats")
 
 (extern calloc (n sz))
-
 (extern free (p))
-
 (extern memset (p v n))
-
 (extern printf (fmt a b c d))
 
 (struct LgIndexState
@@ -33,7 +29,7 @@
 (fn xorshift64 (st_ptr)
   (let x (load64 st_ptr))
   (set x (^ x (<< x 13)))
-  (set x (^ x (ushr x 7)))
+  (set x (^ x (>>> x 7)))
   (set x (^ x (<< x 17)))
   (store64 st_ptr x)
   (return x)
@@ -65,14 +61,14 @@
   (while (< ops 500)
     (let r (xorshift64 rng))
     (let k (+ (& r 255) 1))
-    (let action (& (ushr r 8) 15))
+    (let action (& (>>> r 8) 15))
     (if (== action 0)
       (do
         (let wlen (arrow st wal_len))
         (if (< (+ wlen 16) (arrow st wal_cap))
           (do
             (store64 (+ (arrow st wal_buf) wlen) 0xDEADBEEF12345678)
-            (store64 (+ (+ (arrow st wal_buf) wlen) 8) 0xCAFEBABE)
+            (store64 (+ (arrow st wal_buf) wlen 8) 0xCAFEBABE)
           )
         )
         (memset (arrow st keys) 0 (* cap 8))
@@ -91,7 +87,7 @@
           (store64 (+ oracle (* (- k 1) 8)) -1)
         )
         (do
-          (let v (& (ushr r 16) 65535))
+          (let v (& (>>> r 16) 65535))
           (assert (>= (posts_hash_upsert st k v (* k 3)) 0))
           (store64 (+ oracle (* (- k 1) 8)) v)
         )

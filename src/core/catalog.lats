@@ -1,19 +1,16 @@
-; Auto-transpiled to Unified .lats S-Expressions from catalog.lat
+; Strata Relation & Schema Catalog
 
 (import "hal.lats")
-
 (import "wire.lats")
 
 (const MAX_CATALOG_RELS 16)
-
 (const MAX_CATALOG_ATTRS 8)
-
 (const MAX_NAME_LEN 32)
 
 (struct CatalogAttr
   (id i64)
   (name_len i64)
-  (name [MAX_NAME_LEN]u8)
+  (name (array MAX_NAME_LEN u8))
 )
 
 (struct CatalogRel
@@ -21,15 +18,15 @@
   (id i64)
   (seq_id i64)
   (name_len i64)
-  (name [MAX_NAME_LEN]u8)
+  (name (array MAX_NAME_LEN u8))
   (attr_count i64)
-  (attrs [MAX_CATALOG_ATTRS]CatalogAttr)
+  (attrs (array MAX_CATALOG_ATTRS CatalogAttr))
 )
 
 (struct Catalog
   (next_rel_id i64)
   (next_seq_id i64)
-  (rels [MAX_CATALOG_RELS]CatalogRel)
+  (rels (array MAX_CATALOG_RELS CatalogRel))
 )
 
 (fn catalog_init ((c Catalog))
@@ -40,9 +37,7 @@
 )
 
 (fn catalog_name_eq (buf blen s slen)
-  (if (!= blen slen)
-    (return 0)
-  )
+  (if (!= blen slen) (return 0))
   (return (bytes_equal buf s slen))
 )
 
@@ -61,17 +56,13 @@
 
 (fn catalog_register_rel ((c Catalog) name nlen)
   (let existing (catalog_find_rel c name nlen))
-  (if (!= existing 0)
-    (return existing)
-  )
-  (if (|| (<= nlen 0) (> nlen MAX_NAME_LEN))
-    (return 0)
-  )
+  (if (!= existing 0) (return existing))
+  (if (|| (<= nlen 0) (> nlen MAX_NAME_LEN)) (return 0))
   (let i 0)
   (while (< i MAX_CATALOG_RELS)
     (if (== (arrow (idx (arrow c rels) i) used) 0)
       (do
-        (let rp:CatalogRel (idx (arrow c rels) i))
+        (let rp (struct CatalogRel) (idx (arrow c rels) i))
         (mem_zero rp (sizeof CatalogRel))
         (let rid (arrow c next_rel_id))
         (let sid (arrow c next_seq_id))
@@ -92,9 +83,7 @@
 )
 
 (fn catalog_add_attr ((rp CatalogRel) aname alen)
-  (if (|| (<= alen 0) (> alen MAX_NAME_LEN))
-    (return 0)
-  )
+  (if (|| (<= alen 0) (> alen MAX_NAME_LEN)) (return 0))
   (let acnt (arrow rp attr_count))
   (let i 0)
   (while (< i acnt)
@@ -103,9 +92,7 @@
     )
     (set i (+ i 1))
   )
-  (if (>= acnt MAX_CATALOG_ATTRS)
-    (return 0)
-  )
+  (if (>= acnt MAX_CATALOG_ATTRS) (return 0))
   (let aid (+ acnt 1))
   (set (arrow (idx (arrow rp attrs) acnt) id) aid)
   (set (arrow (idx (arrow rp attrs) acnt) name_len) alen)
@@ -117,9 +104,7 @@
 (fn catalog_encode_rel ((rp CatalogRel) dst dst_cap)
   (let nlen (arrow rp name_len))
   (let acnt (arrow rp attr_count))
-  (if (> (+ 11 nlen) dst_cap)
-    (return 0)
-  )
+  (if (> (+ 11 nlen) dst_cap) (return 0))
   (let pos 0)
   (wire_put_u32 dst pos (arrow rp id))
   (set pos (+ pos 4))
@@ -134,9 +119,7 @@
   (let i 0)
   (while (< i acnt)
     (let alen (arrow (idx (arrow rp attrs) i) name_len))
-    (if (> (+ (+ pos 3) alen) dst_cap)
-      (return 0)
-    )
+    (if (> (+ pos 3 alen) dst_cap) (return 0))
     (wire_put_u16 dst pos (arrow (idx (arrow rp attrs) i) id))
     (set pos (+ pos 2))
     (store8 (+ dst pos) alen)

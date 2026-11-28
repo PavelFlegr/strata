@@ -1,19 +1,13 @@
-; Auto-transpiled to Unified .lats S-Expressions from raft.lat
+; Strata Freestanding Raft Consensus State Machine
 
 (import "hal.lats")
-
 (import "wire.lats")
 
 (const MAX_RAFT_PEERS 5)
-
 (const MAX_RAFT_LOG 128)
-
 (const RAFT_ENT_SIZE 64)
-
 (const RAFT_FOLLOWER 0)
-
 (const RAFT_CANDIDATE 1)
-
 (const RAFT_LEADER 2)
 
 (struct RaftVoteReq
@@ -39,9 +33,9 @@
   (log_len i64)
   (commit_index i64)
   (last_applied i64)
-  (next_index [40]u8)
-  (match_index [40]u8)
-  (log [8192]u8)
+  (next_index (array 40 u8))
+  (match_index (array 40 u8))
+  (log (array 8192 u8))
 )
 
 (fn raft_init ((n RaftNode) id cluster_size)
@@ -61,14 +55,12 @@
 )
 
 (fn raft_last_log_term ((n RaftNode))
-  (if (== (arrow n log_len) 0)
-    (return 0)
-  )
+  (if (== (arrow n log_len) 0) (return 0))
   (return (load64 (+ (arrow n log) (* (arrow n log_len) RAFT_ENT_SIZE))))
 )
 
 (fn raft_quorum ((n RaftNode))
-  (return (+ (ushr (arrow n cluster_size) 1) 1))
+  (return (+ (>>> (arrow n cluster_size) 1) 1))
 )
 
 (fn raft_popcount (mask)
@@ -76,7 +68,7 @@
   (let m mask)
   (while (!= m 0)
     (set cnt (+ cnt (& m 1)))
-    (set m (ushr m 1))
+    (set m (>>> m 1))
   )
   (return cnt)
 )
@@ -180,29 +172,21 @@
 )
 
 (fn raft_follower_append ((n RaftNode) term prev_idx prev_term leader_commit entry_term wal_rec_ptr)
-  (if (< term (arrow n current_term))
-    (return 0)
-  )
+  (if (< term (arrow n current_term)) (return 0))
   (if (|| (> term (arrow n current_term)) (!= (arrow n role) RAFT_FOLLOWER))
     (raft_step_down n term)
   )
-  (if (> prev_idx (arrow n log_len))
-    (return 0)
-  )
+  (if (> prev_idx (arrow n log_len)) (return 0))
   (if (> prev_idx 0)
     (do
       (let have_term (load64 (+ (arrow n log) (* prev_idx RAFT_ENT_SIZE))))
-      (if (!= have_term prev_term)
-        (return 0)
-      )
+      (if (!= have_term prev_term) (return 0))
     )
   )
   (if (!= wal_rec_ptr 0)
     (do
       (let idx (+ prev_idx 1))
-      (if (>= idx MAX_RAFT_LOG)
-        (return 0)
-      )
+      (if (>= idx MAX_RAFT_LOG) (return 0))
       (let dst (+ (arrow n log) (* idx RAFT_ENT_SIZE)))
       (store64 dst entry_term)
       (mem_copy (+ dst 8) wal_rec_ptr WAL_REC_SIZE)
@@ -219,7 +203,7 @@
 )
 
 (fn raft_leader_ack ((n RaftNode) follower_id match_idx)
-  (if (|| (|| (!= (arrow n role) RAFT_LEADER) (< follower_id 0)) (>= follower_id MAX_RAFT_PEERS))
+  (if (|| (!= (arrow n role) RAFT_LEADER) (< follower_id 0) (>= follower_id MAX_RAFT_PEERS))
     (return 0)
   )
   (if (> match_idx (load64 (+ (arrow n match_index) (* follower_id 8))))
@@ -235,9 +219,7 @@
         (let cnt 0)
         (let p 0)
         (while (< p (arrow n cluster_size))
-          (if (>= (load64 (+ (arrow n match_index) (* p 8))) cand)
-            (set cnt (+ cnt 1))
-          )
+          (if (>= (load64 (+ (arrow n match_index) (* p 8))) cand) (set cnt (+ cnt 1)))
           (set p (+ p 1))
         )
         (if (>= cnt (raft_quorum n))

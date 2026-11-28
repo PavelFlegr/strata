@@ -1,45 +1,26 @@
-; Auto-transpiled to Unified .lats S-Expressions from io_uring.lat
+; Zero-Dependency Linux io_uring Reactor (Raw Syscalls 425/426)
 
 (extern syscall (num a1 a2 a3 a4 a5 a6))
-
 (extern mmap (addr length prot flags fd offset))
-
 (extern close (fd))
-
 (extern memset (p v n))
 
 (const URING_PROT_RW 3)
-
 (const URING_MAP_SHARED 1)
-
 (const SYS_IO_URING_SETUP 425)
-
 (const SYS_IO_URING_ENTER 426)
-
 (const IORING_OFF_SQ_RING 0)
-
 (const IORING_OFF_CQ_RING 0x8000000)
-
 (const IORING_OFF_SQES 0x10000000)
-
 (const IORING_ENTER_GETEVENTS 1)
-
 (const IOSQE_IO_LINK 4)
-
 (const IOSQE_CQE_SKIP_SUCCESS 64)
-
 (const IORING_OP_FSYNC 3)
-
 (const IORING_OP_ACCEPT 13)
-
 (const IORING_OP_WRITE 23)
-
 (const IORING_OP_SEND 26)
-
 (const IORING_OP_RECV 27)
-
 (const SQE_SIZE 64)
-
 (const CQE_SIZE 16)
 
 (struct IoUring
@@ -62,9 +43,7 @@
   (let params (array 120 u8))
   (memset params 0 120)
   (let fd (syscall SYS_IO_URING_SETUP entries params 0 0 0 0))
-  (if (< fd 0)
-    (return 0)
-  )
+  (if (< fd 0) (return 0))
   (set (arrow u ring_fd) fd)
   (set (arrow u pending_sq) 0)
   (let sq_entries (load32 (+ params 0)))
@@ -83,7 +62,7 @@
   (let sq_ptr (mmap 0 sq_ring_sz URING_PROT_RW URING_MAP_SHARED fd IORING_OFF_SQ_RING))
   (let cq_ptr (mmap 0 cq_ring_sz URING_PROT_RW URING_MAP_SHARED fd IORING_OFF_CQ_RING))
   (let sqe_ptr (mmap 0 sqes_sz URING_PROT_RW URING_MAP_SHARED fd IORING_OFF_SQES))
-  (if (|| (|| (== sq_ptr -1) (== cq_ptr -1)) (== sqe_ptr -1))
+  (if (|| (== sq_ptr -1) (== cq_ptr -1) (== sqe_ptr -1))
     (do
       (close fd)
       (return 0)
@@ -107,9 +86,7 @@
   (let tail (load32 (arrow u sq_tail)))
   (let head (load32 (arrow u sq_head)))
   (let next_idx (& (+ tail (arrow u pending_sq)) (arrow u sq_mask)))
-  (if (> (- (+ tail (arrow u pending_sq)) head) (arrow u sq_mask))
-    (return 0)
-  )
+  (if (> (- (+ tail (arrow u pending_sq)) head) (arrow u sq_mask)) (return 0))
   (let sqe (+ (arrow u sqes) (* next_idx SQE_SIZE)))
   (store64 (+ sqe 0) 0)
   (store64 (+ sqe 8) 0)
@@ -126,9 +103,7 @@
 
 (fn uring_prep_accept ((u IoUring) listen_fd user_data)
   (let sqe (uring_get_sqe u))
-  (if (== sqe 0)
-    (return 0)
-  )
+  (if (== sqe 0) (return 0))
   (store8 (+ sqe 0) IORING_OP_ACCEPT)
   (store32 (+ sqe 4) listen_fd)
   (store64 (+ sqe 32) user_data)
@@ -137,9 +112,7 @@
 
 (fn uring_prep_recv ((u IoUring) fd buf len user_data)
   (let sqe (uring_get_sqe u))
-  (if (== sqe 0)
-    (return 0)
-  )
+  (if (== sqe 0) (return 0))
   (store8 (+ sqe 0) IORING_OP_RECV)
   (store32 (+ sqe 4) fd)
   (store64 (+ sqe 16) buf)
@@ -150,9 +123,7 @@
 
 (fn uring_prep_send ((u IoUring) fd buf len user_data)
   (let sqe (uring_get_sqe u))
-  (if (== sqe 0)
-    (return 0)
-  )
+  (if (== sqe 0) (return 0))
   (store8 (+ sqe 0) IORING_OP_SEND)
   (store32 (+ sqe 4) fd)
   (store64 (+ sqe 16) buf)
@@ -163,9 +134,7 @@
 
 (fn uring_prep_send_linked ((u IoUring) fd buf len user_data)
   (let sqe (uring_get_sqe u))
-  (if (== sqe 0)
-    (return 0)
-  )
+  (if (== sqe 0) (return 0))
   (store8 (+ sqe 0) IORING_OP_SEND)
   (store8 (+ sqe 1) (| IOSQE_IO_LINK IOSQE_CQE_SKIP_SUCCESS))
   (store32 (+ sqe 4) fd)
@@ -186,8 +155,6 @@
     )
   )
   (let flags 0)
-  (if (> min_complete 0)
-    (set flags IORING_ENTER_GETEVENTS)
-  )
+  (if (> min_complete 0) (set flags IORING_ENTER_GETEVENTS))
   (return (syscall SYS_IO_URING_ENTER (arrow u ring_fd) to_submit min_complete flags 0 0))
 )

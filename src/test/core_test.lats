@@ -1,11 +1,9 @@
-; Auto-transpiled to Unified .lats S-Expressions from core_test.lat
+; Strata .lats Core Self-Test Suite
 
 (import "../core/lats_core.lats")
 
 (extern printf (fmt a b c d))
-
 (extern calloc (n sz))
-
 (extern free (p))
 
 (struct LgState
@@ -65,7 +63,7 @@
 
 (fn main (argc argv)
   (let ph_mem (array 120 u8))
-  (let ph:LgState ph_mem)
+  (let ph (struct LgState) ph_mem)
   (init_hash ph 8192 262144 0)
   (assert (== (posts_hash_upsert ph 99999 -5 1) -2))
   (let i 1)
@@ -85,7 +83,7 @@
   (assert (== (posts_hash_lookup ph 42) -1))
   (assert (== (posts_hash_lookup ph 43) 430))
   (let ph2_mem (array 120 u8))
-  (let ph2:LgState ph2_mem)
+  (let ph2 (struct LgState) ph2_mem)
   (init_hash ph2 8192 0 0)
   (let replayed (posts_hash_recover ph2 (arrow ph wal_buf) (arrow ph wal_len)))
   (assert (> replayed 2500))
@@ -94,7 +92,7 @@
   (assert (== (posts_hash_lookup ph2 43) 430))
   (printf "[PASS] .lats posts_hash + CHECK + CRC32C WAL recover (%lld records)\n" replayed 0 0 0)
   (let bt_mem (array 120 u8))
-  (let bt:LgState bt_mem)
+  (let bt (struct LgState) bt_mem)
   (init_hash bt 1024 0 0)
   (set i 50)
   (while (>= i 1)
@@ -110,7 +108,7 @@
   (assert (== (load64 (+ out_k 80)) 20))
   (printf "[PASS] .lats posts_btree range_scan (%lld rows)\n" rcnt 0 0 0)
   (let bl_mem (array 120 u8))
-  (let bl:LgState bl_mem)
+  (let bl (struct LgState) bl_mem)
   (init_hash bl 1024 0 65536)
   (assert (>= (blobs_hash_upsert_blob bl 7 "hello-strata-lats" 17 0) 0))
   (let out_len_mem (array 8 u8))
@@ -120,7 +118,7 @@
   (assert (== (load8 bptr) 104))
   (printf "[PASS] .lats blobs_hash variable-length round-trip\n" 0 0 0 0)
   (let ch_mem (array 120 u8))
-  (let ch:LgState ch_mem)
+  (let ch (struct LgState) ch_mem)
   (init_hash ch 256 0 0)
   (cats_hash_upsert ch 1 5 0)
   (let hot_sum (HotPostsSum ph2))
@@ -129,7 +127,7 @@
   (assert (> join_sum 0))
   (printf "[PASS] .lats HotPostsSum=%lld PostCatJoin=%lld\n" hot_sum join_sum 0 0)
   (let mv_buf (calloc 1 (sizeof MvccStore)))
-  (let mv:MvccStore mv_buf)
+  (let mv (struct MvccStore) mv_buf)
   (mvcc_init mv)
   (let t1 (mvcc_begin mv))
   (let t2 (mvcc_begin mv))

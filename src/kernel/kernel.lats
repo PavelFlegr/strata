@@ -1,11 +1,9 @@
-; Auto-transpiled to Unified .lats S-Expressions from kernel.lat
+; Strata Ring-0 Freestanding KVM Unikernel (.lats + virtio-blk/net)
 
 (import "../../strata.lats")
-
 (import "../core/hal.lats")
 
 (const COM1_PORT 0x3F8)
-
 (const K_CAP 1024)
 
 (struct LgIndexState
@@ -27,39 +25,22 @@
 )
 
 (global K_POSTS (struct LgIndexState))
-
 (global K_BT (struct LgIndexState))
-
 (global K_CATS (struct LgIndexState))
-
 (global K_BLOBS (struct LgIndexState))
-
 (global K_P_KEYS 8192)
-
 (global K_P_VALS 8192)
-
 (global K_P_AUX 8192)
-
 (global K_P_VERS 8192)
-
 (global K_P_WAL 32768)
-
 (global K_B_KEYS 8192)
-
 (global K_B_VALS 8192)
-
 (global K_B_AUX 8192)
-
 (global K_C_KEYS 8192)
-
 (global K_C_VALS 8192)
-
 (global K_C_AUX 8192)
-
 (global K_BL_KEYS 8192)
-
 (global K_BL_VALS 8192)
-
 (global K_BL_ARENA 16384)
 
 (fn serial_putc (ch)
@@ -80,7 +61,7 @@
 )
 
 (fn pci_read32 (bus slot func off)
-  (let addr (| (| (| (| 0x80000000 (<< bus 16)) (<< slot 11)) (<< func 8)) (& off 0xFC)))
+  (let addr (| 0x80000000 (<< bus 16) (<< slot 11) (<< func 8) (& off 0xFC)))
   (outl 0xCF8 addr)
   (return (inl 0xCFC))
 )
@@ -103,15 +84,11 @@
   (while (< slot 32)
     (let id (pci_read32 0 slot 0 0))
     (let vendor (& id 0xFFFF))
-    (let dev (& (ushr id 16) 0xFFFF))
+    (let dev (& (>>> id 16) 0xFFFF))
     (if (== vendor 0x1AF4)
       (do
-        (if (|| (== dev 0x1001) (== dev 0x1042))
-          (set found_blk 1)
-        )
-        (if (|| (== dev 0x1000) (== dev 0x1041))
-          (set found_net 1)
-        )
+        (if (|| (== dev 0x1001) (== dev 0x1042)) (set found_blk 1))
+        (if (|| (== dev 0x1000) (== dev 0x1041)) (set found_net 1))
       )
     )
     (set slot (+ slot 1))
@@ -166,7 +143,7 @@
   (blobs_hash_upsert_blob K_BLOBS 7 "Ring-0 .lats blob!" 18 0)
   (let blen_out (array 8 u8))
   (let bptr (blobs_hash_lookup_blob K_BLOBS 7 blen_out))
-  (if (&& (&& (&& (&& (&& (&& (== chk_neg -2) (== replayed 200)) (== (posts_hash_lookup K_POSTS 42) 420)) (== scanned 10)) (> hot_sum 0)) (!= bptr 0)) (== (load64 blen_out) 18))
+  (if (&& (== chk_neg -2) (== replayed 200) (== (posts_hash_lookup K_POSTS 42) 420) (== scanned 10) (> hot_sum 0) (!= bptr 0) (== (load64 blen_out) 18))
     (serial_puts "[strata-lats-kernel] Ring-0 .lats Hash+CRC32C-WAL+Recover+BTree+View+Blob PASS!\r\n" 81)
   )
   (outb 0xf4 0x10)

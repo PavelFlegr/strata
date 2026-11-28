@@ -1,15 +1,11 @@
-; Auto-transpiled to Unified .lats S-Expressions from lats_strata_bench.lat
+; Strata .lats Microbenchmark Suite
 
 (import "../../strata.lats")
 
 (extern calloc (n sz))
-
 (extern free (p))
-
 (extern memset (p v n))
-
 (extern clock_gettime (clk_id ts))
-
 (extern printf (fmt a b c d))
 
 (const CLOCK_MONOTONIC 1)

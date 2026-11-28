@@ -1,34 +1,24 @@
-; Auto-transpiled to Unified .lats S-Expressions from query_engine.lat
+; Strata Query Engine: Live Views, Constraints, FTS, Datalog, Tuples & RBAC
 
 (import "hal.lats")
-
 (import "wire.lats")
-
 (import "crypto.lats")
 
 (const MAX_VIEWS 16)
-
 (const MAX_VIEW_NAME 32)
-
 (const FLT_NONE 0)
-
 (const FLT_EQ 1)
-
 (const FLT_NE 2)
-
 (const FLT_GT 3)
-
 (const FLT_GE 4)
-
 (const FLT_LT 5)
-
 (const FLT_LE 6)
 
 (struct LiveView
   (used i64)
   (id i64)
   (name_len i64)
-  (name [MAX_VIEW_NAME]u8)
+  (name (array MAX_VIEW_NAME u8))
   (filter_col i64)
   (filter_op i64)
   (filter_val i64)
@@ -39,7 +29,7 @@
 
 (struct ViewRegistry
   (next_id i64)
-  (views [MAX_VIEWS]LiveView)
+  (views (array MAX_VIEWS LiveView))
 )
 
 (fn view_reg_init ((vr ViewRegistry))
@@ -59,34 +49,18 @@
 )
 
 (fn view_eval_filter (k0 k1 k2 col op val)
-  (if (== op FLT_NONE)
-    (return 1)
-  )
+  (if (== op FLT_NONE) (return 1))
   (let v k0)
   (if (== col 1)
     (set v k1)
-    (if (== col 2)
-      (set v k2)
-    )
+    (if (== col 2) (set v k2))
   )
-  (if (== op FLT_EQ)
-    (return (== v val))
-  )
-  (if (== op FLT_NE)
-    (return (!= v val))
-  )
-  (if (== op FLT_GT)
-    (return (> v val))
-  )
-  (if (== op FLT_GE)
-    (return (>= v val))
-  )
-  (if (== op FLT_LT)
-    (return (< v val))
-  )
-  (if (== op FLT_LE)
-    (return (<= v val))
-  )
+  (if (== op FLT_EQ) (return (== v val)))
+  (if (== op FLT_NE) (return (!= v val)))
+  (if (== op FLT_GT) (return (> v val)))
+  (if (== op FLT_GE) (return (>= v val)))
+  (if (== op FLT_LT) (return (< v val)))
+  (if (== op FLT_LE) (return (<= v val)))
   (return 1)
 )
 
@@ -104,10 +78,8 @@
 )
 
 (fn view_define ((vr ViewRegistry) name nlen col op val lim sort_desc)
-  (if (|| (<= nlen 0) (> nlen MAX_VIEW_NAME))
-    (return 0)
-  )
-  (let existing:LiveView (view_find vr name nlen))
+  (if (|| (<= nlen 0) (> nlen MAX_VIEW_NAME)) (return 0))
+  (let existing (struct LiveView) (view_find vr name nlen))
   (if (!= existing 0)
     (do
       (set (arrow existing filter_col) col)
@@ -122,7 +94,7 @@
   (while (< i MAX_VIEWS)
     (if (== (arrow (idx (arrow vr views) i) used) 0)
       (do
-        (let v:LiveView (idx (arrow vr views) i))
+        (let v (struct LiveView) (idx (arrow vr views) i))
         (mem_zero v (sizeof LiveView))
         (let vid (arrow vr next_id))
         (set (arrow vr next_id) (+ vid 1))
@@ -145,22 +117,16 @@
 )
 
 (fn view_drop ((vr ViewRegistry) name nlen)
-  (let v:LiveView (view_find vr name nlen))
-  (if (== v 0)
-    (return 0)
-  )
+  (let v (struct LiveView) (view_find vr name nlen))
+  (if (== v 0) (return 0))
   (set (arrow v used) 0)
   (return 1)
 )
 
 (const MAX_CONSTRAINTS 32)
-
 (const RULE_NONE 0)
-
 (const RULE_UNIQUE 1)
-
 (const RULE_FK 2)
-
 (const RULE_CHECK 3)
 
 (struct ConstraintRule
@@ -174,7 +140,7 @@
 
 (struct ConstraintSet
   (count i64)
-  (rules [MAX_CONSTRAINTS]ConstraintRule)
+  (rules (array MAX_CONSTRAINTS ConstraintRule))
 )
 
 (fn constraints_init ((cs ConstraintSet))
@@ -183,9 +149,7 @@
 )
 
 (fn constraints_add ((cs ConstraintSet) kind tid col op_ref val)
-  (if (>= (arrow cs count) MAX_CONSTRAINTS)
-    (return 0)
-  )
+  (if (>= (arrow cs count) MAX_CONSTRAINTS) (return 0))
   (let idx (arrow cs count))
   (set (arrow (idx (arrow cs rules) idx) used) 1)
   (set (arrow (idx (arrow cs rules) idx) kind) kind)
@@ -222,7 +186,7 @@
 
 (struct FtsIndex
   (count i64)
-  (postings [FTS_MAX_POSTINGS]FtsPosting)
+  (postings (array FTS_MAX_POSTINGS FtsPosting))
 )
 
 (fn fts_init ((f FtsIndex))
@@ -231,22 +195,14 @@
 )
 
 (fn fts_is_alnum (ch)
-  (if (&& (>= ch 48) (<= ch 57))
-    (return 1)
-  )
-  (if (&& (>= ch 65) (<= ch 90))
-    (return 1)
-  )
-  (if (&& (>= ch 97) (<= ch 122))
-    (return 1)
-  )
+  (if (&& (>= ch 48) (<= ch 57)) (return 1))
+  (if (&& (>= ch 65) (<= ch 90)) (return 1))
+  (if (&& (>= ch 97) (<= ch 122)) (return 1))
   (return 0)
 )
 
 (fn fts_tolower (ch)
-  (if (&& (>= ch 65) (<= ch 90))
-    (return (+ ch 32))
-  )
+  (if (&& (>= ch 65) (<= ch 90)) (return (+ ch 32)))
   (return ch)
 )
 
@@ -264,14 +220,12 @@
 (fn fts_add_posting ((f FtsIndex) tok_hash doc_id)
   (let i 0)
   (while (< i (arrow f count))
-    (if (&& (&& (!= (arrow (idx (arrow f postings) i) used) 0) (== (arrow (idx (arrow f postings) i) token) tok_hash)) (== (arrow (idx (arrow f postings) i) doc_id) doc_id))
+    (if (&& (!= (arrow (idx (arrow f postings) i) used) 0) (== (arrow (idx (arrow f postings) i) token) tok_hash) (== (arrow (idx (arrow f postings) i) doc_id) doc_id))
       (return 1)
     )
     (set i (+ i 1))
   )
-  (if (>= (arrow f count) FTS_MAX_POSTINGS)
-    (return 0)
-  )
+  (if (>= (arrow f count) FTS_MAX_POSTINGS) (return 0))
   (let idx (arrow f count))
   (set (arrow (idx (arrow f postings) idx) used) 1)
   (set (arrow (idx (arrow f postings) idx) token) tok_hash)
@@ -322,10 +276,10 @@
 (struct DatalogGraph
   (edge_count i64)
   (reach_count i64)
-  (src [MAX_DL_EDGES]i64)
-  (dst [MAX_DL_EDGES]i64)
-  (r_src [MAX_DL_EDGES]i64)
-  (r_dst [MAX_DL_EDGES]i64)
+  (src (array MAX_DL_EDGES i64))
+  (dst (array MAX_DL_EDGES i64))
+  (r_src (array MAX_DL_EDGES i64))
+  (r_dst (array MAX_DL_EDGES i64))
 )
 
 (fn datalog_init ((g DatalogGraph))
@@ -334,9 +288,7 @@
 )
 
 (fn datalog_add_edge ((g DatalogGraph) u v)
-  (if (>= (arrow g edge_count) MAX_DL_EDGES)
-    (return 0)
-  )
+  (if (>= (arrow g edge_count) MAX_DL_EDGES) (return 0))
   (let idx (arrow g edge_count))
   (set (idx (arrow g src) idx) u)
   (set (idx (arrow g dst) idx) v)
@@ -403,25 +355,21 @@
 )
 
 (const MAX_RBAC_USERS 16)
-
 (const RBAC_NONE 0)
-
 (const RBAC_READER 1)
-
 (const RBAC_WRITER 2)
-
 (const RBAC_ADMIN 3)
 
 (struct RbacUser
   (used i64)
   (role i64)
   (name_len i64)
-  (name [32]u8)
-  (pass_hash [32]u8)
+  (name (array 32 u8))
+  (pass_hash (array 32 u8))
 )
 
 (struct RbacStore
-  (users [MAX_RBAC_USERS]RbacUser)
+  (users (array MAX_RBAC_USERS RbacUser))
 )
 
 (fn rbac_init ((r RbacStore))
@@ -430,9 +378,7 @@
 )
 
 (fn rbac_add_user ((r RbacStore) name nlen pass plen role)
-  (if (|| (<= nlen 0) (> nlen 32))
-    (return 0)
-  )
+  (if (|| (<= nlen 0) (> nlen 32)) (return 0))
   (let i 0)
   (while (< i MAX_RBAC_USERS)
     (if (== (arrow (idx (arrow r users) i) used) 0)
