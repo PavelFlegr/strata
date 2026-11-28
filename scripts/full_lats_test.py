@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Full production parity E2E test + strata-cli interop + benchmark for strata-lats-server."""
+"""Full production parity E2E test for strata-lats-server, with Odin strata-cli interop when
+its binary exists and a benchmark when STRATA_BENCH=1."""
 import hashlib
 import hmac
 import json
@@ -118,11 +119,13 @@ def test_full_parity(lats_bin, cli_bin):
                 r3 = subprocess.run([cli_bin, "--port", str(port), "export", stbk], capture_output=True, text=True, check=True)
                 assert os.path.exists(stbk) and os.path.getsize(stbk) > 40
                 print(f"  strata-cli export -> {r3.stdout.strip()}")
+            else:
+                print(f"[SKIP] Odin strata-cli export interop ({cli_bin} not found; set STRATA_ODIN_CLI)")
 
             t.rpc(s, t.OP_SHUTDOWN, 99)
             s.close()
             proc.wait(timeout=3)
-            print("[Full Parity + strata-cli Interop + /healthz] ALL PASS!")
+            print("[Full Parity + /healthz] ALL PASS!")
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -167,6 +170,9 @@ if __name__ == "__main__":
 
     t.run_functional_and_crash_tests(lats_bin)
     test_full_parity(lats_bin, cli_bin)
+    if not os.environ.get("STRATA_BENCH"):
+        print("[SKIP] benchmarks (set STRATA_BENCH=1)")
+        sys.exit(0)
 
     print("\n[Head-to-Head: Full-Parity strata-lats (single-recv) vs strata-odin]")
     with tempfile.TemporaryDirectory() as td:
@@ -174,4 +180,4 @@ if __name__ == "__main__":
         if os.path.exists(odin_bin):
             t.bench_server("strata-odin", [odin_bin, "--port", "17456", "--data", os.path.join(td, "odin.img"), "--no-sync"], 17456)
         else:
-            print(f"  strata-odin: skipped ({odin_bin} not found; set STRATA_ODIN_BIN)")
+            print(f"[SKIP] strata-odin benchmark ({odin_bin} not found; set STRATA_ODIN_BIN)")

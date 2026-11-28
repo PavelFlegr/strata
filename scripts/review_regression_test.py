@@ -14,6 +14,8 @@ import urllib.error
 import urllib.request
 import zlib
 
+from uring_support import uring_available
+
 MAGIC = 0x5354
 VER = 1
 OP_PING = 0x01
@@ -50,6 +52,9 @@ OP_DELTA = 0x90
 OP_FTS_HITS = 0x91
 
 SRV_BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build", "strata-lats-server")
+URING = uring_available()
+SERVER_MODES = ((), ("--uring",)) if URING else ((),)
+MODE_NAMES = "TCP + io_uring" if URING else "TCP only"
 
 
 def recv_exact(s, n):
@@ -470,7 +475,7 @@ def test_udp_healthz_rbac_shutdown(td):
     p.terminate()
     p.wait()
 
-    for mode in ((), ("--uring",)):
+    for mode in SERVER_MODES:
         data = os.path.join(td, f"shut{len(mode)}.img")
         p = start_srv(port, data, extra=mode)
         c = Conn(port)
@@ -483,7 +488,7 @@ def test_udp_healthz_rbac_shutdown(td):
         assert get_row(c, 31)[0] == 5
         c.close()
         kill(p)
-    print("  [PASS] UDP read-only, /healthz routing, --user RBAC, SHUTDOWN exits (TCP + io_uring)")
+    print(f"  [PASS] UDP read-only, /healthz routing, --user RBAC, SHUTDOWN exits ({MODE_NAMES})")
 
 
 def scan_rows(pay):
@@ -494,7 +499,7 @@ def scan_rows(pay):
 
 def test_k2_minus_one_round_trips(td):
     port = 17471
-    for mode in ((), ("--uring",)):
+    for mode in SERVER_MODES:
         p = start_srv(port, os.path.join(td, f"k2neg{len(mode)}.img"), extra=mode)
         c = Conn(port)
         # No blobs or TTLs exist yet, so this GET takes the connection's fast path

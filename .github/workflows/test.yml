@@ -1,0 +1,36 @@
+name: test
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out strata
+        uses: actions/checkout@v4
+        with:
+          path: strata-lattice
+
+      - name: Check out the Lattice compiler
+        uses: actions/checkout@v4
+        with:
+          repository: PavelFlegr/lattice
+          path: lattice
+
+      # gcc builds the compiler, which also calls gcc to link .lats programs
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential python3
+
+      - name: Build the Lattice compiler
+        run: make -C lattice -j"$(nproc)"
+
+      - name: Build and test
+        run: make -C strata-lattice check LATTICE="$GITHUB_WORKSPACE/lattice/lattice"

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""End-to-end wire protocol, SIGKILL crash recovery, and benchmark suite for strata-lattice-server."""
+"""End-to-end wire protocol and SIGKILL crash recovery suite for strata-lattice-server,
+with a benchmark when STRATA_BENCH=1."""
 import os
 import signal
 import socket
@@ -205,9 +206,12 @@ def bench_server(label, cmd, port, n_rows=20000, n_gets=10000):
 if __name__ == "__main__":
     repo = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
     lat_bin = os.path.join(repo, "build", "strata-lats-server")
+    run_functional_and_crash_tests(lat_bin)
+    if not os.environ.get("STRATA_BENCH"):
+        print("[SKIP] benchmarks (set STRATA_BENCH=1)")
+        sys.exit(0)
     # Optional Odin implementation to compare against (sibling ../strata checkout)
     odin_bin = os.environ.get("STRATA_ODIN_BIN", os.path.join(repo, "..", "strata", "build", "strata-server"))
-    run_functional_and_crash_tests(lat_bin)
 
     print("\n[Head-to-Head Benchmark: --no-fsync, single TCP client, 20k PUT_BATCH + 10k GET + 1k MUTATE]")
     with tempfile.TemporaryDirectory(prefix="strata_bench_") as td:
@@ -222,3 +226,5 @@ if __name__ == "__main__":
                 [odin_bin, "--port", "17435", "--data", os.path.join(td, "odin.img"), "--no-sync"],
                 17435,
             )
+        else:
+            print(f"[SKIP] strata-odin benchmark ({odin_bin} not found; set STRATA_ODIN_BIN)")

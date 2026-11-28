@@ -43,7 +43,7 @@ Measured on the same Linux x86-64 host (localhost, 30,000-row table; PostgreSQL 
 
 ## Building
 
-Requires the [Lattice](https://github.com/PavelFlegr/lattice) compiler (`LATTICE=/path/to/lattice`). Linking the optional Ring-0 ELF also needs `boot.S`/`linker.ld` from a sibling checkout of the Odin `strata` repo (`STRATA_KERNEL_DIR`, default `../strata/src/kernel`); without it `make kernel` only builds and checks `build/kernel.o`.
+Requires the [Lattice](https://github.com/PavelFlegr/lattice) compiler (`LATTICE=/path/to/lattice`). `LATTICE` defaults to `lattice/lattice` in a checkout next to this repo (next to the main checkout when run from a git worktree). Linking the optional Ring-0 ELF also needs `boot.S`/`linker.ld` from a sibling checkout of the Odin `strata` repo (`STRATA_KERNEL_DIR`, default `../strata/src/kernel`); without it `make kernel` only builds and checks `build/kernel.o`.
 
 ```bash
 # Build everything (freestanding core, tests, server, CLI, DST, Ring-0 kernel)
@@ -52,12 +52,30 @@ make LATTICE=../lattice/lattice
 # Or build just the server
 make lats-server LATTICE=../lattice/lattice
 
-# End-to-end regression suites against a live server (slower than `make test`)
-make regress LATTICE=../lattice/lattice
-
 # Benchmark binaries: pipelined GET client and storage microbenchmarks
 make bench-client microbench LATTICE=../lattice/lattice
 ```
+
+## Testing
+
+```bash
+make check                          # build all targets and run every test
+make check LATTICE=/path/to/lattice # with a compiler elsewhere
+make test                           # only core_test
+make dst                            # only the deterministic simulation tester
+make regress                        # only the scripts/*_test.py suites
+```
+
+`make check` runs `core_test`, DST and then every `scripts/*_test.py`, so a new script with that suffix needs no registration. The scripts listen on fixed ports, so they run one at a time, and two runs on one host (e.g. from two worktrees) will collide. It prints a pass/fail summary and exits non-zero if anything fails; each test is killed after `STRATA_TEST_TIMEOUT` seconds (default 600).
+
+What is not run is listed in the summary as `[SKIP]`:
+
+- Benchmarks in `e2e_test.py` and `full_lats_test.py` are opt-in: `STRATA_BENCH=1`.
+- Interop and comparison with the Odin implementation need its binaries (`STRATA_ODIN_CLI`, `STRATA_ODIN_BIN`; default `../strata/build/` relative to this checkout).
+- `--uring` cases are skipped where the kernel refuses io_uring (e.g. most containers).
+- The Ring-0 ELF is linked only if `STRATA_KERNEL_DIR` has `boot.S`. No test boots it, so QEMU is not needed.
+
+GitHub Actions (`.github/workflows/test.yml`) runs `make check` on every push, building the current `main` of the Lattice compiler.
 
 ## Running
 

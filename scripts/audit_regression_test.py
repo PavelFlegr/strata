@@ -10,6 +10,8 @@ import subprocess
 import tempfile
 import time
 
+from uring_support import uring_available
+
 MAGIC = 0x5354
 VER = 1
 OP_SUBSCRIBE = 0x02
@@ -214,7 +216,8 @@ def main():
         test_raft_hard_state_persists(srv_bin, os.path.join(td, "raft.img"))
         test_user_requires_auth_secret(srv_bin, os.path.join(td, "users.img"))
         test_cli_auth(os.path.join(td, "cli.img"))
-        test_uring_bad_frame_after_send_closes(srv_bin, os.path.join(td, "uring.img"))
+        if uring_available():
+            test_uring_bad_frame_after_send_closes(srv_bin, os.path.join(td, "uring.img"))
 
     print("ALL AUDIT REGRESSION TESTS PASSED!")
 
