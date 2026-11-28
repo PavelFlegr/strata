@@ -214,21 +214,34 @@
 )
 
 (const FTS_MAX_POSTINGS 16384)
+; doc_id -> first posting, open-addressed. Only docs with at least one posting have
+; an entry, so at most FTS_MAX_POSTINGS slots are used: the table never fills.
+(const FTS_DOC_SLOTS 32768)
+(const FTS_DOC_MASK 32767)
+(const FTS_NONE -1)
 
 (struct FtsPosting
   (used i64)
   (token i64)
   (doc_id i64)
+  ; Used: the doc's next posting. Free: the next free slot. FTS_NONE ends either list.
+  (next i64)
 )
 
+; Each doc's postings are chained through `next`, so adding and removing a doc
+; costs time proportional to its own postings, not to the whole index.
 (struct FtsIndex
-  (count i64)
-  (live i64)
+  (count i64)      ; slots [0, count) have been handed out; searches scan only these
+  (live i64)       ; used postings
+  (free_head i64)  ; freed slots below count, reused before count grows
   (postings (array FTS_MAX_POSTINGS FtsPosting))
+  (doc_keys (array FTS_DOC_SLOTS i64))   ; doc_id + 1, 0 = empty slot
+  (doc_heads (array FTS_DOC_SLOTS i64))  ; first posting of that doc
 )
 
 (fn fts_init ((f FtsIndex))
   (mem_zero f (sizeof FtsIndex))
+  (set (arrow f free_head) FTS_NONE)
   (return 0)
 )
 
@@ -255,58 +268,115 @@
   (return h)
 )
 
-(fn fts_add_posting ((f FtsIndex) tok_hash doc_id)
-  ; O(1) fast-out when the posting table is full so blob writes and startup
-  ; rebuild don't scan all FTS_MAX_POSTINGS slots on every token.
-  (if (>= (arrow f live) FTS_MAX_POSTINGS) (return 0))
-  (let free_slot -1)
-  (let i 0)
-  (while (< i (arrow f count))
-    (let p (struct FtsPosting) (idx (arrow f postings) i))
-    (if (!= (arrow p used) 0)
-      (if (&& (== (arrow p token) tok_hash) (== (arrow p doc_id) doc_id)) (return 1))
-      (if (< free_slot 0) (set free_slot i))
-    )
-    (set i (+ i 1))
+(fn fts_doc_home (doc_id)
+  (return (& (>>> (* doc_id 0x9E3779B97F4A7C15) 40) FTS_DOC_MASK))
+)
+
+; Slot of doc_id in the doc table, or of the empty slot where it would go.
+(fn fts_doc_slot ((f FtsIndex) doc_id)
+  (let slot (fts_doc_home doc_id))
+  (while (== 1 1)
+    (let k (idx (arrow f doc_keys) slot))
+    (if (|| (== k 0) (== k (+ doc_id 1))) (return slot))
+    (set slot (& (+ slot 1) FTS_DOC_MASK))
   )
-  (let dst free_slot)
-  (if (< dst 0)
-    (do
-      (if (>= (arrow f count) FTS_MAX_POSTINGS) (return 0))
-      (set dst (arrow f count))
+  (return slot)
+)
+
+; Backward-shift delete (no tombstones, so doc churn never slows lookups down).
+(fn fts_doc_unlink ((f FtsIndex) slot)
+  (let hole slot)
+  (let j slot)
+  (while (== 1 1)
+    (set j (& (+ j 1) FTS_DOC_MASK))
+    (let k (idx (arrow f doc_keys) j))
+    (if (== k 0) (break))
+    (let home (fts_doc_home (- k 1)))
+    ; Move the entry back when the hole lies cyclically within [home, j)
+    (if (>= (& (- j home) FTS_DOC_MASK) (& (- j hole) FTS_DOC_MASK))
+      (do
+        (set (idx (arrow f doc_keys) hole) k)
+        (set (idx (arrow f doc_heads) hole) (idx (arrow f doc_heads) j))
+        (set hole j)
+      )
     )
+  )
+  (set (idx (arrow f doc_keys) hole) 0)
+  (return 0)
+)
+
+; Adds the (token, doc) posting. Returns 1 if it is present afterwards (including
+; when it already was, even with the index full), 0 if the index is full.
+(fn fts_add_posting ((f FtsIndex) tok_hash doc_id)
+  (let dslot (fts_doc_slot f doc_id))
+  (let has_doc (!= (idx (arrow f doc_keys) dslot) 0))
+  (if has_doc
+    (do
+      (let posting_idx (idx (arrow f doc_heads) dslot))
+      (while (!= posting_idx FTS_NONE)
+        (let p (struct FtsPosting) (idx (arrow f postings) posting_idx))
+        (if (== (arrow p token) tok_hash) (return 1))
+        (set posting_idx (arrow p next))
+      )
+    )
+  )
+  (if (>= (arrow f live) FTS_MAX_POSTINGS) (return 0))
+  ; Not full, so either a freed slot exists or count < FTS_MAX_POSTINGS
+  (let dst (arrow f free_head))
+  (if (== dst FTS_NONE)
+    (do
+      (set dst (arrow f count))
+      (set (arrow f count) (+ dst 1))
+    )
+    (set (arrow f free_head) (arrow (idx (arrow f postings) dst) next))
   )
   (let np (struct FtsPosting) (idx (arrow f postings) dst))
   (set (arrow np token) tok_hash)
   (set (arrow np doc_id) doc_id)
   (set (arrow np used) 1)
-  (if (== dst (arrow f count)) (set (arrow f count) (+ dst 1)))
+  (set (arrow np next) FTS_NONE)
+  (if has_doc
+    (set (arrow np next) (idx (arrow f doc_heads) dslot))
+    (set (idx (arrow f doc_keys) dslot) (+ doc_id 1))
+  )
+  (set (idx (arrow f doc_heads) dslot) dst)
   (set (arrow f live) (+ (arrow f live) 1))
   (return 1)
 )
 
 ; Drops every posting of doc_id (called when a doc is deleted or overwritten).
+; Returns the number of postings removed.
 (fn fts_remove_doc ((f FtsIndex) doc_id)
-  (let i 0)
-  (while (< i (arrow f count))
-    (let p (struct FtsPosting) (idx (arrow f postings) i))
-    (if (&& (!= (arrow p used) 0) (== (arrow p doc_id) doc_id))
-      (do
-        (set (arrow p used) 0)
-        (set (arrow f live) (- (arrow f live) 1))
-      )
+  (let dslot (fts_doc_slot f doc_id))
+  (if (== (idx (arrow f doc_keys) dslot) 0) (return 0))
+  (let removed 0)
+  (let posting_idx (idx (arrow f doc_heads) dslot))
+  (while (!= posting_idx FTS_NONE)
+    (let p (struct FtsPosting) (idx (arrow f postings) posting_idx))
+    (let next (arrow p next))
+    (set (arrow p used) 0)
+    (set (arrow p next) (arrow f free_head))
+    (set (arrow f free_head) posting_idx)
+    (set removed (+ removed 1))
+    (set posting_idx next)
+  )
+  (fts_doc_unlink f dslot)
+  (set (arrow f live) (- (arrow f live) removed))
+  ; An empty index starts over so searches don't keep scanning freed slots
+  (if (== (arrow f live) 0)
+    (do
+      (set (arrow f count) 0)
+      (set (arrow f free_head) FTS_NONE)
     )
-    (set i (+ i 1))
   )
-  ; Shrink count past trailing free slots so scans stay short
-  (while (&& (> (arrow f count) 0) (== (arrow (idx (arrow f postings) (- (arrow f count) 1)) used) 0))
-    (set (arrow f count) (- (arrow f count) 1))
-  )
-  (return 0)
+  (return removed)
 )
 
+; Replaces doc_id's postings with those of text. All or nothing: if the index fills
+; up midway the doc's postings are rolled back, so it is never partially searchable.
+; Returns 1 if indexed, 0 if the index is full (the doc is then not searchable).
 (fn fts_index_doc ((f FtsIndex) doc_id text tlen)
-  (if (>= (arrow f live) FTS_MAX_POSTINGS) (return 0))
+  (fts_remove_doc f doc_id)
   (let i 0)
   (while (< i tlen)
     (while (&& (< i tlen) (== (fts_is_alnum (load8 (+ text i))) 0))
@@ -320,11 +390,16 @@
     (if (>= wlen 2)
       (do
         (let th (fts_hash_token (+ text start) wlen))
-        (if (== (fts_add_posting f th doc_id) 0) (return 0))
+        (if (== (fts_add_posting f th doc_id) 0)
+          (do
+            (fts_remove_doc f doc_id)
+            (return 0)
+          )
+        )
       )
     )
   )
-  (return 0)
+  (return 1)
 )
 
 (fn fts_search_term ((f FtsIndex) query qlen out_ids max_out)

@@ -186,6 +186,8 @@
 (global SRV_VIEWS (struct ViewRegistry))
 (global SRV_CONS (struct ConstraintSet))
 (global SRV_FTS (struct FtsIndex))
+; Blob writes that could not be indexed because the FTS index was full
+(global SRV_FTS_REJECTED 8)
 (global SRV_RBAC (struct RbacStore))
 (global SRV_RAFT (struct RaftNode))
 (global SRV_SUB_FDS 128)
@@ -805,6 +807,22 @@
   (return cnt)
 )
 
+; Startup replay of one blob log record. The FTS index is in-memory only and is
+; rebuilt by replaying its updates in log order, which is the order they were
+; applied live (both happen under META_RWLOCK). So the rebuilt index is exactly the
+; live one, including which docs were left out because it was full.
+(fn blob_replay_upsert (key data blen)
+  (blobs_upsert_with_compact key data blen)
+  (if (== (fts_index_doc SRV_FTS key data blen) 0) (atomic_add64 SRV_FTS_REJECTED 1))
+  (return 0)
+)
+
+(fn blob_replay_delete (key)
+  (blobs_hash_delete BLOBS_IDX key)
+  (fts_remove_doc SRV_FTS key)
+  (return 0)
+)
+
 (fn recover_blobs_legacy (fd tmp)
   (let off 0)
   (let hdr (array 16 u8))
@@ -813,10 +831,10 @@
     (let blen (load64 (+ hdr 8)))
     (if (|| (< blen 0) (> blen 65536)) (break))
     (if (== blen 0)
-      (blobs_hash_delete BLOBS_IDX key)
+      (blob_replay_delete key)
       (do
         (if (!= (pread fd tmp blen (+ off 16)) blen) (break))
-        (blobs_upsert_with_compact key tmp blen)
+        (blob_replay_upsert key tmp blen)
       )
     )
     (set off (+ off 16 blen))
@@ -850,8 +868,8 @@
         (meta_record_cancel fd off)
         (do
           (if (== blen 0)
-            (blobs_hash_delete BLOBS_IDX key)
-            (blobs_upsert_with_compact key tmp blen)
+            (blob_replay_delete key)
+            (blob_replay_upsert key tmp blen)
           )
           (set cnt (+ cnt 1))
         )
@@ -1173,8 +1191,14 @@
   (if (&& (! is_delete) (> blen 0))
     (do
       (if (== (blob_replace id (arrow m bptr) blen lsn k1 k2) 0) (return -1))
-      (fts_remove_doc SRV_FTS id)
-      (fts_index_doc SRV_FTS id (arrow m bptr) blen)
+      (if (== (fts_index_doc SRV_FTS id (arrow m bptr) blen) 0)
+        (do
+          (atomic_add64 SRV_FTS_REJECTED 1)
+          (printf "[strata-lats] FTS index full (%lld postings): db %lld key %lld is not searchable\n"
+                  FTS_MAX_POSTINGS (key_db_id id) (unscope_key id) 0)
+          (fflush 0)
+        )
+      )
       (set coupled 1)
     )
   )
@@ -3708,7 +3732,7 @@
     (let key (load64 (+ orphans (* i 8))))
     (if (!= is_blob 0)
       (do
-        (blobs_hash_delete BLOBS_IDX key)
+        (blob_replay_delete key)
         (persist_blob_record key 0 0 0 0 0 META_STANDALONE)
       )
       (do
@@ -3723,20 +3747,14 @@
   (return cnt)
 )
 
-; The FTS index is in-memory only; rebuild it from the recovered blobs.
-(fn rebuild_fts_index ()
-  (let i 0)
-  (while (&& (< i (arrow BLOBS_IDX capacity)) (< (arrow SRV_FTS live) FTS_MAX_POSTINGS))
-    (let sk (load64 (+ (arrow BLOBS_IDX keys) (* i 8))))
-    (if (> sk 0)
-      (do
-        (let key (- sk 1))
-        (let blen_buf (array 8 u8))
-        (let bptr (blobs_hash_lookup_blob BLOBS_IDX key blen_buf))
-        (if (&& (!= bptr 0) (> (load64 blen_buf) 0)) (fts_index_doc SRV_FTS key bptr (load64 blen_buf)))
-      )
+; Startup: reports blob writes that could not be indexed while replaying them.
+(fn report_fts_overflow ()
+  (if (> (load64 SRV_FTS_REJECTED) 0)
+    (do
+      (printf "[strata-lats] FTS index full (%lld postings): %lld replayed blob writes are not searchable\n"
+              FTS_MAX_POSTINGS (load64 SRV_FTS_REJECTED) 0 0)
+      (fflush 0)
     )
-    (set i (+ i 1))
   )
   (return 0)
 )
@@ -3992,6 +4010,8 @@
   (snprintf bpath 512 "%s.blobs" data_path 0 0)
   (store64 SRV_BLOB_FD (open bpath O_RDWR_CREAT FILE_MODE))
   (if (|| (< (load64 SRV_TTL_FD) 0) (< (load64 SRV_BLOB_FD) 0)) (fatal_exit "cannot open blob/TTL logs"))
+  ; Blob log replay rebuilds the FTS index as it goes
+  (fts_init SRV_FTS)
   ; Shards are replayed, so coupled blob/TTL records can be checked against them
   (recover_ttls_from_disk ttl_path)
   (recover_blobs_from_disk bpath)
@@ -4021,11 +4041,10 @@
   (mvcc_init SRV_MVCC)
   (view_reg_init SRV_VIEWS)
   (constraints_init SRV_CONS)
-  (fts_init SRV_FTS)
   (if (< (recover_txlog) 0) (fatal_exit "cannot replay committed TX/batch from .txlog"))
   (purge_orphan_meta BLOBS_IDX 1)
   (purge_orphan_meta TTL_IDX 0)
-  (rebuild_fts_index)
+  (report_fts_overflow)
   (raft_init SRV_RAFT 0 3)
   (if (!= use_udp 0)
     (do

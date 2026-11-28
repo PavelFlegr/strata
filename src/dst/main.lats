@@ -35,6 +35,50 @@
   (return x)
 )
 
+; FTS bookkeeping at capacity: duplicate postings are found even when full, a doc
+; that doesn't fit is rolled back entirely, and removing a doc frees exactly its
+; postings for reuse. Fill docs are 1000 + i/4 with 4 postings each.
+(fn run_fts_capacity_test ((fts FtsIndex))
+  (let hits (array 32 u8))
+  (fts_init fts)
+  (assert (== (fts_index_doc fts 1 "aa bb cc dd aa" 14) 1))
+  (assert (== (arrow fts live) 4))
+  (let i 0)
+  (while (< (arrow fts live) FTS_MAX_POSTINGS)
+    (assert (== (fts_add_posting fts (+ 5000 i) (+ 1000 (udiv i 4))) 1))
+    (set i (+ i 1))
+  )
+  (assert (== (fts_add_posting fts 1 77) 0))
+  (assert (== (fts_add_posting fts (fts_hash_token "bb" 2) 1) 1))
+  (assert (== (arrow fts live) FTS_MAX_POSTINGS))
+  ; Frees 4 slots; a 6-token doc then fails and must leave nothing behind
+  (assert (== (fts_remove_doc fts 1000) 4))
+  (assert (== (fts_index_doc fts 2 "t1 t2 t3 t4 t5 t6" 17) 0))
+  (assert (== (arrow fts live) (- FTS_MAX_POSTINGS 4)))
+  (assert (== (fts_search_term fts "t1" 2 hits 4) 0))
+  ; Removing doc 1 drops the live counter by exactly its 4 postings
+  (assert (== (fts_remove_doc fts 1) 4))
+  (assert (== (arrow fts live) (- FTS_MAX_POSTINGS 8)))
+  (assert (== (fts_search_term fts "bb" 2 hits 4) 0))
+  (assert (== (fts_remove_doc fts 1) 0))
+  ; The freed slots take new postings again
+  (assert (== (fts_index_doc fts 3 "x1 x2 x3 x4 x5 x6 x7 x8" 23) 1))
+  (assert (== (arrow fts live) FTS_MAX_POSTINGS))
+  (assert (== (fts_search_term fts "x8" 2 hits 4) 1))
+  (assert (== (load64 hits) 3))
+  ; Doc-table churn: every remaining fill doc is still found and fully removed
+  (let d 1001)
+  (while (< d (+ 1000 (udiv i 4)))
+    (assert (== (fts_remove_doc fts d) 4))
+    (set d (+ d 1))
+  )
+  (assert (== (arrow fts live) 8))
+  (assert (== (fts_remove_doc fts 3) 8))
+  (assert (== (arrow fts live) 0))
+  (assert (== (arrow fts count) 0))
+  (return 0)
+)
+
 (fn run_dst_seed (seed)
   (let cap 4096)
   (let key_space 256)
@@ -159,6 +203,7 @@
   (let hits (array 32 u8))
   (assert (== (fts_search_term fts "FREESTANDING" 12 hits 4) 1))
   (assert (== (load64 hits) 101))
+  (run_fts_capacity_test fts)
   (let rbac (struct RbacStore))
   (rbac_init rbac)
   (rbac_add_user rbac "alice" 5 "s3cr3t" 6 RBAC_WRITER)

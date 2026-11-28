@@ -12,7 +12,7 @@ from collections import Counter
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from review_regression_test import (  # noqa: E402
     OP_CREATE_DB, OP_DELTA, OP_ERR, OP_GET, OP_MUTATE, OP_OK, OP_PING, OP_PUT_BATCH, OP_SET_TTL,
-    OP_SUBSCRIBE, OP_TX_COMMIT, OP_TX_WRITE, OP_USE_DB, Conn, err_code, frame, kill, mutate_pay,
+    OP_SUBSCRIBE, OP_TX_COMMIT, OP_TX_WRITE, OP_USE_DB, Conn, err_code, frame, fts, kill, mutate_pay,
     name_pay, read_frame, start_srv, tx_begin,
 )
 
@@ -224,8 +224,41 @@ def test_delta_order_under_concurrency(port):
     final_k1 = struct.unpack(">q", pay[8:16])[0]
     c.close()
     sub.c.close()
-    assert +view == Counter({(key, final_k1, 0): 1}), f"delta stream diverged from the row: {+view}"
+    assert +view == Counter({(key, final_k1, 0): 1}), f"delta stream diverged from the row ({len(+view)} rows live)"
     print("  [PASS] Concurrent writes to one key reach subscribers in apply order")
+
+
+def doc(prefix, n):
+    return b" ".join(b"%s%05d" % (prefix, i) for i in range(n))
+
+
+def test_fts_overflow_matches_after_restart(td):
+    """FTS_MAX_POSTINGS is 16384. a and b (6000 postings each) fit, c doesn't and must
+    not be partially indexed; deleting a makes room for d. A restart must rebuild
+    exactly that index (c still left out), not whatever fits in hash order."""
+    data = os.path.join(td, "fts.img")
+    p = start_srv(PORT, data)
+    try:
+        c = Conn(PORT)
+        for key, prefix in ((40, b"a"), (41, b"b"), (42, b"c")):
+            assert c.rpc(OP_MUTATE, mutate_pay(key, 1, blob=doc(prefix, 6000)))[0] == OP_OK
+        assert fts(c, b"c00000") == [], "doc that overflowed the index is partially searchable"
+        assert c.rpc(OP_MUTATE, mutate_pay(40, 0, kind=3))[0] == OP_OK
+        assert c.rpc(OP_MUTATE, mutate_pay(43, 1, blob=doc(b"d", 3000)))[0] == OP_OK
+        live = [fts(c, t) for t in (b"a00000", b"b05999", b"c00000", b"d02999")]
+        assert live == [[], [41], [], [43]], live
+        c.close()
+    finally:
+        kill(p)
+    p = start_srv(PORT, data)
+    try:
+        c = Conn(PORT)
+        after = [fts(c, t) for t in (b"a00000", b"b05999", b"c00000", b"c05999", b"d02999")]
+        assert after == [[], [41], [], [], [43]], f"FTS index differs after restart: {after}"
+        c.close()
+    finally:
+        kill(p)
+    print("  [PASS] FTS overflow: no partial docs; restart rebuilds the identical index")
 
 
 def main():
@@ -238,6 +271,7 @@ def main():
             test_delta_order_under_concurrency(PORT)
         finally:
             kill(p)
+        test_fts_overflow_matches_after_restart(td)
     print("ALL CATALOG/DELTA/FTS TESTS PASSED!")
 
 
