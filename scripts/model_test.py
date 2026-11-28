@@ -30,6 +30,7 @@ import tempfile
 import threading
 import time
 from collections import Counter
+from uring_support import uring_available
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 SRV_BIN = os.path.join(ROOT, "build", "strata-lats-server")
@@ -1332,6 +1333,7 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
     seeds = args.seed or [1, 2]
     modes = args.mode or ["tcp", "uring", "unix"]
+    modes = [m for m in modes if m != "uring" or uring_available()]
     phases = args.phase or ["seq", "linear", "crash", "bulk"]
     port = args.port
     for seed in seeds:

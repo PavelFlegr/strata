@@ -63,16 +63,16 @@ typedef struct Undo { struct Undo *next; off_t off; off_t old_size; size_t len; 
 typedef struct { dev_t dev; ino_t ino; int fd; int fail_next_write; char path[PATH_MAX]; Undo *undo; } File;
 typedef struct { char from[PATH_MAX]; char to[PATH_MAX]; char backup[PATH_MAX + 24]; } Rename;
 
-static long (*real_open)(const char *, int, ...);
-static long (*real_close)(int);
+static int (*real_open)(const char *, int, ...);
+static int (*real_close)(int);
 static long (*real_pread)(int, void *, size_t, off_t);
 static long (*real_pwrite)(int, const void *, size_t, off_t);
-static long (*real_fdatasync)(int);
-static long (*real_fsync)(int);
-static long (*real_ftruncate)(int, off_t);
-static long (*real_rename)(const char *, const char *);
-static long (*real_unlink)(const char *);
-static long (*real_msync)(void *, size_t, int);
+static int (*real_fdatasync)(int);
+static int (*real_fsync)(int);
+static int (*real_ftruncate)(int, off_t);
+static int (*real_rename)(const char *, const char *);
+static int (*real_unlink)(const char *);
+static int (*real_msync)(void *, size_t, int);
 
 static pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
 static char root[PATH_MAX];
@@ -445,7 +445,7 @@ long fi_pwrite(int fd, const void *buf, size_t n, off_t off) {
 long fi_pwrite64(int fd, const void *buf, size_t n, off_t off) __asm__("pwrite64");
 long fi_pwrite64(int fd, const void *buf, size_t n, off_t off) { return fi_pwrite(fd, buf, n, off); }
 
-static long do_sync(const char *op, long (*real)(int), int fd) {
+static long do_sync(const char *op, int (*real)(int), int fd) {
     if (!tracked(fd)) return real(fd);
     pthread_mutex_lock(&mtx);
     const char *action = match(op, fd_path[fd]);

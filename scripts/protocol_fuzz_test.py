@@ -33,6 +33,7 @@ from collections import Counter
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from model_test import *  # noqa: E402,F401,F403
 import model_test as mt  # noqa: E402
+from uring_support import uring_available
 
 OP_ENCRYPTED, OP_RAFT_VOTE, OP_RAFT_APPEND, OP_RAFT_SNAPSHOT = 0x08, 0x30, 0x31, 0x32
 MAX_FRAME = 131072
@@ -806,11 +807,13 @@ def main():
     ap.add_argument("--valgrind", action="store_true")
     ap.add_argument("--port", type=int, default=17870)
     args = ap.parse_args()
+    modes = args.mode or ["tcp", "uring", "unix", "auth"]
+    modes = [m for m in modes if m != "uring" or uring_available()]
     if args.valgrind and not shutil.which("valgrind"):
         sys.exit("valgrind is not installed")
     port = args.port
     for seed in args.seed or [1, 2]:
-        for mode in args.mode or ["tcp", "uring", "unix", "auth"]:
+        for mode in modes:
             run(seed, mode, port, args.rounds, args.valgrind)
             port = args.port + (port - args.port + 2) % 30
     print("protocol fuzz test passed")
