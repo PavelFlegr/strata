@@ -103,8 +103,7 @@
   (if (!= log_wal 0)
     (do
       (let wbuf (load64 (+ st 96)))
-      (let wcap (load64 (+ st 112)))
-      (if (&& (!= wbuf 0) (> wcap 0) (> (+ (load64 (+ st 104)) STORAGE_WAL_REC_SIZE) wcap))
+      (if (&& (!= wbuf 0) (> (+ (load64 (+ st 104)) STORAGE_WAL_REC_SIZE) (load64 (+ st 112))))
         (return -3)
       )
     )
@@ -161,8 +160,7 @@
   (if (!= log_wal 0)
     (do
       (let wbuf (load64 (+ st 96)))
-      (let wcap (load64 (+ st 112)))
-      (if (&& (!= wbuf 0) (> wcap 0) (> (+ (load64 (+ st 104)) STORAGE_WAL_REC_SIZE) wcap))
+      (if (&& (!= wbuf 0) (> (+ (load64 (+ st 104)) STORAGE_WAL_REC_SIZE) (load64 (+ st 112))))
         (return -3)
       )
     )
