@@ -5,10 +5,15 @@ import os
 import struct
 import sys
 import tempfile
+import threading
+import time
+from collections import Counter
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from review_regression_test import (  # noqa: E402
-    OP_CREATE_DB, OP_ERR, OP_OK, OP_USE_DB, Conn, err_code, kill, name_pay, start_srv,
+    OP_CREATE_DB, OP_DELTA, OP_ERR, OP_GET, OP_MUTATE, OP_OK, OP_PING, OP_PUT_BATCH, OP_SET_TTL,
+    OP_SUBSCRIBE, OP_TX_COMMIT, OP_TX_WRITE, OP_USE_DB, Conn, err_code, frame, kill, mutate_pay,
+    name_pay, read_frame, start_srv, tx_begin,
 )
 
 OP_RESERVE_IDS = 0x13
@@ -130,10 +135,109 @@ def test_legacy_seqs_migrate(td):
     print("  [PASS] Legacy 4-per-DB .seqs file migrates without losing counters")
 
 
+class Subscriber:
+    def __init__(self, port):
+        self.c = Conn(port)
+        assert self.c.rpc(OP_SUBSCRIBE)[0] == OP_OK
+
+    def drain(self):
+        """Returns the deltas published so far as (key, k1, k2, weight) tuples. Queued
+        deltas are flushed before any response, so a PING reply ends the batch."""
+        self.c.rid += 1
+        self.c.s.sendall(frame(OP_PING, self.c.rid))
+        out = []
+        while True:
+            op, rid, pay = read_frame(self.c.s)
+            if op == OP_DELTA:
+                _, _, key, k1, k2, weight = struct.unpack(">Iqqqqq", pay[:44])
+                out.append((key, k1, k2, weight))
+            elif op == OP_OK and rid == self.c.rid:
+                return out
+
+
+def ok_epoch(c, op, pay):
+    rop, rpay = c.rpc(op, pay)
+    assert rop == OP_OK, (rop, rpay)
+    return struct.unpack(">q", rpay[:8])[0]
+
+
+def put_batch_pay(rows):
+    return struct.pack(">II", 0, len(rows)) + b"".join(struct.pack(">qqq", *r) for r in rows)
+
+
+def test_delta_stream(port):
+    sub = Subscriber(port)
+    c = Conn(port)
+    ok_epoch(c, OP_MUTATE, mutate_pay(3000, 1, 7))
+    assert sub.drain() == [(3000, 1, 7, 1)]
+    ok_epoch(c, OP_MUTATE, mutate_pay(3000, 2, 7))
+    assert sub.drain() == [(3000, 1, 7, -1), (3000, 2, 7, 1)], "update did not retract the old row"
+    ok_epoch(c, OP_MUTATE, mutate_pay(3000, 2, 7))
+    assert sub.drain() == [], "identical rewrite published deltas"
+    epoch = ok_epoch(c, OP_MUTATE, mutate_pay(3000, 0, kind=3))
+    assert sub.drain() == [(3000, 2, 7, -1)]
+    assert ok_epoch(c, OP_MUTATE, mutate_pay(3000, 0, kind=3)) == epoch, "no-op delete bumped the epoch"
+    assert sub.drain() == [], "delete of a missing key published a retraction"
+
+    ok_epoch(c, OP_PUT_BATCH, put_batch_pay([(3100, 1, 0), (3101, 1, 0)]))
+    assert sorted(sub.drain()) == [(3100, 1, 0, 1), (3101, 1, 0, 1)], "PUT_BATCH published nothing"
+    ok_epoch(c, OP_PUT_BATCH, put_batch_pay([(3100, 5, 0)]))
+    assert sub.drain() == [(3100, 1, 0, -1), (3100, 5, 0, 1)]
+
+    t = tx_begin(c)
+    ok_epoch(c, OP_TX_WRITE, struct.pack(">qqqq", t, 3101, 9, 0))
+    ok_epoch(c, OP_TX_COMMIT, struct.pack(">q", t))
+    assert sub.drain() == [(3101, 1, 0, -1), (3101, 9, 0, 1)], "TX_COMMIT published nothing"
+
+    ok_epoch(c, OP_SET_TTL, struct.pack(">Iqq", 0, 3101, 100))
+    time.sleep(0.3)
+    assert c.rpc(OP_GET, struct.pack(">Iq", 0, 3101))[0] != 0x83
+    assert sub.drain() == [(3101, 9, 0, -1)], "TTL expiry published nothing"
+    c.close()
+    sub.c.close()
+    print("  [PASS] Deltas: retract-on-update, none for no-ops, PUT_BATCH/TX_COMMIT/TTL expiry published")
+
+
+def test_delta_order_under_concurrency(port):
+    """Concurrent writes to one key: the subscriber's materialised view must never go
+    negative and must end equal to the stored row."""
+    sub = Subscriber(port)
+    key = 3200
+
+    def writer(base):
+        w = Conn(port)
+        for i in range(200):
+            assert w.rpc(OP_MUTATE, mutate_pay(key, base + i))[0] == OP_OK
+        w.close()
+
+    threads = [threading.Thread(target=writer, args=(b,)) for b in (10000, 20000)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    view = Counter()
+    for k, k1, k2, weight in sub.drain():
+        view[(k, k1, k2)] += weight
+        assert view[(k, k1, k2)] >= 0, "retraction arrived before its insert (out-of-order deltas)"
+    c = Conn(port)
+    op, pay = c.rpc(OP_GET, struct.pack(">Iq", 0, key))
+    final_k1 = struct.unpack(">q", pay[8:16])[0]
+    c.close()
+    sub.c.close()
+    assert +view == Counter({(key, final_k1, 0): 1}), f"delta stream diverged from the row: {+view}"
+    print("  [PASS] Concurrent writes to one key reach subscribers in apply order")
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="strata_cdf_") as td:
         test_catalog(td)
         test_legacy_seqs_migrate(td)
+        p = start_srv(PORT, os.path.join(td, "delta.img"))
+        try:
+            test_delta_stream(PORT)
+            test_delta_order_under_concurrency(PORT)
+        finally:
+            kill(p)
     print("ALL CATALOG/DELTA/FTS TESTS PASSED!")
 
 

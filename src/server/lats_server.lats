@@ -1003,9 +1003,8 @@
   (return 0)
 )
 
-; Queues a 56-byte delta for every subscriber of db_id and flushes opportunistically.
-; Never blocks on a subscriber socket: a writer is never stalled by a slow reader.
-(fn publish_delta (db_id raw_id k1 k2 weight)
+; Queues a 56-byte delta for every subscriber of db_id (flush_subscribers sends it).
+(fn queue_delta (db_id raw_id k1 k2 weight)
   (if (<= (load64 SRV_SUB_COUNT) 0) (return 0))
   (let dframe (array 56 u8))
   (wire_write_header dframe OP_DELTA 0 44)
@@ -1018,7 +1017,6 @@
   (let si 0)
   (while (< si MAX_SUBSCRIBERS)
     (let ql (sub_queue_lock si))
-    (let queued 0)
     (pthread_mutex_lock ql)
     (let sfd (load64 (+ SRV_SUB_FDS (* si 8))))
     (if (&& (> sfd 0) (== (load64 (+ SRV_SUB_DBS (* si 8))) db_id))
@@ -1029,14 +1027,73 @@
           (do
             (memcpy (+ SRV_SUB_QBUF (* si SUB_QUEUE_CAP) qn) dframe 56)
             (store64 (+ SRV_SUB_QLEN (* si 8)) (+ qn 56))
-            (set queued 1)
           )
         )
       )
     )
     (pthread_mutex_unlock ql)
-    (if (!= queued 0) (sub_try_flush si))
     (set si (+ si 1))
+  )
+  (return 0)
+)
+
+; Sends every subscriber's queued deltas. Never blocks on a subscriber socket: a
+; writer is never stalled by a slow reader. Call after releasing the shard locks.
+(fn flush_subscribers ()
+  (if (<= (load64 SRV_SUB_COUNT) 0) (return 0))
+  (let si 0)
+  (while (< si MAX_SUBSCRIBERS)
+    (if (> (sub_queue_pending si) 0) (sub_try_flush si))
+    (set si (+ si 1))
+  )
+  (return 0)
+)
+
+; Called right after a row write is applied, with the key's shard wrlock still held:
+; writes to one key are serialised by that lock, so their deltas are queued in apply
+; order (publishing after the unlock let concurrent writes reach subscribers out of
+; order). The row went from (old_k1, old_k2) to (new_k1, new_k2); old_k1 = -1 means
+; there was no row (stored k1 is never negative), is_delete means there is none now.
+; Every applied write bumps the epoch; subscribers get a -1 retracting the old row
+; and a +1 for the new one, so a no-op delete or an identical rewrite sends nothing.
+(fn record_row_change (key old_k1 old_k2 is_delete new_k1 new_k2)
+  (let had_row (!= old_k1 -1))
+  (if (&& is_delete (! had_row)) (return 0))
+  (atomic_add64 SRV_EPOCH 1)
+  (if (&& had_row (! is_delete) (== old_k1 new_k1) (== old_k2 new_k2)) (return 0))
+  (let db_id (key_db_id key))
+  (let raw_id (unscope_key key))
+  (if had_row (queue_delta db_id raw_id old_k1 old_k2 -1))
+  (if (! is_delete) (queue_delta db_id raw_id new_k1 new_k2 1))
+  (return 0)
+)
+
+; posts_hash_upsert / posts_hash_delete on a shard index plus record_row_change.
+; Caller holds the key's shard wrlock (shard prepared); same return values.
+(fn shard_upsert_row ((st LgIndexState) key k1 k2)
+  (let old_k1 (posts_hash_lookup st key))
+  (let old_k2 (posts_hash_lookup_aux st key))
+  (let rc (posts_hash_upsert st key k1 k2))
+  (if (>= rc 0) (record_row_change key old_k1 old_k2 0 k1 k2))
+  (return rc)
+)
+
+(fn shard_delete_row ((st LgIndexState) key)
+  (let old_k1 (posts_hash_lookup st key))
+  (let old_k2 (posts_hash_lookup_aux st key))
+  (let rc (posts_hash_delete st key))
+  (if (> rc 0) (record_row_change key old_k1 old_k2 1 0 0))
+  (return rc)
+)
+
+; posts_hash_upsert_batch_be (rows are big-endian (key, k1, k2) triples) through
+; shard_upsert_row, in order, so duplicate keys in one batch are recorded correctly.
+(fn shard_upsert_rows_be ((st LgIndexState) rows_be count)
+  (let i 0)
+  (while (< i count)
+    (let p (+ rows_be (* i 24)))
+    (shard_upsert_row st (bswap64 (load64 p)) (bswap64 (load64 (+ p 8))) (bswap64 (load64 (+ p 16))))
+    (set i (+ i 1))
   )
   (return 0)
 )
@@ -1152,11 +1209,11 @@
   (let ok 1)
   (if (== (arrow m kind) MUT_DELETE)
     (do
-      (let drc (posts_hash_delete (arrow sh idx) id))
+      (let drc (shard_delete_row (arrow sh idx) id))
       (if (< drc 0) (set ok 0))
       (if (> drc 0) (set (arrow sh tombs) (+ (arrow sh tombs) 1)))
     )
-    (if (< (posts_hash_upsert (arrow sh idx) id (arrow m k1) (arrow m k2)) 0) (set ok 0))
+    (if (< (shard_upsert_row (arrow sh idx) id (arrow m k1) (arrow m k2)) 0) (set ok 0))
   )
   (mfence)
   (atomic_add64 (arrow sh seq) 1)
@@ -1199,10 +1256,7 @@
   (pthread_rwlock_unlock (arrow sh rwlock))
   (if (== ok 0) (return 0))
   (shard_commit_wal sid target_wal)
-  (atomic_add64 SRV_EPOCH 1)
-  (let weight 1)
-  (if (== (arrow m kind) MUT_DELETE) (set weight -1))
-  (publish_delta db_id (arrow m raw_id) (arrow m k1) (arrow m k2) weight)
+  (flush_subscribers)
   (return 1)
 )
 
@@ -1241,6 +1295,7 @@
   (let tw (arrow (arrow sh idx) wal_len))
   (pthread_rwlock_unlock (arrow sh rwlock))
   (shard_commit_wal sid tw)
+  (flush_subscribers)
   (return 404)
 )
 
@@ -1430,7 +1485,7 @@
     (let rp (+ rows (* wi 24)))
     (let wkey (load64 rp))
     (let wsh (struct ShardSlot) (idx (arrow SHARDS_T slots) (shard_for_key wkey)))
-    (posts_hash_upsert (arrow wsh idx) wkey (load64 (+ rp 8)) (load64 (+ rp 16)))
+    (shard_upsert_row (arrow wsh idx) wkey (load64 (+ rp 8)) (load64 (+ rp 16)))
     (let pvp (struct MvccVersion) (idx (arrow SRV_MVCC versions) (load64 (+ vidx (* wi 8)))))
     (set (arrow pvp persisted) 1)
     (set wi (+ wi 1))
@@ -1476,7 +1531,7 @@
     (fatal_exit "cannot retire .txlog intent record; restart to replay it")
   )
   (unlock_shards touched)
-  (atomic_add64 SRV_EPOCH wcnt)
+  (flush_subscribers)
   (free rows)
   (free vidx)
   (return 0)
@@ -1702,19 +1757,7 @@
     )
   )
   (unlock_shards touched)
-  (if (== rc 0)
-    (do
-      (atomic_add64 SRV_EPOCH cnt)
-      (set i 0)
-      (while (< i cnt)
-        (let m (struct MutateReq) (+ reqs (* i msz)))
-        (let weight 1)
-        (if (== (arrow m kind) MUT_DELETE) (set weight -1))
-        (publish_delta db_id (arrow m raw_id) (arrow m k1) (arrow m k2) weight)
-        (set i (+ i 1))
-      )
-    )
-  )
+  (flush_subscribers)
   (free reqs)
   (return rc)
 )
@@ -2080,7 +2123,7 @@
                 (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) s))
                 (atomic_add64 (arrow sh seq) 1)
                 (mfence)
-                (posts_hash_upsert_batch_be (arrow sh idx) (+ scratch (idx boffs s)) bc)
+                (shard_upsert_rows_be (arrow sh idx) (+ scratch (idx boffs s)) bc)
                 (set (idx tws s) (arrow (arrow sh idx) wal_len))
                 (mfence)
                 (atomic_add64 (arrow sh seq) 1)
@@ -2101,7 +2144,7 @@
         (if (> (idx bcnts s) 0) (shard_commit_wal s (idx tws s)))
         (set s (+ s 1))
       )
-      (atomic_add64 SRV_EPOCH cnt)
+      (flush_subscribers)
       (return (wire_build_ok rep req_id (load64 SRV_EPOCH) (total_post_count) cnt cnt))
     )
   )
@@ -2887,7 +2930,7 @@
   (return -1)
 )
 
-; Releases slot if fd still owns it (publish_delta may already have cut a slow
+; Releases slot if fd still owns it (queue_delta may already have cut a slow
 ; subscriber off and the slot been reassigned). Takes the send lock too, so no
 ; flusher can be writing to fd when the caller closes it.
 (fn sub_unregister (slot fd)
