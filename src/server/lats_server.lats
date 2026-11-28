@@ -911,7 +911,9 @@
 
 ; Caller holds the key's shard wrlock and META_RWLOCK (wrlock). Installs a new
 ; blob in memory and appends its record coupled to the row write at lsn; if the
-; append fails the previous blob is restored. Returns 1 on success.
+; append fails the previous blob is restored. Returns 0 on success, 503 if the
+; rollback copy can't be allocated, 507 if the blob arena/index is full, or 500 if
+; the log append failed.
 (fn blob_replace (id data blen lsn k1 k2)
   (let old_len_buf (array 8 u8))
   (store64 old_len_buf 0)
@@ -922,16 +924,16 @@
     (do
       ; Compaction may move the old bytes, so keep a private copy for rollback
       (set old_copy (calloc 1 (+ old_len 1)))
-      (if (== old_copy 0) (return 0))
+      (if (== old_copy 0) (return 503))
       (if (> old_len 0) (memcpy old_copy old_ptr old_len))
     )
   )
-  (let ok 1)
+  (let rc 0)
   (if (< (blobs_upsert_with_compact id data blen) 0)
-    (set ok 0)
+    (set rc 507)
     (if (== (persist_blob_record id data blen (+ lsn 1) k1 k2 META_COUPLED_UPSERT) 0)
       (do
-        (set ok 0)
+        (set rc 500)
         (if (!= old_copy 0)
           (blobs_upsert_with_compact id old_copy old_len)
           (blobs_hash_delete BLOBS_IDX id)
@@ -940,7 +942,7 @@
     )
   )
   (if (!= old_copy 0) (free old_copy))
-  (return ok)
+  (return rc)
 )
 
 (fn sub_send_lock (slot) (return (+ SRV_SUB_LOCKS (* slot 64))))
@@ -1110,9 +1112,9 @@
 
 ; Phase 1 of a mutate. Caller holds the key's shard wrlock (shard prepared) and
 ; META_RWLOCK (wrlock). Applies the blob/TTL side effects in memory and appends
-; their log records, coupled to this row write's WAL position. Returns -1 if the
-; blob couldn't be stored (nothing changed), 1 if records were appended (caller must
-; meta_sync before phase 2), else 0.
+; their log records, coupled to this row write's WAL position. Returns -code (see
+; blob_replace) if the blob couldn't be stored (nothing changed), 1 if records were
+; appended (caller must meta_sync before phase 2), else 0.
 (fn mutate_side_effects ((m MutateReq) (sh ShardSlot))
   (let id (arrow m id))
   (let is_delete (== (arrow m kind) MUT_DELETE))
@@ -1124,7 +1126,8 @@
   (let coupled 0)
   (if (&& (! is_delete) (> blen 0))
     (do
-      (if (== (blob_replace id (arrow m bptr) blen lsn k1 k2) 0) (return -1))
+      (let brc (blob_replace id (arrow m bptr) blen lsn k1 k2))
+      (if (!= brc 0) (return (- 0 brc)))
       (fts_remove_doc SRV_FTS id)
       (fts_index_doc SRV_FTS id (arrow m bptr) blen)
       (set coupled 1)
@@ -1177,24 +1180,28 @@
 ; Both phases for a request needing blob/TTL bookkeeping (needs_meta) or not.
 ; META_RWLOCK is held only for in-memory changes and log appends, never across an
 ; fsync, so GETs reading blobs/TTLs aren't stalled behind writers.
+; Returns 0 on success or the error code of the failed side effect.
 (fn mutate_apply_locked ((m MutateReq) (sh ShardSlot) needs_meta)
   (if needs_meta
     (do
       (pthread_rwlock_wrlock META_RWLOCK)
       (let se (mutate_side_effects m sh))
       (pthread_rwlock_unlock META_RWLOCK)
-      (if (< se 0) (return 0))
+      (if (< se 0) (return (- 0 se)))
       (if (> se 0) (meta_sync))
     )
   )
-  (return (mutate_row m sh))
+  (mutate_row m sh)
+  (return 0)
 )
 
 (fn mutate_needs_meta ((m MutateReq))
   (return (|| (== (arrow m kind) MUT_DELETE) (> (arrow m blen) 0) (== (key_has_ttl (arrow m id)) 1)))
 )
 
-; Applies one validated mutate. Returns 1 on success, 0 on failure.
+; Applies one validated mutate. Returns 0 on success, else an error code: 500 if
+; the shard couldn't reserve room (WAL rotation or table growth failed), or the
+; code from mutate_apply_locked.
 ; Lock order everywhere: META_MTX -> shard locks (ascending) -> META_RWLOCK.
 (fn apply_mutate ((m MutateReq) db_id)
   (let sid (shard_for_key (arrow m id)))
@@ -1202,17 +1209,17 @@
   (let grow_extra 1)
   (if (== (arrow m kind) MUT_DELETE) (set grow_extra 0))
   (pthread_rwlock_wrlock (arrow sh rwlock))
-  (let ok (shard_prepare_locked sid 1 grow_extra))
-  (if (!= ok 0) (set ok (mutate_apply_locked m sh (mutate_needs_meta m))))
+  (let rc 500)
+  (if (!= (shard_prepare_locked sid 1 grow_extra) 0) (set rc (mutate_apply_locked m sh (mutate_needs_meta m))))
   (let target_wal (arrow (arrow sh idx) wal_len))
   (pthread_rwlock_unlock (arrow sh rwlock))
-  (if (== ok 0) (return 0))
+  (if (!= rc 0) (return rc))
   (shard_commit_wal sid target_wal)
   (atomic_add64 SRV_EPOCH 1)
   (let weight 1)
   (if (== (arrow m kind) MUT_DELETE) (set weight -1))
   (publish_delta db_id (arrow m raw_id) (arrow m k1) (arrow m k2) weight)
-  (return 1)
+  (return 0)
 )
 
 ; Deletes id if its TTL has expired, re-checked under the shard and META locks so
@@ -1253,9 +1260,11 @@
   (return 404)
 )
 
+; Returns 0 on success, 409 for an invalid frame or a constraint violation, else
+; the code from apply_mutate.
 (fn apply_mutate_frame (payload plen db_id)
   (let m (struct MutateReq))
-  (if (== (parse_mutate_frame payload plen db_id m) 0) (return 0))
+  (if (== (parse_mutate_frame payload plen db_id m) 0) (return 409))
   (return (apply_mutate m db_id))
 )
 
@@ -1689,7 +1698,7 @@
             (if (> se 0) (meta_sync))
             (mutate_row m sh)
           )
-          (if (== (mutate_apply_locked m sh (mutate_needs_meta m)) 0)
+          (if (!= (mutate_apply_locked m sh (mutate_needs_meta m)) 0)
             (fatal_exit "TX_BATCH frame failed after reservation; restart replays .txlog")
           )
         )
@@ -1833,9 +1842,8 @@
   )
   (if (== op OP_MUTATE)
     (do
-      (if (== (apply_mutate_frame payload plen db_id) 0)
-        (return (wire_build_err rep req_id 409))
-      )
+      (let mrc (apply_mutate_frame payload plen db_id))
+      (if (!= mrc 0) (return (wire_build_err rep req_id mrc)))
       (return (wire_build_ok rep req_id (load64 SRV_EPOCH) 0 1 0))
     )
   )
@@ -2726,9 +2734,9 @@
       (if (&& (> (arrow SRV_CONS count) 0) (== (constraints_check_row SRV_CONS db_id 0 raw_k k1 k2) 0))
         (return (wire_build_err rep req_id 409))
       )
-      (if (== (mvcc_write SRV_MVCC tid key k1 k2) 0)
-        (return (wire_build_err rep req_id 409))
-      )
+      (let wrc (mvcc_write SRV_MVCC tid key k1 k2))
+      (if (< wrc 0) (return (wire_build_err rep req_id 503)))
+      (if (== wrc 0) (return (wire_build_err rep req_id 409)))
       (return (wire_build_ok rep req_id (load64 SRV_EPOCH) 0 1 0))
     )
   )
