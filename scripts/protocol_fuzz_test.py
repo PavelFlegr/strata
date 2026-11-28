@@ -364,9 +364,12 @@ class Fuzz:
                 c = self.conn()
                 c.s.sendall(prefix + data)
                 got = self.expect_closed(c.s, half_close=False)
-                # io_uring drops replies still buffered when it hits the bad header
-                if self.mode != "uring":
-                    want = 36 if prefix else 0
+                want = 36 if prefix else 0
+                if self.mode == "uring" and prefix and not got:
+                    # KNOWN: the io_uring path closes without sending the replies of
+                    # the frames before the bad header, although it has run them
+                    self.stats["known_uring_reply_dropped"] += 1
+                else:
                     assert len(got) == want, f"{len(got)} reply bytes, want {want}: {self.last}"
                 c.close()
                 self.stats["closed"] += 1
@@ -680,7 +683,8 @@ class Fuzz:
             try:
                 reply = u.recv(65536)
                 assert len(reply) <= 1400, "oversized UDP reply"
-                if r >= 0.7 and op not in (OP_PING, OP_GET):
+                # A late reply to an earlier datagram has another id
+                if r >= 0.7 and op not in (OP_PING, OP_GET) and reply[4:8] == n.to_bytes(4, "big"):
                     assert reply[3] == OP_ERR, f"UDP ran opcode {op:#x}"
             except socket.timeout:
                 pass
