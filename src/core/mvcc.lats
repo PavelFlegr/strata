@@ -241,11 +241,11 @@
 
 (fn mvcc_read ((m MvccStore) tx_id key (out_row Row))
   (let tp (struct MvccTx) (mvcc_find_tx m tx_id))
-  (if (|| (== tp 0) (!= (arrow tp state) MVCC_ACTIVE)) (return 0))
+  (if (|| (== tp 0) (!= (arrow tp state) MVCC_ACTIVE)) (return -2))
   (if (== (mvcc_add_read_key tp key) 0)
     (do
       (mvcc_abort m tx_id)
-      (return 0)
+      (return -2)
     )
   )
   (let snap (arrow tp snapshot))
