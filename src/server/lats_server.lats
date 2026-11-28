@@ -2864,6 +2864,15 @@
   (setsockopt cfd SOL_SOCKET SO_BUSY_POLL bp 4)
   (let rx (calloc 1 RX_BUF_CAP))
   (let tx (calloc 1 TX_BUF_CAP))
+  (if (|| (== rx 0) (== tx 0))
+    (do
+      ; Out of memory: drop this client rather than crash the server (free(0) is a no-op)
+      (free tx)
+      (free rx)
+      (close cfd)
+      (return 0)
+    )
+  )
   (let conn_nonce (array 16 u8))
   (let conn_authed (array 8 u8))
   (let conn_db (array 8 u8))
@@ -3402,6 +3411,39 @@
   (return rg)
 )
 
+; Each connection has at most one recv or send in flight, and these are only
+; called from that op's completion (or right after accept), so when no SQE can be
+; queued the connection can be closed and its slot reused safely.
+(fn uring_queue_recv ((u IoUring) (cn UringConn) slot)
+  ; Receive into the space after any buffered partial frame
+  (if (== (uring_prep_recv u (arrow cn fd) (+ (arrow cn rx) (arrow cn have)) (- RX_BUF_CAP (arrow cn have)) (| (<< UTAG_RECV 32) slot)) 0)
+    (uring_close_conn cn)
+  )
+  (return 0)
+)
+
+(fn uring_queue_send ((u IoUring) (cn UringConn) slot)
+  ; Send the unsent remainder of the reply buffer
+  (if (== (uring_prep_send u (arrow cn fd) (+ (arrow cn tx) (arrow cn tx_sent)) (- (arrow cn tx_len) (arrow cn tx_sent)) (| (<< UTAG_SEND 32) slot)) 0)
+    (uring_close_conn cn)
+  )
+  (return 0)
+)
+
+; Handles the buffered frames: a malformed frame closes the connection, replies
+; are sent, and otherwise more input is awaited.
+(fn uring_process_and_queue ((u IoUring) (cn UringConn) slot)
+  (let tlen (uring_process_rx cn))
+  (if (< tlen 0)
+    (uring_close_conn cn)
+    (if (> tlen 0)
+      (uring_queue_send u cn slot)
+      (uring_queue_recv u cn slot)
+    )
+  )
+  (return 0)
+)
+
 (fn uring_reactor_worker (arg)
   (let rg (struct UringRing) arg)
   (let u (struct IoUring) (arrow rg u))
@@ -3409,6 +3451,15 @@
   (let one (array 4 u8))
   (store32 one 1)
   (let conns_mem (calloc URING_MAX_CONNS (sizeof UringConn)))
+  (if (== conns_mem 0)
+    (do
+      ; Stop listening so SO_REUSEPORT routes new clients to the other rings
+      (printf "[strata-lats] io_uring ring: out of memory for connection table\n" 0 0 0 0)
+      (shutdown lfd SHUT_RDWR)
+      (close (arrow u ring_fd))
+      (return 0)
+    )
+  )
   (let csz (sizeof UringConn))
   (let ci 0)
   (while (< ci URING_MAX_CONNS)
@@ -3416,12 +3467,25 @@
     (set (arrow cc fd) -1)
     (set ci (+ ci 1))
   )
-  (uring_prep_accept u lfd (<< UTAG_ACCEPT 32))
+  ; 0 while no accept SQE could be queued (SQ full); retried every iteration
+  (let accept_queued (uring_prep_accept u lfd (<< UTAG_ACCEPT 32)))
   (while (== (load64 SRV_SHUTDOWN) 0)
-    (let rc (uring_submit_and_wait u 1))
-    (if (< rc 0) (continue))
+    (if (== accept_queued 0) (set accept_queued (uring_prep_accept u lfd (<< UTAG_ACCEPT 32))))
+    ; Don't block for a completion while no accept is queued: if every in-flight op
+    ; is a recv on an idle connection, new clients would never be accepted.
+    (let min_wait 1)
+    (if (== accept_queued 0) (set min_wait 0))
+    (let rc (uring_submit_and_wait u min_wait))
     (let head (load32 (arrow u cq_head)))
     (let tail (load32 (arrow u cq_tail)))
+    ; Reap completions even if io_uring_enter failed: -EBUSY means the CQ must be
+    ; drained before more can be submitted. Back off when there is nothing to do.
+    (if (&& (|| (< rc 0) (== min_wait 0)) (== head tail))
+      (do
+        (usleep 1000)
+        (continue)
+      )
+    )
     (while (!= head tail)
       (let cqe (+ (arrow u cqes) (* (& head (arrow u cq_mask)) CQE_SIZE)))
       (let ud (load64 (+ cqe 0)))
@@ -3432,7 +3496,7 @@
       (if (== tag UTAG_ACCEPT)
         (do
           (if (< res 0) (usleep 1000))
-          (uring_prep_accept u lfd (<< UTAG_ACCEPT 32))
+          (set accept_queued (uring_prep_accept u lfd (<< UTAG_ACCEPT 32)))
           (if (>= res 0)
             (do
               (let cfd res)
@@ -3453,16 +3517,22 @@
               (if (>= free_s 0)
                 (do
                   (let cn (struct UringConn) (+ conns_mem (* free_s csz)))
-                  (set (arrow cn fd) cfd)
+                  ; Buffers are kept for the slot's next connection once allocated
                   (if (== (arrow cn rx) 0) (set (arrow cn rx) (calloc 1 RX_BUF_CAP)))
                   (if (== (arrow cn tx) 0) (set (arrow cn tx) (calloc 1 TX_BUF_CAP)))
-                  (set (arrow cn have) 0)
-                  (set (arrow cn tx_len) 0)
-                  (set (arrow cn tx_sent) 0)
-                  (memset (arrow cn nonce) 0 16)
-                  (store64 (arrow cn authed) 0)
-                  (store64 (arrow cn db_id) 0)
-                  (uring_prep_recv u cfd (arrow cn rx) RX_BUF_CAP (| (<< UTAG_RECV 32) free_s))
+                  (if (|| (== (arrow cn rx) 0) (== (arrow cn tx) 0))
+                    (close cfd)
+                    (do
+                      (set (arrow cn fd) cfd)
+                      (set (arrow cn have) 0)
+                      (set (arrow cn tx_len) 0)
+                      (set (arrow cn tx_sent) 0)
+                      (memset (arrow cn nonce) 0 16)
+                      (store64 (arrow cn authed) 0)
+                      (store64 (arrow cn db_id) 0)
+                      (uring_queue_recv u cn free_s)
+                    )
+                  )
                 )
                 (close cfd)
               )
@@ -3472,20 +3542,12 @@
         (if (== tag UTAG_RECV)
           (do
             (let cn (struct UringConn) (+ conns_mem (* slot csz)))
-            (if (< (arrow cn fd) 0)
-              (do)
+            (if (>= (arrow cn fd) 0)
               (if (<= res 0)
                 (uring_close_conn cn)
                 (do
                   (set (arrow cn have) (+ (arrow cn have) res))
-                  (let tlen (uring_process_rx cn))
-                  (if (< tlen 0)
-                    (uring_close_conn cn)
-                    (if (> tlen 0)
-                      (uring_prep_send u (arrow cn fd) (arrow cn tx) tlen (| (<< UTAG_SEND 32) slot))
-                      (uring_prep_recv u (arrow cn fd) (+ (arrow cn rx) (arrow cn have)) (- RX_BUF_CAP (arrow cn have)) (| (<< UTAG_RECV 32) slot))
-                    )
-                  )
+                  (uring_process_and_queue u cn slot)
                 )
               )
             )
@@ -3493,23 +3555,14 @@
           (if (== tag UTAG_SEND)
             (do
               (let cn (struct UringConn) (+ conns_mem (* slot csz)))
-              (if (< (arrow cn fd) 0)
-                (do)
+              (if (>= (arrow cn fd) 0)
                 (if (<= res 0)
                   (uring_close_conn cn)
                   (do
                     (set (arrow cn tx_sent) (+ (arrow cn tx_sent) res))
                     (if (< (arrow cn tx_sent) (arrow cn tx_len))
-                      (uring_prep_send u (arrow cn fd) (+ (arrow cn tx) (arrow cn tx_sent)) (- (arrow cn tx_len) (arrow cn tx_sent)) (| (<< UTAG_SEND 32) slot))
-                    (if (> (arrow cn have) 0)
-                      (do
-                        (let tlen (uring_process_rx cn))
-                        (if (> tlen 0)
-                          (uring_prep_send u (arrow cn fd) (arrow cn tx) tlen (| (<< UTAG_SEND 32) slot))
-                          (uring_prep_recv u (arrow cn fd) (+ (arrow cn rx) (arrow cn have)) (- RX_BUF_CAP (arrow cn have)) (| (<< UTAG_RECV 32) slot))
-                        )
-                      )
-                      (uring_prep_recv u (arrow cn fd) (arrow cn rx) RX_BUF_CAP (| (<< UTAG_RECV 32) slot))
+                      (uring_queue_send u cn slot)
+                      (uring_process_and_queue u cn slot)
                     )
                   )
                 )
@@ -3517,7 +3570,6 @@
             )
           )
         )
-      )
       )
       (set head (+ head 1))
     )
