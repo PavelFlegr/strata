@@ -115,7 +115,8 @@
     )
     (set i (+ i 1))
   )
-  ; Compact version table: drop unused, aborted-xmin, or versions deleted before min_snap
+  ; Compact version table: drop unused, aborted-xmin, deleted-before-min_snap,
+  ; AND committed versions older than min_snap (already persisted to durable shards!).
   (let w 0)
   (let vc (arrow m version_count))
   (set i 0)
@@ -128,19 +129,17 @@
         (let xmax (arrow vp xmax))
         (let xtp (struct MvccTx) (mvcc_find_tx m xmin))
         (let xmin_aborted (&& (!= xmin 0) (!= xtp 0) (== (arrow xtp state) MVCC_ABORTED)))
+        (let xmin_persisted (|| (== xmin 0) (== (mvcc_is_committed_before m xmin (- min_snap 1)) 1)))
         (let xmax_old (&& (!= xmax 0) (== (mvcc_is_committed_before m xmax (- min_snap 1)) 1)))
-        (if (&& (! xmin_aborted) (! xmax_old)) (set keep 1))
+        (if (&& (! xmin_aborted) (! xmax_old) (! (&& xmin_persisted (== xmax 0))))
+          (set keep 1)
+        )
       )
     )
     (if (!= keep 0)
       (do
         (if (!= w i)
           (mem_copy (idx (arrow m versions) w) vp (sizeof MvccVersion))
-        )
-        ; Normalize xmin to 0 if committed before oldest active snapshot so TX slot can be freed
-        (let xmin2 (arrow (idx (arrow m versions) w) xmin))
-        (if (&& (!= xmin2 0) (== (mvcc_is_committed_before m xmin2 (- min_snap 1)) 1))
-          (set (arrow (idx (arrow m versions) w) xmin) 0)
         )
         (set w (+ w 1))
       )

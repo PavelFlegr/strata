@@ -254,6 +254,38 @@
 (fn blobs_hash_upsert_blob (st key data dlen aux) (return (hash_upsert_blob st key data dlen aux)))
 (fn blobs_hash_lookup_blob (st key out_len_ptr) (return (hash_lookup_blob st key out_len_ptr)))
 (fn blobs_hash_delete (st key) (return (hash_delete_raw st key 0)))
+
+(fn blobs_compact_arena (st tmp_arena)
+  ; Copies all live blobs into tmp_arena, updates packed (off<<24)|len handles,
+  ; copies compacted bytes back into st->arena, and updates arena_len.
+  (let keys (load64 (+ st 0)))
+  (let vals (load64 (+ st 8)))
+  (let cap (load64 (+ st 24)))
+  (let arena (load64 (+ st 56)))
+  (let acap (load64 (+ st 72)))
+  (let new_len 0)
+  (let i 0)
+  (while (< i cap)
+    (if (> (load64 (+ keys (* i 8))) 0)
+      (do
+        (let handle (load64 (+ vals (* i 8))))
+        (let off (>>> handle 24))
+        (let dlen (& handle 0xFFFFFF))
+        (if (<= (+ new_len dlen) acap)
+          (do
+            (if (> dlen 0) (mem_copy (+ tmp_arena new_len) (+ arena off) dlen))
+            (store64 (+ vals (* i 8)) (| (<< new_len 24) dlen))
+            (set new_len (+ new_len dlen))
+          )
+        )
+      )
+    )
+    (set i (+ i 1))
+  )
+  (if (> new_len 0) (mem_copy arena tmp_arena new_len))
+  (store64 (+ st 64) new_len)
+  (return new_len)
+)
 (fn posts_hash_upsert_blob (st key data dlen aux) (return (hash_upsert_blob st key data dlen aux)))
 (fn posts_hash_lookup_blob (st key out_len_ptr) (return (hash_lookup_blob st key out_len_ptr)))
 
