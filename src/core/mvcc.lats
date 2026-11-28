@@ -268,8 +268,16 @@
             (return 1)
           )
         )
-        ; Track if a newer committed version exists after our snapshot (blocks live-shard fallback!)
-        (if (! created_vis) (set saw_newer 1))
+        ; Only block live-shard fallback if a NEWER COMMITTED version exists (commit_ts > snap).
+        ; Uncommitted or aborted writes must NOT hide the committed value in the durable shard.
+        (if (! created_vis)
+          (do
+            (let xtp (struct MvccTx) (mvcc_find_tx m xmin))
+            (if (&& (!= xtp 0) (== (arrow xtp state) MVCC_COMMITTED) (> (arrow xtp commit_ts) snap))
+              (set saw_newer 1)
+            )
+          )
+        )
       )
     )
     (set i (- i 1))

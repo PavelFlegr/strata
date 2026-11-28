@@ -564,6 +564,23 @@
   (if (&& (> (arrow SRV_CONS count) 0) (!= mkind MUT_DELETE))
     (if (== (constraints_check_row SRV_CONS 0 id k1 k2) 0) (return 0))
   )
+  ; Clear any existing TTL (expired or pending) BEFORE writing the new row to the shard,
+  ; closing the TOCTOU window where a concurrent GET could see an expired TTL and delete
+  ; the freshly written row. Uses rdlock first so non-TTL writes never take META_RWLOCK wrlock.
+  (if (&& (!= mkind MUT_DELETE) (> (arrow TTL_IDX len) 0))
+    (do
+      (pthread_rwlock_rdlock META_RWLOCK)
+      (let has_ttl (> (ttl_hash_lookup TTL_IDX id) 0))
+      (pthread_rwlock_unlock META_RWLOCK)
+      (if has_ttl
+        (do
+          (pthread_rwlock_wrlock META_RWLOCK)
+          (if (> (ttl_hash_delete TTL_IDX id) 0) (persist_ttl_record id 0))
+          (pthread_rwlock_unlock META_RWLOCK)
+        )
+      )
+    )
+  )
   (let sid (shard_for_key id))
   (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) sid))
   (pthread_rwlock_wrlock (arrow sh rwlock))
@@ -592,17 +609,7 @@
   (atomic_add64 (arrow sh seq) 1)
   (pthread_rwlock_unlock (arrow sh rwlock))
   (if (== ok 0) (return 0))
-  ; Only acquire META_RWLOCK wrlock when deleting, writing a blob, or clearing an EXPIRED TTL
-  (let clear_exp_ttl 0)
-  (if (&& (!= mkind MUT_DELETE) (> (arrow TTL_IDX len) 0))
-    (do
-      (pthread_rwlock_rdlock META_RWLOCK)
-      (let texp (ttl_hash_lookup TTL_IDX id))
-      (pthread_rwlock_unlock META_RWLOCK)
-      (if (&& (> texp 0) (>= (now_ms) texp)) (set clear_exp_ttl 1))
-    )
-  )
-  (if (|| (> blen 0) (== mkind MUT_DELETE) (!= clear_exp_ttl 0))
+  (if (|| (> blen 0) (== mkind MUT_DELETE))
     (do
       (pthread_rwlock_wrlock META_RWLOCK)
       (let blob_ok 1)
@@ -613,22 +620,12 @@
             (persist_blob_record id 0 0)
           )
         )
-        (do
-          (if (!= clear_exp_ttl 0)
+        (if (> blen 0)
+          (if (< (blobs_upsert_with_compact id bptr blen) 0)
+            (set blob_ok 0)
             (do
-              (let texp2 (ttl_hash_lookup TTL_IDX id))
-              (if (&& (> texp2 0) (>= (now_ms) texp2))
-                (if (> (ttl_hash_delete TTL_IDX id) 0) (persist_ttl_record id 0))
-              )
-            )
-          )
-          (if (> blen 0)
-            (if (< (blobs_upsert_with_compact id bptr blen) 0)
-              (set blob_ok 0)
-              (do
-                (if (== (persist_blob_record id bptr blen) 0) (set blob_ok 0))
-                (fts_index_doc SRV_FTS id bptr blen)
-              )
+              (if (== (persist_blob_record id bptr blen) 0) (set blob_ok 0))
+              (fts_index_doc SRV_FTS id bptr blen)
             )
           )
         )
@@ -729,14 +726,17 @@
                     )
                   )
                   (pthread_rwlock_unlock (arrow esh rwlock))
-                  (if (&& (!= edel_ok 0) (!= (shard_commit_wal esid etw) 0))
+                  (if (!= edel_ok 0)
                     (do
                       (ttl_hash_delete TTL_IDX id)
                       (persist_ttl_record id 0)
                       (if (> (blobs_hash_delete BLOBS_IDX id) 0)
                         (persist_blob_record id 0 0)
                       )
+                      ; Release META_RWLOCK BEFORE shard_commit_wal (fdatasync) so other
+                      ; blob/TTL/delete traffic is never stalled behind WAL fsync.
                       (pthread_rwlock_unlock META_RWLOCK)
+                      (shard_commit_wal esid etw)
                       (return (wire_build_err rep req_id 404))
                     )
                   )
@@ -1163,8 +1163,9 @@
       (let tmp (calloc cap_rows 24))
       (if (== tmp 0) (return (wire_build_err rep req_id 503)))
       (let total_got 0)
+      (let oom 0)
       (let s 0)
-      (while (< s NUM_SHARDS)
+      (while (&& (< s NUM_SHARDS) (== oom 0))
         (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) s))
         (pthread_rwlock_rdlock (arrow sh rwlock))
         (let i 0)
@@ -1178,12 +1179,17 @@
                   (let uk (unscope_key full_k))
                   (if (|| (== has_cursor 0) (> uk last_k0))
                     (do
-                      ; Dynamically grow scratch buffer if concurrent inserts exceed initial estimate
+                      ; Dynamically grow scratch buffer; return 503 on OOM instead of truncating
                       (if (>= total_got cap_rows)
                         (do
                           (let new_cap (* cap_rows 2))
                           (let ntmp (calloc new_cap 24))
-                          (if (== ntmp 0) (break))
+                          (if (== ntmp 0)
+                            (do
+                              (set oom 1)
+                              (break)
+                            )
+                          )
                           (memcpy ntmp tmp (* total_got 24))
                           (free tmp)
                           (set tmp ntmp)
@@ -1205,6 +1211,12 @@
         )
         (pthread_rwlock_unlock (arrow sh rwlock))
         (set s (+ s 1))
+      )
+      (if (!= oom 0)
+        (do
+          (free tmp)
+          (return (wire_build_err rep req_id 503))
+        )
       )
       ; Shell-sort matching rows by k0 ascending so paginated k0 > last_k0 scans never skip/repeat
       (let gap (>>> total_got 1))
@@ -1568,7 +1580,7 @@
       (let key (scope_key db_id raw_k))
       (let row (struct Row))
       (let mrc (mvcc_read SRV_MVCC tid key row))
-      (if (< mrc 0) (return (wire_build_err rep req_id 404)))
+      (if (< mrc 0) (return (wire_build_err rep req_id 409)))
       (if (== mrc 0)
         (do
           ; Fall back to durable shard only when no newer MVCC version shadows this key
@@ -1664,7 +1676,20 @@
         )
         (set vi (+ vi 1))
       )
-      (if (== persist_ok 0) (return (wire_build_err rep req_id 500)))
+      (if (== persist_ok 0)
+        (do
+          ; Clean up any unpersisted versions of this TX so they never leak or shadow later writes
+          (set vi 0)
+          (while (< vi vc)
+            (let vp (struct MvccVersion) (idx (arrow SRV_MVCC versions) vi))
+            (if (&& (!= (arrow vp used) 0) (== (arrow vp xmin) tid) (== (arrow vp persisted) 0))
+              (set (arrow vp used) 0)
+            )
+            (set vi (+ vi 1))
+          )
+          (return (wire_build_err rep req_id 500))
+        )
+      )
       (return (wire_build_ok rep req_id (load64 SRV_EPOCH) 0 0 1))
     )
   )
