@@ -1,11 +1,13 @@
 """Lets test scripts skip their --uring cases where the kernel refuses io_uring
 (seccomp in containers, kernel.io_uring_disabled, old kernels)."""
 import ctypes
+import functools
 import os
 
 SYS_IO_URING_SETUP = 425
 
 
+@functools.lru_cache(maxsize=None)  # one [SKIP] line per test script
 def uring_available():
     """True if an io_uring can be created; otherwise prints a [SKIP] line."""
     libc = ctypes.CDLL(None, use_errno=True)

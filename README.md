@@ -77,6 +77,8 @@ What is not run is listed in the summary as `[SKIP]`:
 
 GitHub Actions (`.github/workflows/test.yml`) runs `make check` on every push, building the current `main` of the Lattice compiler.
 
+On Ubuntu and other toolchains that enable `_FORTIFY_SOURCE` by default, the compiler currently aborts with `buffer overflow detected`; build it with `make CC="gcc -U_FORTIFY_SOURCE"`.
+
 ## Running
 
 ```bash

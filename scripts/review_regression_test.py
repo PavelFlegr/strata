@@ -52,9 +52,11 @@ OP_DELTA = 0x90
 OP_FTS_HITS = 0x91
 
 SRV_BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build", "strata-lats-server")
-URING = uring_available()
-SERVER_MODES = ((), ("--uring",)) if URING else ((),)
-MODE_NAMES = "TCP + io_uring" if URING else "TCP only"
+
+
+def server_modes():
+    """Server flags to repeat a test with: plain TCP, plus io_uring where available."""
+    return ((), ("--uring",)) if uring_available() else ((),)
 
 
 def recv_exact(s, n):
@@ -475,7 +477,8 @@ def test_udp_healthz_rbac_shutdown(td):
     p.terminate()
     p.wait()
 
-    for mode in SERVER_MODES:
+    modes = server_modes()
+    for mode in modes:
         data = os.path.join(td, f"shut{len(mode)}.img")
         p = start_srv(port, data, extra=mode)
         c = Conn(port)
@@ -488,7 +491,7 @@ def test_udp_healthz_rbac_shutdown(td):
         assert get_row(c, 31)[0] == 5
         c.close()
         kill(p)
-    print(f"  [PASS] UDP read-only, /healthz routing, --user RBAC, SHUTDOWN exits ({MODE_NAMES})")
+    print(f"  [PASS] UDP read-only, /healthz routing, --user RBAC, SHUTDOWN exits ({'TCP + io_uring' if len(modes) > 1 else 'TCP only'})")
 
 
 def scan_rows(pay):
@@ -499,7 +502,7 @@ def scan_rows(pay):
 
 def test_k2_minus_one_round_trips(td):
     port = 17471
-    for mode in SERVER_MODES:
+    for mode in server_modes():
         p = start_srv(port, os.path.join(td, f"k2neg{len(mode)}.img"), extra=mode)
         c = Conn(port)
         # No blobs or TTLs exist yet, so this GET takes the connection's fast path
