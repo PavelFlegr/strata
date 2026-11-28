@@ -1794,43 +1794,66 @@
       (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) sid))
       (let k1 -1)
       (let k2 0)
-      (let local_idx (struct LgIndexState))
-      (while (== 1 1)
-        (let s1 (load64 (arrow sh seq)))
-        (if (!= (& s1 1) 0)
-          (do
-            (pause)
-            (continue)
-          )
-        )
-        ; Snapshot (keys, vals, aux, capacity, mask) and validate seqlock BEFORE probing
-        ; so a concurrent shard_maybe_grow can never cause an out-of-bounds probe.
-        (set (arrow local_idx keys) (arrow (arrow sh idx) keys))
-        (set (arrow local_idx vals) (arrow (arrow sh idx) vals))
-        (set (arrow local_idx aux) (arrow (arrow sh idx) aux))
-        (set (arrow local_idx capacity) (arrow (arrow sh idx) capacity))
-        (set (arrow local_idx mask) (arrow (arrow sh idx) mask))
-        (if (!= (load64 (arrow sh seq)) s1) (continue))
-        (set k1 (posts_hash_lookup local_idx id))
-        (if (!= k1 -1) (set k2 (posts_hash_lookup_aux local_idx id)))
-        (if (== (load64 (arrow sh seq)) s1) (break))
-      )
-      (if (== k1 -1) (return (wire_build_err rep req_id 404)))
       (let blen 0)
-      (if (> (arrow BLOBS_IDX len) 0)
+      ; A MUTATE installs the blob (phase 1) before the row (phase 2) and holds the
+      ; shard wrlock across both, but the seqlock only covers phase 2: a row read
+      ; under it could pair with a newer write's blob. So once any blob exists the
+      ; row and blob are read together under the shard rdlock, which sees both
+      ; halves of a write or neither.
+      (let read_locked (> (arrow BLOBS_IDX len) 0))
+      (if (! read_locked)
         (do
-          (pthread_rwlock_rdlock META_RWLOCK)
-          (let blen_buf (array 8 u8))
-          (let bptr (blobs_hash_lookup_blob BLOBS_IDX id blen_buf))
-          (if (!= bptr 0)
+          ; No blobs: the row alone is read lock-free under the shard seqlock
+          (let local_idx (struct LgIndexState))
+          (while (== 1 1)
+            (let s1 (load64 (arrow sh seq)))
+            (if (!= (& s1 1) 0)
+              (do
+                (pause)
+                (continue)
+              )
+            )
+            ; Snapshot (keys, vals, aux, capacity, mask) and validate seqlock BEFORE probing
+            ; so a concurrent shard_maybe_grow can never cause an out-of-bounds probe.
+            (set (arrow local_idx keys) (arrow (arrow sh idx) keys))
+            (set (arrow local_idx vals) (arrow (arrow sh idx) vals))
+            (set (arrow local_idx aux) (arrow (arrow sh idx) aux))
+            (set (arrow local_idx capacity) (arrow (arrow sh idx) capacity))
+            (set (arrow local_idx mask) (arrow (arrow sh idx) mask))
+            (if (!= (load64 (arrow sh seq)) s1) (continue))
+            (set k1 (posts_hash_lookup local_idx id))
+            (if (!= k1 -1) (set k2 (posts_hash_lookup_aux local_idx id)))
+            (if (== (load64 (arrow sh seq)) s1) (break))
+          )
+          ; The row may come from a write whose blob (the first one) landed after the
+          ; check above; the blob is installed before the row, so it is visible now.
+          (set read_locked (> (arrow BLOBS_IDX len) 0))
+        )
+      )
+      (if read_locked
+        (do
+          ; Lock order: shard -> META_RWLOCK
+          (pthread_rwlock_rdlock (arrow sh rwlock))
+          (set k1 (posts_hash_lookup (arrow sh idx) id))
+          (if (!= k1 -1)
             (do
-              (set blen (load64 blen_buf))
-              (if (> blen 0) (memcpy (+ rep 38) bptr blen))
+              (set k2 (posts_hash_lookup_aux (arrow sh idx) id))
+              (pthread_rwlock_rdlock META_RWLOCK)
+              (let blen_buf (array 8 u8))
+              (let bptr (blobs_hash_lookup_blob BLOBS_IDX id blen_buf))
+              (if (!= bptr 0)
+                (do
+                  (set blen (load64 blen_buf))
+                  (if (> blen 0) (memcpy (+ rep 38) bptr blen))
+                )
+              )
+              (pthread_rwlock_unlock META_RWLOCK)
             )
           )
-          (pthread_rwlock_unlock META_RWLOCK)
+          (pthread_rwlock_unlock (arrow sh rwlock))
         )
       )
+      (if (== k1 -1) (return (wire_build_err rep req_id 404)))
       (let rlen (+ 26 blen))
       (wire_write_header rep OP_ROW_DATA req_id rlen)
       (wire_put_i64 rep 12 raw_id)
