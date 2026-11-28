@@ -563,9 +563,11 @@
   )
   (raft_compact_log SRV_RAFT base_idx base_term)
   (store64 SRV_RLOG_END (+ RLOG_HDR tail_bytes))
-  ; The whole new file was synced
+  ; The whole new file was synced. A leader must count that here: a writer still
+  ; waiting in rlog_sync_to sees nothing left to sync and would not self-ack
   (store64 SRV_RLOG_SYNCED (arrow SRV_RAFT last_index))
   (atomic_add64 SRV_RLOG_GEN 1)
+  (raft_self_ack)
   (return keep)
 )
 
