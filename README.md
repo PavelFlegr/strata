@@ -1,32 +1,32 @@
 # Strata
 
-A fast, zero-C, multi-database key-value & relational storage server written **100% in [Lattice](https://github.com/PavelFlegr/lattice) (`.lats`)** — featuring 16 `mmap`-backed shards, lock-free x86-TSO Seqlock reads, zero-dependency Linux `io_uring`, CRC-32 WAL crash recovery, and PostgreSQL-style multi-database isolation.
+A fast, multi-database key-value & relational storage server written in [Lattice](https://github.com/PavelFlegr/lattice) (`.lats`) — featuring 16 `mmap`-backed shards, lock-free x86-TSO Seqlock reads, Linux `io_uring`, CRC-32 WAL crash recovery with automatic rotation, and PostgreSQL-style multi-database isolation.
 
 ## Architecture
 
-- **100% Pure `.lats` (Zero C / Zero `gcc`):** Every module — storage indexes, CRC-32 WAL, blob arena, `io_uring` reactor, multi-DB server, CLI, DST fuzzer, and Ring-0 KVM target — compiles directly from readable `.lats` source via `lattice`.
-- **Native Storage Core (`src/core/storage.lats`):** Open-addressed hash index with CRC-32 WAL + crash recovery, variable-length blob arena (`32 MiB`), TTL index, and sorted binary-search range scan.
+- **Pure `.lats` Source:** Every database module — storage indexes, CRC-32 WAL, blob arena, `io_uring` reactor, multi-DB server, CLI, and DST fuzzer — is written directly in `.lats` and compiled with `lattice` (user-space binaries link against glibc; the optional Ring-0 self-test ELF links against `boot.S`/`linker.ld`).
+- **Native Storage Core (`src/core/storage.lats`):** Open-addressed hash index with CRC-32 WAL (covering op + key + val + aux) + crash recovery, variable-length blob arena (`32 MiB`), TTL index, and sorted binary-search range scan.
 - **16-Shard `mmap` + Seqlock Engine (`src/server/lats_server.lats`):**
-  - 16 independent `mmap`-backed shards (`<data>.s0.idx`..`s15.idx`) with transparent 2× dynamic auto-grow and pre-allocated `<data>.sN.wal` logs.
+  - 16 independent `mmap`-backed shards (`<data>.s0.idx`..`s15.idx`) with transparent 2× dynamic auto-grow, automatic WAL checkpoint/rotation, and pre-allocated `<data>.sN.wal` logs.
   - Lock-free x86-TSO Seqlock `OP_GET` read path with local `LgIndexState` snapshot validation.
-  - Pipelined TCP framing, `AF_UNIX` (`--unix`), and zero-dependency Linux `io_uring` (`--uring`, 16 `SO_REUSEPORT` rings with `IOSQE_IO_LINK | IOSQE_CQE_SKIP_SUCCESS`).
+  - Pipelined TCP framing, `AF_UNIX` (`--unix`), opt-in UDP (`--udp`), and Linux `io_uring` (`--uring`, 16 `SO_REUSEPORT` rings).
 - **PostgreSQL-Style Shared Multi-Database Isolation:**
   - `OP_CREATE_DB` (`0x0B`), `OP_USE_DB` (`0x0C`), `OP_LIST_DBS` (`0x0D`) persisted in `<data>.dbs`.
-  - Multiple applications share one `strata-lats-server` daemon with isolated keyspaces and per-DB sequences (48-bit key domain `0..2^48-1` enforced on non-default DBs, returning `400` otherwise).
-- **Features:** SSI MVCC write-skew detection (`409`), HMAC-SHA256 `AUTH`, TTL expiration, full-text search (`FTS_SEARCH`), views, constraints, RBAC, Raft log, PITR segments, `/healthz` + `/metrics`, deterministic simulation testing (`src/dst/main.lats`), and CLI (`src/cli/main.lats`).
+  - All databases (including `default`) enforce a strict 48-bit non-negative key domain (`0..2^48-1`, returning `400` otherwise) so namespaces are strictly disjoint.
+- **Features:** SSI MVCC write-skew detection (`409`) with slot/version GC, HMAC-SHA256 `AUTH` with one-time challenge nonces, RBAC role checks, TTL expiration, full-text search (`FTS_SEARCH`), views, constraints, Raft log, PITR segments, `/healthz`, deterministic simulation testing (`src/dst/main.lats`), and CLI (`src/cli/main.lats`).
 
 ## Benchmarks
 
-Measured on the same Linux x86-64 host (localhost, 30,000-row table, 16 clients, varying keys across all 30,000 rows, validating every response; PostgreSQL 17.11 with `shared_buffers=256MB`, `synchronous_commit=off`, prepared statements; reproducible via `bench/pg_pipe_bench.go`, `bench/pipe_bench.go`, and `src/bench/fast_client.lats`):
+Measured on the same Linux x86-64 host (localhost, 30,000-row table; PostgreSQL 17.11 with `shared_buffers=256MB`, `synchronous_commit=off`, prepared statements; reproducible via `bench/pg_pipe_bench.go`, `bench/pipe_bench.go`, and `src/bench/fast_client.lats`):
 
-| Workload (16 clients, matched depth=64) | Strata (`.lats`) | PostgreSQL 17.11 | Speedup |
+| Workload | Strata (`.lats`) | PostgreSQL 17.11 | Speedup |
 | :--- | ---: | ---: | ---: |
-| Pipelined `GET` (`AF_UNIX`, depth=64) | **15,418,488 ops/s** *(native client)* | 836,841 ops/s *(pgx batch=64)* | **18.4×** |
-| Pipelined `GET` (`AF_INET` TCP, depth=64) | **6,747,572 ops/s** *(native client)* | 831,648 ops/s *(pgx batch=64)* | **8.1×** |
-| Unpipelined `GET` (`AF_INET` TCP) | **274,507 ops/s** *(Go client)* | 109,969 ops/s *(pgx prepared)* | **2.5×** |
-| Async `MUTATE` (`--no-fsync` / `sync_commit=off`) | **25,610 ops/s** *(Go client)* | 13,798 ops/s *(pgx prepared)* | **1.9×** |
+| Pipelined `GET` (`AF_UNIX`, 16 clients, depth=64) | **15,418,488 ops/s** *(native client, opcode check)* | 836,841 ops/s *(Go pgx, full row decode)* | **18.4×** |
+| Pipelined `GET` (`AF_INET` TCP, 16 clients, depth=64) | **6,747,572 ops/s** *(native client, opcode check)* | 831,648 ops/s *(Go pgx, full row decode)* | **8.1×** |
+| Unpipelined `GET` (`AF_INET` TCP, 16 clients) | **274,507 ops/s** *(Go client)* | 109,969 ops/s *(Go pgx prepared)* | **2.5×** |
+| Single-client async `MUTATE` (`--no-fsync` vs `sync_commit=off`) | **25,610 ops/s** *(Go client)* | 13,798 ops/s *(Go pgx prepared)* | **1.9×** |
 
-*Note: PostgreSQL is a full SQL RDBMS while Strata is a specialized binary-protocol point-lookup/KV/relational engine; the unpipelined (2.5×) and async write (1.9×) figures are more representative of typical single-request application workloads.*
+*Caveats: PostgreSQL is a full SQL RDBMS while Strata is a specialized binary-protocol point-lookup/KV engine. The pipelined rows compare a native `.lats` client (checking each reply's opcode byte) against Go `pgx` (decoding full rows); `--no-fsync` skips fsync while PostgreSQL's `synchronous_commit=off` still flushes WAL periodically. The unpipelined (2.5×) and single-client write (1.9×) figures are more representative of typical application workloads.*
 
 ## Building
 

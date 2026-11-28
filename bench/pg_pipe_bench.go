@@ -148,7 +148,7 @@ func runUnpipelinedAndMutate(dsn string) {
 	}
 	dt1 := time.Since(t1)
 	fmt.Printf("  PostgreSQL 17.11 %-28s: %10.0f ops/s (%.2f ms for %d ops)\n",
-		"Async MUTATE (sync_commit=off)", float64(mutOps)/dt1.Seconds(), dt1.Seconds()*1000, mutOps)
+		"Single-conn MUTATE (prepared)", float64(mutOps)/dt1.Seconds(), dt1.Seconds()*1000, mutOps)
 }
 
 func main() {
