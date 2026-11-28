@@ -1124,6 +1124,9 @@
   (let old_vote (arrow SRV_RAFT voted_for))
   (let ok 0)
   (if (== (load64 SRV_RAFT_INSTALLING) 0) (set ok (raft_follower_begin_append SRV_RAFT term leader prev_idx prev_term)))
+  ; A new term must be durable before any entry of it reaches the log: after a crash
+  ; in between, we could lead an older term with newer entries in our log
+  (raft_sync_if_changed old_term old_vote)
   (let verified prev_idx)
   (if ok
     (do
@@ -1158,7 +1161,6 @@
       (if ok (raft_follower_commit SRV_RAFT leader_commit verified))
     )
   )
-  (raft_sync_if_changed old_term old_vote)
   ; Entries in our snapshot are committed, so they match the leader's as well
   (let match_idx verified)
   (if (< match_idx (arrow SRV_RAFT snap_index)) (set match_idx (arrow SRV_RAFT snap_index)))
