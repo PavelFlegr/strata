@@ -29,7 +29,7 @@ A fast, multi-database key-value & relational storage server written in [Lattice
 - **Transactions:**
   - `TX_READ` records whether the row existed and its change counter; `TX_COMMIT` returns `409` if the row was changed since (also if it was changed back) or has expired, so transactions never silently overwrite newer non-transactional writes. Reading a key again after it changed returns `409`, so reads are repeatable.
   - `CHECK` constraints are checked at `TX_WRITE` and again at `TX_COMMIT`.
-  - Limits: 64 transaction slots and 512 uncommitted or still-needed versions server-wide; one connection may have 8 transactions open and 256 uncommitted versions (`503` beyond either). Rewriting a key within a transaction reuses its version. A committed transaction that read or wrote something keeps its slot while an older transaction is open.
+  - Limits: 64 transaction slots and 512 uncommitted or still-needed versions server-wide; one connection may have 8 transactions open, occupy 32 slots and hold 256 versions (`503` beyond any of these). Rewriting a key within a transaction reuses its version. A committed transaction that read or wrote something keeps its slot and versions while an older transaction is open, and they count against its connection's limits until then (a client using several connections can still fill the server-wide tables until the older transaction ends).
   - Commits are atomic across shards: a CRC-protected intent record (`<data>.txlog`) is made durable before any row is applied and replayed at startup if a crash interrupts the commit.
   - Transactions idle for 30 s, or open for 60 s, are aborted so one client can't pin version GC (checked when another `TX_BEGIN` or `TX_WRITE` arrives).
 - **Batches:**

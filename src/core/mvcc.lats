@@ -7,8 +7,11 @@
 (const MAX_MVCC_VERSIONS 512)
 (const MAX_TX_KEYS 256)
 ; Per-connection caps, so one client can't take every TX slot or fill the version
-; table on its own (owner 0, used by in-process callers, is exempt)
+; table on its own (owner 0, used by in-process callers, is exempt). A committed TX
+; keeps its slot and versions while an older TX is open, so the slot and version
+; caps count those too: half of each table.
 (const MAX_OWNER_TXS 8)
+(const MAX_OWNER_SLOTS 32)
 (const MAX_OWNER_VERSIONS 256)
 (const MVCC_FREE 0)
 (const MVCC_ACTIVE 1)
@@ -216,8 +219,20 @@
   (return count)
 )
 
-; Uncommitted versions held by all of owner's active TXs together.
-(fn mvcc_owner_pending_versions ((m MvccStore) owner)
+; TX slots owner occupies, whatever state its TXs are in.
+(fn mvcc_owner_slots ((m MvccStore) owner)
+  (let count 0)
+  (let i 0)
+  (while (< i MAX_MVCC_TX)
+    (let tp (struct MvccTx) (idx (arrow m txs) i))
+    (if (&& (!= (arrow tp state) MVCC_FREE) (== (arrow tp owner) owner)) (set count (+ count 1)))
+    (set i (+ i 1))
+  )
+  (return count)
+)
+
+; Versions created by owner's TXs that are still in the table, committed or not.
+(fn mvcc_owner_versions ((m MvccStore) owner)
   (let count 0)
   (let i 0)
   (while (< i (arrow m version_count))
@@ -225,7 +240,7 @@
     (if (!= (arrow vp used) 0)
       (do
         (let tp (struct MvccTx) (mvcc_find_tx m (arrow vp xmin)))
-        (if (&& (!= tp 0) (== (arrow tp state) MVCC_ACTIVE) (== (arrow tp owner) owner))
+        (if (&& (!= tp 0) (== (arrow tp owner) owner))
           (set count (+ count 1))
         )
       )
@@ -237,7 +252,14 @@
 
 ; Returns the new TX id, or 0 if no slot is free or owner is at its cap.
 (fn mvcc_begin_owned ((m MvccStore) owner)
-  (if (&& (!= owner 0) (>= (mvcc_owner_active_txs m owner) MAX_OWNER_TXS)) (return 0))
+  (if (!= owner 0)
+    (do
+      (if (>= (mvcc_owner_active_txs m owner) MAX_OWNER_TXS) (return 0))
+      ; Some of the owner's slots may only be waiting for GC
+      (if (>= (mvcc_owner_slots m owner) MAX_OWNER_SLOTS) (mvcc_gc m))
+      (if (>= (mvcc_owner_slots m owner) MAX_OWNER_SLOTS) (return 0))
+    )
+  )
   (let attempt 0)
   (while (< attempt 2)
     (let i 0)
@@ -272,6 +294,20 @@
   (if (== tp 0) (return 0))
   (if (&& (!= owner 0) (!= (arrow tp owner) owner)) (return 0))
   (return 1)
+)
+
+; Hands every TX of one connection identity to another, for a connection whose state
+; moves to a new address.
+(fn mvcc_change_owner ((m MvccStore) old_owner new_owner)
+  (let i 0)
+  (while (< i MAX_MVCC_TX)
+    (let tp (struct MvccTx) (idx (arrow m txs) i))
+    (if (&& (!= (arrow tp state) MVCC_FREE) (== (arrow tp owner) old_owner))
+      (set (arrow tp owner) new_owner)
+    )
+    (set i (+ i 1))
+  )
+  (return 0)
 )
 
 (fn mvcc_abort_owner ((m MvccStore) owner)
@@ -455,8 +491,13 @@
     )
     (set i (- i 1))
   )
-  (if (&& (!= (arrow tp owner) 0) (>= (mvcc_owner_pending_versions m (arrow tp owner)) MAX_OWNER_VERSIONS))
-    (return -1)
+  (if (&& (!= (arrow tp owner) 0) (>= (mvcc_owner_versions m (arrow tp owner)) MAX_OWNER_VERSIONS))
+    (do
+      ; Some of the owner's versions may only be waiting for GC (which moves them)
+      (mvcc_gc m)
+      (set vc (arrow m version_count))
+      (if (>= (mvcc_owner_versions m (arrow tp owner)) MAX_OWNER_VERSIONS) (return -1))
+    )
   )
   ; 2. Ensure version capacity BEFORE mutating write_keys or xmax. Out of slots is
   ;    -1, not 0: it is a transient server limit, not a conflict with another TX.
