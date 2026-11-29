@@ -5547,6 +5547,7 @@
   (store64 SRV_DATA_PATH data_path)
   (init_data_dir_path data_path)
   (lock_data_dir data_path)
+  (if (! cluster) (raft_refuse_member_data))
   ; A snapshot received from the Raft leader replaces the state files before they load
   (if cluster (raft_install_staged_snapshot))
   (sync_recovered_state data_path)

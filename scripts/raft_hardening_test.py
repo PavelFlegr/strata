@@ -10,7 +10,8 @@ malformed input:
   - appends a follower rejects still keep it from campaigning, and say where its
     log conflicts;
   - a replicated entry whose frame length disagrees with the entry is refused;
-  - a standalone data directory can't be turned into a cluster member;
+  - a standalone data directory can't be turned into a cluster member, and a
+    member's can't be run standalone;
   - with --uring, blocked client writes don't delay a peer's RPCs.
 
 Ports 18100-18190; data under a temp dir. The slow-disk cases need gcc."""
@@ -372,6 +373,31 @@ def test_standalone_data_refused(td):
     print("  [PASS] Cluster mode refuses a directory with standalone data, which stays usable standalone")
 
 
+def test_member_data_refused_standalone(td):
+    member = Node(td, 0, 18162, 18167, peers_arg([18162]), name="leaver")
+    standalone = Node(td, 0, 18162, 18167, None, name="leaver")
+    try:
+        member.start()
+        wait_for(lambda: member.health()["role"] == "leader", "single node to lead")
+        put_all(member, [1])
+        member.kill()
+        r = subprocess.run(standalone.args, capture_output=True, text=True, timeout=10)
+        assert r.returncode == 1 and "belongs to a cluster member" in r.stdout, (r.returncode, r.stdout)
+        assert "To leave the cluster" in r.stdout, r.stdout
+        # Leaving deliberately, as the message says, keeps the data and is one-way
+        for suffix in (".raft", ".raftlog", ".raftapply", ".raftredo"):
+            os.unlink(standalone.data + suffix)
+        standalone.start()
+        assert_has_all(standalone, [1])
+        standalone.kill()
+        r = subprocess.run(member.args, capture_output=True, text=True, timeout=10)
+        assert r.returncode == 1 and "standalone data" in r.stdout, (r.returncode, r.stdout)
+    finally:
+        member.kill()
+        standalone.kill()
+    print("  [PASS] A member's directory doesn't start standalone until it deliberately leaves the cluster")
+
+
 def test_uring_peer_not_blocked_by_client_writes(td):
     if not uring_available():
         print("  [SKIP] --uring peer connections: io_uring is not available")
@@ -411,6 +437,7 @@ def main():
     try:
         test_malformed_entry_refused(td)
         test_standalone_data_refused(td)
+        test_member_data_refused_standalone(td)
         test_deposed_leader_waits(td)
         test_rejected_appends_keep_follower_waiting(td)
         test_unreadable_or_damaged_snapshot_file(td)

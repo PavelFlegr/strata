@@ -2591,6 +2591,23 @@
   (return 0)
 )
 
+; The reverse of raft_refuse_standalone_data: a member's state belongs to the log, so
+; writes made standalone would exist on this node only, and it would rejoin with them.
+; Called before a standalone start reads or repairs anything.
+(fn raft_refuse_member_data ()
+  (let path (array 512 u8))
+  (let fd (raft_open_existing (raft_file_path path "raft")))
+  (if (== fd SNAP_FILE_MISSING) (return 0))
+  (if (== fd SNAP_OPEN_FAILED) (fatal_exit "cannot open .raft"))
+  (close fd)
+  (printf "[strata-lats] FATAL: %s exists: this data directory belongs to a cluster member, so start it with --raft-id and --raft-peers.\n" path 0 0 0)
+  (printf "[strata-lats] To leave the cluster for good, delete %s.raft, .raftlog, .raftapply and .raftredo, then start standalone.\n" (load64 SRV_DATA_PATH) 0 0 0)
+  (printf "[strata-lats] It cannot rejoin with that data, and committed writes it had not applied yet are lost.\n" 0 0 0 0)
+  (fflush 0)
+  (exit 1)
+  (return 0)
+)
+
 ; Data written standalone is in no log entry and (until the first snapshot) in no
 ; snapshot, so followers would never receive it: refuse to turn such a directory
 ; into a cluster member. A directory that was ever a member has <data>.raft.
