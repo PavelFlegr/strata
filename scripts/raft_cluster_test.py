@@ -11,7 +11,6 @@ import json
 import os
 import shutil
 import signal
-import socket
 import struct
 import subprocess
 import sys
@@ -24,6 +23,7 @@ from review_regression_test import (  # noqa: E402
     OP_CREATE_DB, OP_ERR, OP_GET, OP_MUTATE, OP_OK, OP_PUT_BATCH, OP_ROW_DATA, OP_SET_TTL,
     OP_TX_BATCH, OP_TX_BEGIN, OP_ADD_CONSTRAINT, OP_DEFINE_VIEW, OP_USE_DB, OP_TX_ID, SRV_BIN, Conn, err_code,
     mutate_pay, name_pay)
+from strata_proc import start_server, wait_port_free  # noqa: E402
 
 OP_STATS = 0x05
 OP_AUTH = 0x06
@@ -40,8 +40,10 @@ SECRET = b"raft-test-secret"
 
 
 class Node:
-    def __init__(self, td, nid, port, mport, peers, extra=(), name=None):
+    def __init__(self, td, nid, port, mport, peers, extra=(), name=None, env=None):
+        """env: the server's environment (None: this process's), kept across restarts."""
         self.nid, self.port, self.mport = nid, port, mport
+        self.env = env
         name = name or f"node{nid}"
         self.data = os.path.join(td, name, "data.img")
         os.makedirs(os.path.dirname(self.data), exist_ok=True)
@@ -53,19 +55,16 @@ class Node:
         self.proc = None
 
     def start(self):
-        out = open(self.log, "a")
-        self.proc = subprocess.Popen(self.args, stdout=out, stderr=subprocess.STDOUT)
-        out.close()
-        deadline = time.time() + 10
-        while time.time() < deadline:
-            if self.proc.poll() is not None:
-                raise RuntimeError(f"node {self.nid} exited with {self.proc.returncode}:\n{self.log_text()}")
-            try:
-                socket.create_connection(("127.0.0.1", self.port), timeout=1).close()
-                return self
-            except OSError:
-                time.sleep(0.05)
-        raise RuntimeError(f"node {self.nid} did not start")
+        """Start the node and wait until this process (not a stale server left on
+        the port by an earlier run) reports it is listening. The output is appended
+        to self.log, so a restarted node's log keeps the earlier runs."""
+        # /healthz answers would come from a stale server too, so its port must be free
+        wait_port_free(self.mport)
+        try:
+            self.proc = start_server(self.args, self.port, self.log, env=self.env)
+        except RuntimeError as exc:
+            raise RuntimeError(f"node {self.nid}: {exc}") from None
+        return self
 
     def kill(self):
         if self.proc and self.proc.poll() is None:
