@@ -1979,12 +1979,10 @@
   (return coupled)
 )
 
-; Phase 2: the row itself. Caller holds the shard wrlock (shard prepared) and has
-; made phase 1's coupled records durable (the mmap'd .idx can reach disk at any time).
-(fn mutate_row ((m MutateReq) (sh ShardSlot))
+; The row change itself. Caller holds the shard wrlock (shard prepared) and has the
+; shard's seq odd, so lock-free GETs wait until it is even again.
+(fn mutate_write_row ((m MutateReq) (sh ShardSlot))
   (let id (arrow m id))
-  (atomic_add64 (arrow sh seq) 1)
-  (mfence)
   (let ok 1)
   (if (== (arrow m kind) MUT_DELETE)
     (do
@@ -1994,18 +1992,26 @@
     )
     (if (< (shard_upsert_row (arrow sh idx) id (arrow m k1) (arrow m k2)) 0) (set ok 0))
   )
-  (mfence)
-  (atomic_add64 (arrow sh seq) 1)
   ; Unreachable after shard_prepare_locked; side effects are already durable
   (if (== ok 0) (fatal_exit "shard write failed after reserving room"))
   (return 1)
 )
 
-; Both phases for a request needing blob/TTL bookkeeping (needs_meta) or not.
+; Phase 2 of a single-row write: mutate_write_row inside its own seqlock window.
+(fn mutate_row ((m MutateReq) (sh ShardSlot))
+  (atomic_add64 (arrow sh seq) 1)
+  (mfence)
+  (mutate_write_row m sh)
+  (mfence)
+  (atomic_add64 (arrow sh seq) 1)
+  (return 1)
+)
+
+; Phase 1 for a request needing blob/TTL bookkeeping (needs_meta) or not.
 ; META_RWLOCK is held only for in-memory changes and log appends, never across an
 ; fsync, so GETs reading blobs/TTLs aren't stalled behind writers.
 ; Returns 0 on success or the error code of the failed side effect.
-(fn mutate_apply_locked ((m MutateReq) (sh ShardSlot) needs_meta)
+(fn mutate_meta_locked ((m MutateReq) (sh ShardSlot) needs_meta)
   (if needs_meta
     (do
       (pthread_rwlock_wrlock META_RWLOCK)
@@ -2014,6 +2020,13 @@
       (if (< se 0) (return (- 0 se)))
     )
   )
+  (return 0)
+)
+
+; Both phases of a single-row write. Returns as mutate_meta_locked.
+(fn mutate_apply_locked ((m MutateReq) (sh ShardSlot) needs_meta)
+  (let rc (mutate_meta_locked m sh needs_meta))
+  (if (!= rc 0) (return rc))
   (mutate_row m sh)
   (return 0)
 )
@@ -2197,6 +2210,30 @@
   (return 0)
 )
 
+; A write of several rows turns the seq of every shard it touches (flags[s] != 0)
+; odd before its first row and even again after its last. Turning them one at a
+; time would let a lock-free GET see one of the new rows and then, from a shard
+; not yet written, an old one. Caller holds those shards' wrlocks.
+(fn shards_begin_write (flags)
+  (let s 0)
+  (while (< s NUM_SHARDS)
+    (if (!= (idx flags s) 0) (atomic_add64 (arrow (idx (arrow SHARDS_T slots) s) seq) 1))
+    (set s (+ s 1))
+  )
+  (mfence)
+  (return 0)
+)
+
+(fn shards_end_write (flags)
+  (mfence)
+  (let s 0)
+  (while (< s NUM_SHARDS)
+    (if (!= (idx flags s) 0) (atomic_add64 (arrow (idx (arrow SHARDS_T slots) s) seq) 1))
+    (set s (+ s 1))
+  )
+  (return 0)
+)
+
 ; Validates and durably applies TX tid. Caller holds META_MTX. Returns 0 on
 ; success, 409 on conflict, 500 on I/O failure.
 ;
@@ -2347,16 +2384,7 @@
   )
   (mvcc_commit_finalize SRV_MVCC tid)
   ; 5. Apply every row
-  (set s 0)
-  (while (< s NUM_SHARDS)
-    (if (> (idx wcounts s) 0)
-      (do
-        (atomic_add64 (arrow (idx (arrow SHARDS_T slots) s) seq) 1)
-        (mfence)
-      )
-    )
-    (set s (+ s 1))
-  )
+  (shards_begin_write wcounts)
   (set wi 0)
   (while (< wi wcnt)
     (let rp (+ rows (* wi 24)))
@@ -2367,16 +2395,7 @@
     (set (arrow pvp persisted) 1)
     (set wi (+ wi 1))
   )
-  (set s 0)
-  (while (< s NUM_SHARDS)
-    (if (> (idx wcounts s) 0)
-      (do
-        (mfence)
-        (atomic_add64 (arrow (idx (arrow SHARDS_T slots) s) seq) 1)
-      )
-    )
-    (set s (+ s 1))
-  )
+  (shards_end_write wcounts)
   ; 6. Make every shard WAL durable while the shards are still locked (a failed
   ;    flush is fatal; restart then replays the whole TX from .txlog)
   (set s 0)
@@ -2848,6 +2867,7 @@
           (set reserved 0)
         )
       )
+      (shards_begin_write touched)
       (set i 0)
       (while (< i cnt)
         (let m (struct MutateReq) (+ reqs (* i msz)))
@@ -2860,14 +2880,18 @@
             (if (< se 0)
               (fatal_exit "TX_BATCH frame failed after reservation; restart replays .txlog")
             )
-            (mutate_row m sh)
+            (mutate_write_row m sh)
           )
-          (if (!= (mutate_apply_locked m sh (mutate_needs_meta m)) 0)
-            (fatal_exit "TX_BATCH frame failed after reservation; restart replays .txlog")
+          (do
+            (if (!= (mutate_meta_locked m sh (mutate_needs_meta m)) 0)
+              (fatal_exit "TX_BATCH frame failed after reservation; restart replays .txlog")
+            )
+            (mutate_write_row m sh)
           )
         )
         (set i (+ i 1))
       )
+      (shards_end_write touched)
       (if has_blobs (pthread_rwlock_unlock META_RWLOCK))
     )
   )
@@ -3324,21 +3348,16 @@
           (pthread_rwlock_unlock META_RWLOCK)
         )
       )
+      (shards_begin_write bcnts)
       (set s 0)
       (while (< s NUM_SHARDS)
         (let bc (idx bcnts s))
         (if (> bc 0)
-          (do
-            (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) s))
-            (atomic_add64 (arrow sh seq) 1)
-            (mfence)
-            (shard_upsert_rows_be (arrow sh idx) (+ scratch (idx boffs s)) bc)
-            (mfence)
-            (atomic_add64 (arrow sh seq) 1)
-          )
+          (shard_upsert_rows_be (arrow (idx (arrow SHARDS_T slots) s) idx) (+ scratch (idx boffs s)) bc)
         )
         (set s (+ s 1))
       )
+      (shards_end_write bcnts)
       ; Flushing a WAL syncs the TTL log first (meta_sync in shard_commit_wal)
       (set s 0)
       (while (< s NUM_SHARDS)

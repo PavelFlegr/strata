@@ -11,13 +11,14 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import zlib
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from review_regression_test import (  # noqa: E402
-    BLOB_MAGIC, COUPLED_DELETE, COUPLED_UPSERT, OP_ERR, OP_MUTATE, OP_OK, OP_PING, OP_PUT_BATCH,
+    BLOB_MAGIC, COUPLED_DELETE, COUPLED_UPSERT, OP_ERR, OP_GET, OP_MUTATE, OP_OK, OP_PING, OP_PUT_BATCH,
     OP_SET_TTL, OP_TX_BATCH, OP_TX_COMMIT, OP_TX_WRITE, SRV_BIN, TTL_MAGIC, Conn, err_code, frame,
     fts, get_row, kill, meta_record, mutate_pay, read_frame, server_modes, tx_begin)
 
@@ -445,6 +446,58 @@ def test_compaction_is_crash_atomic(td):
     print("  [PASS] A crash or error during compaction leaves a complete log")
 
 
+def stamped_reads_go_backwards(port, write_op, batch, first, last, seconds=3):
+    """Repeats batch(version), which writes keys first..last in that order, while a
+    reader pipelines GET first, GET last. Returns the reads where the later GET saw an
+    older version than the earlier one, i.e. a half-applied batch."""
+    stop = threading.Event()
+    failed = []
+
+    def writer():
+        w = Conn(port)
+        version = 0
+        while not stop.is_set():
+            version += 1
+            try:
+                ok(w, write_op, batch(version))
+            except Exception as e:
+                failed.append(e)
+                return
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+    reader = Conn(port)
+    pair = frame(OP_GET, 1, struct.pack(">Iq", 0, first)) + frame(OP_GET, 2, struct.pack(">Iq", 0, last))
+    torn, deadline = [], time.time() + seconds
+    while time.time() < deadline and not torn:
+        reader.s.sendall(pair)
+        seen = [struct.unpack(">q", read_frame(reader.s)[2][8:16])[0] for _ in range(2)]
+        if seen[0] > seen[1]:
+            torn.append(seen)
+    stop.set()
+    thread.join()
+    assert not failed, failed
+    return torn
+
+
+def test_batches_are_not_seen_half_applied(td):
+    data = fresh(td, "atomic_reads")
+    s = Server(17531, data, ("--no-fsync",)).start()
+    c = Conn(17531)
+    # No blob or TTL anywhere, so GET reads lock-free under the shard seqlocks
+    for name, op, keys, batch in (
+            ("PUT_BATCH", OP_PUT_BATCH, 2496,
+             lambda v: struct.pack(">II", 0, 2496) + b"".join(struct.pack(">qqq", k, v, 0) for k in range(2496))),
+            ("TX_BATCH", OP_TX_BATCH, 256,
+             lambda v: tx_batch([mutate_pay(k, v) for k in range(256)]))):
+        ok(c, op, batch(0))
+        torn = stamped_reads_go_backwards(17531, op, batch, 0, keys - 1)
+        assert not torn, f"{name} seen half applied: GET 0 then GET {keys - 1} read versions {torn[0]}"
+    c.close()
+    s.stop()
+    print("  [PASS] Lock-free GETs never see a PUT_BATCH or TX_BATCH half applied")
+
+
 def main():
     global SHIM
     with tempfile.TemporaryDirectory(prefix="strata_storage_") as td:
@@ -460,6 +513,7 @@ def main():
         test_mutate_key_expiring_while_waiting(td)
         test_log_compaction(td)
         test_compaction_is_crash_atomic(td)
+        test_batches_are_not_seen_half_applied(td)
     print("ALL STORAGE REGRESSION TESTS PASSED!")
 
 
