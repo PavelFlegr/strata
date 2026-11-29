@@ -1,4 +1,9 @@
 ; Strata Deterministic Simulation Tester (Crash-Recovery Fuzzer)
+;
+; Usage: strata-lats-dst [SEED]
+;   SEED (decimal or 0x hex), or STRATA_DST_SEED, runs that seed before the five
+;   fixed ones; STRATA_DST_EXTRA_SEEDS=N adds N random seeds. A failure prints the
+;   seed and the command that replays it.
 
 (import "../core/storage.lats")
 (import "../core/query_engine.lats")
@@ -8,6 +13,11 @@
 (extern memset (p v n))
 (extern memcpy (dst src n))
 (extern printf (fmt a b c d))
+(extern getenv (name))
+(extern strtoull (s end base))
+(extern getrandom (buf buflen flags) -> i64)
+(extern fflush (f))
+(extern exit (code))
 
 (struct LgIndexState
   (keys ptr)
@@ -27,6 +37,26 @@
   (wal_cap i64)
 )
 
+(const WAL_REC 32)
+(const OPS_PER_SEED 600)
+(const NO_ROOM_LIMIT 0x7FFFFFFFFFFFFFFF)
+
+; The seed under test, so any failure deep in a check can name it
+(global DST_SEED 8)
+
+(fn dst_fail (what)
+  (printf "[Strata-Lats DST] FAIL seed=0x%llx: %s\n" (load64 DST_SEED) what 0 0)
+  (printf "[Strata-Lats DST] replay with: ./build/strata-lats-dst 0x%llx\n" (load64 DST_SEED) 0 0 0)
+  (fflush 0)
+  (exit 1)
+  (return 0)
+)
+
+(fn dst_check (ok what)
+  (if (== ok 0) (dst_fail what))
+  (return 0)
+)
+
 (fn xorshift64 (st_ptr)
   (let x (load64 st_ptr))
   (set x (^ x (<< x 13)))
@@ -35,6 +65,14 @@
   (store64 st_ptr x)
   (return x)
 )
+
+; xorshift never leaves 0, so seed 0 is mapped to a fixed non-zero state
+(fn rng_init (rng seed)
+  (if (== seed 0) (store64 rng 0x9E3779B97F4A7C15) (store64 rng seed))
+  (return 0)
+)
+
+(fn rng_below (rng n) (return (umod (xorshift64 rng) n)))
 
 (const FTS_TEST_CAP 16384)
 
@@ -96,7 +134,10 @@
 
 ; Rebuilds the index from the first wal_len bytes of the WAL with the server's
 ; replay loop, resumed each time it asks for room as startup does when it grows a
-; shard. Returns the records replayed, or -1 on corruption.
+; shard. The DST table never grows, so once the room limit reaches the table size
+; one last pass runs without a limit; asking for room again then means the fixed
+; table is really full, which the key space is sized to rule out, so it fails
+; instead of retrying forever. Returns the records replayed, or -1 on corruption.
 (fn recover_index ((st LgIndexState) cap wal_len)
   (reset_index st cap)
   (let pos (array 8 u8))
@@ -106,35 +147,123 @@
   (let max_used 16)
   (let status (storage_wal_replay st (arrow st wal_buf) wal_len pos tombs max_used))
   (while (== status STORAGE_REPLAY_NEEDS_ROOM)
+    (if (== max_used NO_ROOM_LIMIT) (dst_fail "WAL replay ran out of room in the fixed-size table"))
     (set max_used (* max_used 2))
+    (if (>= max_used cap) (set max_used NO_ROOM_LIMIT))
     (set status (storage_wal_replay st (arrow st wal_buf) wal_len pos tombs max_used))
   )
   (if (== status STORAGE_REPLAY_CORRUPT) (return -1))
-  (return (udiv (load64 pos) 32))
+  (return (udiv (load64 pos) WAL_REC))
 )
 
 (fn verify_against_oracle ((st LgIndexState) oracle oracle_aux oracle_len key_space)
-  (assert (== (arrow st len) oracle_len))
+  (dst_check (== (arrow st len) oracle_len) "recovered row count differs from the oracle")
   (let i 1)
   (while (<= i key_space)
     (let exp (load64 (+ oracle (* (- i 1) 8))))
-    (assert (== (posts_hash_lookup st i) exp))
+    (dst_check (== (posts_hash_lookup st i) exp) "recovered value differs from the oracle")
     (if (!= exp -1)
-      (assert (== (posts_hash_lookup_aux st i) (load64 (+ oracle_aux (* (- i 1) 8)))))
+      (dst_check (== (posts_hash_lookup_aux st i) (load64 (+ oracle_aux (* (- i 1) 8)))) "recovered aux differs from the oracle")
     )
     (set i (+ i 1))
   )
   (return 0)
 )
 
+; Flips one random byte (CRC, op, key, val or aux) of the record at rec with a
+; non-zero mask; returns the byte's address and mask packed so it can be undone.
+; CRC-32 detects every single-byte change, and a valid record never becomes all
+; zeros from one flip (its key and CRC are not both zero), so the record always
+; reads as damaged rather than as a zero hole.
+(fn flip_random_byte (rng rec)
+  (let at (+ rec (rng_below rng WAL_REC)))
+  (let mask (+ (rng_below rng 255) 1))
+  (store8 at (^ (load8 at) mask))
+  (return (| (<< at 8) mask))
+)
+
+(fn undo_flip (packed)
+  (let at (>>> packed 8))
+  (store8 at (^ (load8 at) (& packed 255)))
+  (return 0)
+)
+
+; A torn multi-page write at the crash: some unsynced records reached disk and
+; an earlier one is left as a zero-filled hole. Those records were never acked,
+; so recovery must stop at the hole (zero holes count as a torn tail, see
+; storage_wal_corrupt_at) and keep only the records before it, not refuse to
+; start or replay the ones after it.
+(fn check_zero_hole_in_unsynced_tail ((st LgIndexState) cap rng durable_len)
+  (let wbuf (arrow st wal_buf))
+  (let n_durable (udiv durable_len WAL_REC))
+  (let n_unsynced (udiv (- (arrow st wal_len) durable_len) WAL_REC))
+  (if (< n_unsynced 2) (return 0))
+  (let hole (rng_below rng (- n_unsynced 1)))
+  (memset (+ wbuf durable_len (* hole WAL_REC)) 0 WAL_REC)
+  (dst_check (== (recover_index st cap (arrow st wal_len)) (+ n_durable hole))
+    "zero hole followed by valid unsynced records was not truncated at the hole")
+  (return 0)
+)
+
+; Damage inside the durable log, at a random byte of a random record:
+;   - in a record with valid records after it (every other crash), recovery must
+;     refuse (-1) rather than silently drop the acked records that follow;
+;   - in the last record, it is a torn tail: truncated to n_recs - 1.
+(fn check_durable_corruption ((st LgIndexState) cap rng n_recs mid_log)
+  (let wbuf (arrow st wal_buf))
+  (let durable_len (* n_recs WAL_REC))
+  (if (&& (== mid_log 1) (>= n_recs 2))
+    (do
+      (let flip (flip_random_byte rng (+ wbuf (* (rng_below rng (- n_recs 1)) WAL_REC))))
+      (dst_check (== (recover_index st cap durable_len) -1) "mid-log corruption was not refused")
+      (undo_flip flip)
+    )
+  )
+  (if (>= n_recs 1)
+    (do
+      (let flip (flip_random_byte rng (+ wbuf (* (- n_recs 1) WAL_REC))))
+      (dst_check (== (recover_index st cap durable_len) (- n_recs 1)) "corrupt last record was not truncated")
+      (undo_flip flip)
+    )
+  )
+  (return 0)
+)
+
+; Garbage after the durable log: a partial (< 32B) record, then a full 32B
+; record with a bad CRC. Both are torn tails and must be ignored. Ends with the
+; index recovered from exactly the durable log.
+(fn check_garbage_tails ((st LgIndexState) cap durable_len)
+  (let wbuf (arrow st wal_buf))
+  (let n_recs (udiv durable_len WAL_REC))
+  (if (<= (+ durable_len 17) (arrow st wal_cap))
+    (do
+      (memset (+ wbuf durable_len) 0xAB 17)
+      (dst_check (== (recover_index st cap (+ durable_len 17)) n_recs) "partial torn tail was not ignored")
+      (memset (+ wbuf durable_len) 0 17)
+    )
+  )
+  (let test_len durable_len)
+  (if (<= (+ durable_len WAL_REC) (arrow st wal_cap))
+    (do
+      (store32 (+ wbuf durable_len 0) 0xDEADBEEF)
+      (store32 (+ wbuf durable_len 4) 1)
+      (store64 (+ wbuf durable_len 8) 999)
+      (store64 (+ wbuf durable_len 16) 777)
+      (store64 (+ wbuf durable_len 24) 0)
+      (set test_len (+ durable_len WAL_REC))
+    )
+  )
+  (dst_check (== (recover_index st cap test_len) n_recs) "garbage tail record was not truncated")
+  (memset (+ wbuf durable_len) 0 (- test_len durable_len))
+  (return 0)
+)
+
 ; Each op is a random upsert/delete, an fsync (WAL bytes so far become durable),
-; or a crash. A crash drops every WAL byte written since the last fsync and rolls
-; the oracle back to its state at that fsync, then checks recovery against:
-;   - a torn full-record tail (garbage 32B record after the durable log);
-;   - a partial (< 32B) torn tail after the durable log;
-;   - last-record corruption (treated as a torn tail: truncated to n_recs - 1);
-;   - mid-log corruption (every other crash): a flipped byte in a durable record
-;     that has valid records after it must make recovery fail (-1), not truncate.
+; or a crash. A crash first checks a torn write of the unsynced tail (zero hole
+; then valid records), then drops every WAL byte written since the last fsync,
+; rolls the oracle back to its state at that fsync, and checks recovery against
+; damaged durable records and garbage tails before verifying the recovered index
+; against the oracle.
 ; Uses cap=512 with key_space=300 so live keys + tombstones exercise high load.
 ; Returns the number of crashes simulated.
 (fn run_dst_seed (seed)
@@ -164,15 +293,16 @@
   (let durable_live 0)
   (let durable_len 0)
   (let rng (array 8 u8))
-  (store64 rng seed)
+  (rng_init rng seed)
   (let crashes 0)
   (let ops 0)
-  (while (< ops 600)
+  (while (< ops OPS_PER_SEED)
     (let r (xorshift64 rng))
     (let k (+ (umod r key_space) 1))
     (let action (& (>>> r 8) 15))
     (if (== action 0)
       (do
+        (check_zero_hole_in_unsynced_tail st cap rng durable_len)
         ; Crash: unflushed WAL bytes and their effects are lost
         (let wbuf (arrow st wal_buf))
         (memset (+ wbuf durable_len) 0 (- (arrow st wal_len) durable_len))
@@ -180,47 +310,8 @@
         (memcpy oracle durable_oracle (* key_space 8))
         (memcpy oracle_aux durable_oracle_aux (* key_space 8))
         (set oracle_len durable_live)
-        (let n_recs (>>> durable_len 5))
-        (if (&& (== (& crashes 1) 1) (>= n_recs 2))
-          (do
-            ; Corrupt a random record that is not the last one -> mid-log corruption
-            (let victim (+ wbuf (* (umod (>>> r 16) (- n_recs 1)) 32) 16))
-            (store8 victim (^ (load8 victim) 0x5A))
-            (assert (== (recover_index st cap durable_len) -1))
-            (store8 victim (^ (load8 victim) 0x5A))
-          )
-        )
-        (if (>= n_recs 1)
-          (do
-            ; Corrupt the very last durable record -> torn tail, truncated to n_recs - 1
-            (let last_byte (+ wbuf (* (- n_recs 1) 32) 16))
-            (store8 last_byte (^ (load8 last_byte) 0xA5))
-            (assert (== (recover_index st cap durable_len) (- n_recs 1)))
-            (store8 last_byte (^ (load8 last_byte) 0xA5))
-          )
-        )
-        ; Partial (< 32B) torn tail after the durable log must be ignored
-        (if (<= (+ durable_len 17) (arrow st wal_cap))
-          (do
-            (memset (+ wbuf durable_len) 0xAB 17)
-            (assert (== (recover_index st cap (+ durable_len 17)) n_recs))
-            (memset (+ wbuf durable_len) 0 17)
-          )
-        )
-        ; Full 32B garbage tail record must be truncated away
-        (let test_len durable_len)
-        (if (<= (+ durable_len 32) (arrow st wal_cap))
-          (do
-            (store32 (+ wbuf durable_len 0) 0xDEADBEEF)
-            (store32 (+ wbuf durable_len 4) 1)
-            (store64 (+ wbuf durable_len 8) 999)
-            (store64 (+ wbuf durable_len 16) 777)
-            (store64 (+ wbuf durable_len 24) 0)
-            (set test_len (+ durable_len 32))
-          )
-        )
-        (assert (== (recover_index st cap test_len) n_recs))
-        (memset (+ wbuf durable_len) 0 (- test_len durable_len))
+        (check_durable_corruption st cap rng (udiv durable_len WAL_REC) (& crashes 1))
+        (check_garbage_tails st cap durable_len)
         (verify_against_oracle st oracle oracle_aux oracle_len key_space)
         (set crashes (+ crashes 1))
       )
@@ -244,7 +335,7 @@
           (do
             (let v (& (>>> r 16) 65535))
             (let a (- (& (>>> r 32) 65535) 32768))
-            (assert (>= (posts_hash_upsert st k v a) 0))
+            (dst_check (>= (posts_hash_upsert st k v a) 0) "upsert failed in the live index")
             (if (== (load64 (+ oracle (* (- k 1) 8))) -1)
               (set oracle_len (+ oracle_len 1))
             )
@@ -269,6 +360,181 @@
   (return crashes)
 )
 
+; --- Blob arena churn ---
+;
+; The blob table (in-memory, backward-shift deletes, packed (off<<24)|len handles
+; into a bump arena) under random put/replace/delete with periodic compaction.
+; Key space near capacity keeps probe chains long so shift deletes move entries.
+
+(const BLOB_CAP 64)
+(const BLOB_KEYS 56)
+(const BLOB_ARENA 8192)
+(const BLOB_MAX_LEN 300)
+(const BLOB_OPS 1500)
+
+; Blob bytes are a function of (key, version, index), so the oracle only stores
+; each key's length (-1 = absent) and version.
+(fn blob_byte (key version i) (return (& (+ (* key 31) (* version 7) i) 255)))
+
+(fn fill_blob (buf key version len)
+  (let i 0)
+  (while (< i len)
+    (store8 (+ buf i) (blob_byte key version i))
+    (set i (+ i 1))
+  )
+  (return 0)
+)
+
+(fn verify_blobs ((st LgIndexState) lens versions)
+  (let out_len (array 8 u8))
+  (let live 0)
+  (let k 1)
+  (while (<= k BLOB_KEYS)
+    (let want_len (load64 (+ lens (* k 8))))
+    (let data (blobs_hash_lookup_blob st k out_len))
+    (if (< want_len 0)
+      (dst_check (== data 0) "deleted blob is still found")
+      (do
+        (set live (+ live want_len))
+        (dst_check (!= data 0) "blob is missing")
+        (dst_check (== (load64 out_len) want_len) "blob length differs from the oracle")
+        (let version (load64 (+ versions (* k 8))))
+        (let i 0)
+        (while (< i want_len)
+          (dst_check (== (load8 (+ data i)) (blob_byte k version i)) "blob bytes differ from the oracle")
+          (set i (+ i 1))
+        )
+      )
+    )
+    (set k (+ k 1))
+  )
+  (return live)
+)
+
+; Stores the blob, compacting the arena once if it is full. A put may only fail
+; when the live blobs plus this one really exceed the arena.
+; Returns 1 if stored, 0 if it does not fit.
+(fn put_blob ((st LgIndexState) tmp_arena lens key data len)
+  (let r (blobs_hash_upsert_blob st key data len 0))
+  (if (== r -4)
+    (do
+      (blobs_compact_arena st tmp_arena)
+      (set r (blobs_hash_upsert_blob st key data len 0))
+    )
+  )
+  (if (== r -4)
+    (do
+      ; The old value still counts: it is only dropped once the new one is in
+      (let live 0)
+      (let k 1)
+      (while (<= k BLOB_KEYS)
+        (if (>= (load64 (+ lens (* k 8))) 0) (set live (+ live (load64 (+ lens (* k 8))))))
+        (set k (+ k 1))
+      )
+      (dst_check (> (+ live len) BLOB_ARENA) "blob put failed although it fits after compaction")
+      (return 0)
+    )
+  )
+  (dst_check (>= r 0) "blob put failed in the index")
+  (return 1)
+)
+
+(fn run_blob_seed (seed)
+  (let st (struct LgIndexState))
+  (memset st 0 (sizeof LgIndexState))
+  (set (arrow st keys) (calloc BLOB_CAP 8))
+  (set (arrow st vals) (calloc BLOB_CAP 8))
+  (set (arrow st aux) (calloc BLOB_CAP 8))
+  (set (arrow st capacity) BLOB_CAP)
+  (set (arrow st mask) (- BLOB_CAP 1))
+  (set (arrow st arena) (calloc 1 BLOB_ARENA))
+  (set (arrow st arena_cap) BLOB_ARENA)
+  (let tmp_arena (calloc 1 BLOB_ARENA))
+  (let data (calloc 1 BLOB_MAX_LEN))
+  (let lens (calloc (+ BLOB_KEYS 1) 8))
+  (let versions (calloc (+ BLOB_KEYS 1) 8))
+  (let k 1)
+  (while (<= k BLOB_KEYS)
+    (store64 (+ lens (* k 8)) -1)
+    (set k (+ k 1))
+  )
+  (let rng (array 8 u8))
+  (rng_init rng (^ seed 0xB10B))
+  (let ops 0)
+  (while (< ops BLOB_OPS)
+    (let key (+ (rng_below rng BLOB_KEYS) 1))
+    (let action (rng_below rng 16))
+    (if (< action 5)
+      (do
+        (let had (>= (load64 (+ lens (* key 8))) 0))
+        (dst_check (== (blobs_hash_delete st key) had) "blob delete result differs from the oracle")
+        (store64 (+ lens (* key 8)) -1)
+      )
+      (if (== action 5)
+        (do
+          (blobs_compact_arena st tmp_arena)
+          (dst_check (== (arrow st arena_len) (verify_blobs st lens versions)) "compacted arena is not exactly the live blobs")
+        )
+        (do
+          (let version (+ (load64 (+ versions (* key 8))) 1))
+          (let len (rng_below rng (+ BLOB_MAX_LEN 1)))
+          (fill_blob data key version len)
+          (if (== (put_blob st tmp_arena lens key data len) 1)
+            (do
+              (store64 (+ lens (* key 8)) len)
+              (store64 (+ versions (* key 8)) version)
+            )
+          )
+        )
+      )
+    )
+    (set ops (+ ops 1))
+  )
+  (verify_blobs st lens versions)
+  (free versions)
+  (free lens)
+  (free data)
+  (free tmp_arena)
+  (free (arrow st arena))
+  (free (arrow st aux))
+  (free (arrow st vals))
+  (free (arrow st keys))
+  (return 0)
+)
+
+; Runs every seeded simulation for one seed; returns the crashes simulated.
+(fn run_seed (seed)
+  (store64 DST_SEED seed)
+  (let crashes (run_dst_seed seed))
+  (run_blob_seed seed)
+  (return crashes)
+)
+
+; Parses a seed (decimal or 0x hex); exits with a usage error on anything else.
+(fn parse_seed (text what)
+  (let end (array 8 u8))
+  (store64 end 0)
+  (let seed (strtoull text end 0))
+  (if (|| (== (load8 text) 0) (!= (load8 (load64 end)) 0))
+    (do
+      (printf "[Strata-Lats DST] bad %s '%s' (want a decimal or 0x hex number)\nusage: strata-lats-dst [SEED]\n" what text 0 0)
+      (exit 2)
+    )
+  )
+  (return seed)
+)
+
+(fn random_seed ()
+  (let buf (array 8 u8))
+  (if (!= (getrandom buf 8 0) 8)
+    (do
+      (printf "[Strata-Lats DST] getrandom failed\n" 0 0 0 0)
+      (exit 2)
+    )
+  )
+  (return (load64 buf))
+)
+
 (fn hex_nibble (c)
   (if (<= c 57) (return (- c 48)))
   (return (- (| c 32) 87))
@@ -285,13 +551,42 @@
   (return 1)
 )
 
-(fn main (argc argv)
+; Seeds: the one from argv[1] or STRATA_DST_SEED (if any), the five fixed ones,
+; then STRATA_DST_EXTRA_SEEDS random ones. Returns the total crashes simulated
+; and stores the number of seeds run at seeds_ptr.
+(fn run_all_seeds (argc argv seeds_ptr)
   (let total_crashes 0)
+  (let seeds 0)
+  (let user_seed_text 0)
+  (if (>= argc 2) (set user_seed_text (load64 (+ argv 8))) (set user_seed_text (getenv "STRATA_DST_SEED")))
+  (if (!= user_seed_text 0)
+    (do
+      (set total_crashes (+ total_crashes (run_seed (parse_seed user_seed_text "seed"))))
+      (set seeds (+ seeds 1))
+    )
+  )
   (let s 1)
   (while (<= s 5)
-    (set total_crashes (+ total_crashes (run_dst_seed (* s 0x9E3779B97F4A7C15))))
+    (set total_crashes (+ total_crashes (run_seed (* s 0x9E3779B97F4A7C15))))
+    (set seeds (+ seeds 1))
     (set s (+ s 1))
   )
+  (let extra_text (getenv "STRATA_DST_EXTRA_SEEDS"))
+  (let extra 0)
+  (if (!= extra_text 0) (set extra (parse_seed extra_text "STRATA_DST_EXTRA_SEEDS")))
+  (let e 0)
+  (while (< e extra)
+    (set total_crashes (+ total_crashes (run_seed (random_seed))))
+    (set seeds (+ seeds 1))
+    (set e (+ e 1))
+  )
+  (store64 seeds_ptr seeds)
+  (return total_crashes)
+)
+
+(fn main (argc argv)
+  (let seeds (array 8 u8))
+  (let total_crashes (run_all_seeds argc argv seeds))
   (let dl (struct DatalogGraph))
   (datalog_init dl)
   (datalog_add_edge dl 1 2)
@@ -333,6 +628,6 @@
   (rbac_add_user rbac "alice" 5 "s3cr3t" 6 RBAC_WRITER)
   (assert (== (rbac_authenticate rbac "alice" 5 "s3cr3t" 6) RBAC_WRITER))
   (assert (== (rbac_authenticate rbac "alice" 5 "wrong" 5) RBAC_NONE))
-  (printf "[Strata-Lats DST Fuzzer] ALL PASS! seeds=5 ops=3000 crashes_recovered=%lld datalog_reach=%lld chacha20=RFC8439-KAT fts=OK rbac=OK\n" total_crashes rcnt 0 0)
+  (printf "[Strata-Lats DST Fuzzer] ALL PASS! seeds=%lld ops/seed=%lld crashes_recovered=%lld datalog_reach=%lld chacha20=RFC8439-KAT fts=OK rbac=OK blobs=OK\n" (load64 seeds) OPS_PER_SEED total_crashes rcnt)
   (return 0)
 )
