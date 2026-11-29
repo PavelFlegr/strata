@@ -1,0 +1,92 @@
+; Embedded library regression tests that need UNIQUE/FOREIGN KEY rules. strata.h has
+; no call to add a rule, so this test is in Lattice and adds them through the engine
+; (as the server's ADD_CONSTRAINT does). Built and run by `make lib-test`.
+
+(import "../src/lib/libstrata.lats")
+
+(global FAILURES 8)
+
+(fn expect_eq (what got want)
+  (if (!= got want)
+    (do
+      (printf "[FAIL] %s: got %lld, expected %lld\n" what got want 0)
+      (store64 FAILURES (+ (load64 FAILURES) 1))
+    )
+  )
+  (return 0)
+)
+
+(fn add_rule (kind db_id col)
+  (pthread_mutex_lock META_MTX)
+  (let rc (add_constraint kind db_id 0 col 0 0))
+  (pthread_mutex_unlock META_MTX)
+  (return rc)
+)
+
+; k1 of key in db_id, or -1 if the row is absent
+(fn row_k1 (db_id key)
+  (let k1 (array 8 u8))
+  (if (!= (strata_get db_id key k1 0 0 0 0) 0) (return -1))
+  (return (load64 k1))
+)
+
+(fn set_row (rows i key k1 k2)
+  (let rp (+ rows (* i 24)))
+  (store64 rp key)
+  (store64 (+ rp 8) k1)
+  (store64 (+ rp 16) k2)
+  (return 0)
+)
+
+; PUT_BATCH in a DB with UNIQUE rules is all-or-nothing and judged on its end state
+(fn test_put_batch_unique (db)
+  (expect_eq "add UNIQUE(k1)" (add_rule RULE_UNIQUE db 1) 0)
+  (expect_eq "put 1" (strata_put db 1 10 0 0 0) 0)
+  (expect_eq "put 2" (strata_put db 2 20 0 0 0) 0)
+  (let rows (array 72 u8))
+  ; Row 3 is fine on its own; row 4 duplicates key 1's k1, so neither may land
+  (set_row rows 0 3 30 0)
+  (set_row rows 1 4 10 0)
+  (expect_eq "batch with a duplicate" (strata_put_batch db rows 2) 409)
+  (expect_eq "row 3 after the failed batch" (row_k1 db 3) -1)
+  ; Swapping two unique values is valid once the whole batch is applied
+  (set_row rows 0 1 20 0)
+  (set_row rows 1 2 10 0)
+  (expect_eq "batch swapping unique values" (strata_put_batch db rows 2) 0)
+  (expect_eq "row 1 after the swap" (row_k1 db 1) 20)
+  (expect_eq "row 2 after the swap" (row_k1 db 2) 10)
+  (return 0)
+)
+
+; A row other rows reference through a FOREIGN KEY can't be given a TTL
+(fn test_ttl_on_referenced_row (db)
+  (expect_eq "add FK(k1)" (add_rule RULE_FK db 1) 0)
+  (expect_eq "put parent" (strata_put db 5 0 0 0 0) 0)
+  (expect_eq "put child" (strata_put db 6 5 0 0 0) 0)
+  (expect_eq "TTL on the referenced parent" (strata_set_ttl db 5 60000) 409)
+  (expect_eq "TTL on the unreferenced child" (strata_set_ttl db 6 60000) 0)
+  (return 0)
+)
+
+(fn main ()
+  (let path "/tmp/strata_embed_rules_test.img")
+  (system "rm -f /tmp/strata_embed_rules_test.img*")
+  (if (!= (strata_open path 0) 0)
+    (do
+      (printf "[FAIL] strata_open\n")
+      (exit 1)
+    )
+  )
+  (test_put_batch_unique (strata_create_db "uniq"))
+  (test_ttl_on_referenced_row (strata_create_db "fk"))
+  (strata_close)
+  (system "rm -f /tmp/strata_embed_rules_test.img*")
+  (if (!= (load64 FAILURES) 0)
+    (do
+      (printf "[FAIL] embedded rules tests: %lld failure(s)\n" (load64 FAILURES))
+      (exit 1)
+    )
+  )
+  (printf "[PASS] Embedded library rules tests (UNIQUE/FK)\n")
+  (return 0)
+)

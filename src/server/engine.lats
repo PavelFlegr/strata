@@ -335,6 +335,8 @@
 (global SRV_TTL_COMPACT_AT 8)
 ; Holds the exclusive flock on <data>.lock for the life of the process
 (global SRV_LOCK_FD 8)
+; 1 while SRV_LOCK_FD holds it (any fd number, 0 included, can be the lock fd)
+(global SRV_LOCK_HELD 8)
 
 ; State one connection carries from request to request, moved whole when the
 ; connection changes threads
@@ -499,12 +501,30 @@
 ; left open by raft_reexec: the lock is held until the exec itself, and the new image
 ; takes it again.
 (fn lock_data_dir (data_path)
+  (let rc (try_lock_data_dir data_path))
+  (if (== rc -1) (fatal_exit "cannot open the data directory lock file"))
+  (if (== rc -2) (fatal_exit "data directory is locked: another server is using it"))
+  (return 0)
+)
+
+; lock_data_dir without exiting, for the embedded library, which must report a missing
+; or locked directory to its caller. A no-op if this process already holds the lock
+; (the library takes it before strata_engine_init does). Returns 0, -1 if the lock
+; file can't be opened (missing directory, permissions) or -2 if it is locked.
+(fn try_lock_data_dir (data_path)
+  (if (!= (load64 SRV_LOCK_HELD) 0) (return 0))
   (let path (array 512 u8))
   (snprintf path 512 "%s.lock" data_path 0 0)
   (let fd (open path O_RDWR_CREAT_CLOEXEC FILE_MODE))
-  (if (< fd 0) (fatal_exit "cannot open the data directory lock file"))
-  (if (!= (flock fd LOCK_EX_NB) 0) (fatal_exit "data directory is locked: another server is using it"))
+  (if (< fd 0) (return -1))
+  (if (!= (flock fd LOCK_EX_NB) 0)
+    (do
+      (close fd)
+      (return -2)
+    )
+  )
   (store64 SRV_LOCK_FD fd)
+  (store64 SRV_LOCK_HELD 1)
   (return 0)
 )
 
@@ -3521,6 +3541,158 @@
   (return 0)
 )
 
+; PUT_BATCH of cnt rows (24 bytes each: big-endian raw key, k1, k2, as on the
+; wire) into db_id; scratch has room for cnt rows (their shard-sorted, scoped copy).
+; All-or-nothing: rules are judged on the batch's end state and the rows go through
+; one .txlog intent record (see below). Shared by the server's OP_PUT_BATCH and the
+; embedded library. Caller holds no lock. Returns 0 or a wire error code.
+(fn put_batch_apply (db_id rows_be cnt scratch)
+  (let bcnts (array 16 i64))
+  (let s 0)
+  (while (< s NUM_SHARDS)
+    (set (idx bcnts s) 0)
+    (set s (+ s 1))
+  )
+  (let i 0)
+  (while (< i cnt)
+    (let p (+ rows_be (* i 24)))
+    (let raw_k (bswap64 (load64 (+ p 0))))
+    (if (== (key_valid_for_db db_id raw_k) 0) (return 400))
+    (if (< (bswap64 (load64 (+ p 8))) 0) (return 409))
+    (let sid (& (load8 (+ p 7)) SHARD_MASK))
+    (set (idx bcnts sid) (+ (idx bcnts sid) 1))
+    (set i (+ i 1))
+  )
+  (let boffs (array 16 i64))
+  (let bcur (array 16 i64))
+  (let run 0)
+  (set s 0)
+  (while (< s NUM_SHARDS)
+    (set (idx boffs s) run)
+    (set (idx bcur s) run)
+    (set run (+ run (* (idx bcnts s) 24)))
+    (set s (+ s 1))
+  )
+  (set i 0)
+  (while (< i cnt)
+    (let p (+ rows_be (* i 24)))
+    (let sid (& (load8 (+ p 7)) SHARD_MASK))
+    (let dst (+ scratch (idx bcur sid)))
+    (if (== db_id 0)
+      (store64 (+ dst 0) (load64 (+ p 0)))
+      (do
+        (let sk (scope_key db_id (bswap64 (load64 (+ p 0)))))
+        (store64 (+ dst 0) (bswap64 sk))
+      )
+    )
+    (store64 (+ dst 8) (load64 (+ p 8)))
+    (store64 (+ dst 16) (load64 (+ p 16)))
+    (set (idx bcur sid) (+ (idx bcur sid) 24))
+    (set i (+ i 1))
+  )
+  ; All-or-nothing, like TX_COMMIT: under META_MTX (the .txlog slot is shared
+  ; with TX_COMMIT/TX_BATCH), lock every touched shard in ascending order and
+  ; reserve WAL room and table capacity for the whole batch, then make the rows
+  ; durable as an intent record before applying any of them. The shards stay
+  ; locked until every shard WAL is durable and the record is retired, so a
+  ; crash in between replays the whole batch at startup (recover_txlog) instead
+  ; of leaving it torn across shards or cut short inside one shard's WAL.
+  (pthread_mutex_lock META_MTX)
+  ; The shards to lock: those written, or all if UNIQUE/FK rules must be checked
+  (let locked (array 16 i64))
+  (set s 0)
+  (while (< s NUM_SHARDS)
+    (set (idx locked s) (idx bcnts s))
+    (set s (+ s 1))
+  )
+  (if (db_has_relational_rules db_id) (mark_all_shards locked))
+  (if (== (put_batch_lock_shards scratch cnt locked) 0)
+    (do
+      (pthread_mutex_unlock META_MTX)
+      (return 500)
+    )
+  )
+  (let rule_err (put_batch_check_rules rows_be cnt db_id))
+  (if (!= rule_err 0)
+    (do
+      (unlock_shards locked)
+      (pthread_mutex_unlock META_MTX)
+      (return rule_err)
+    )
+  )
+  (let ok 1)
+  (set s 0)
+  (while (&& (!= ok 0) (< s NUM_SHARDS))
+    (if (&& (> (idx bcnts s) 0) (== (shard_prepare_locked s (idx bcnts s) (idx bcnts s)) 0)) (set ok 0))
+    (set s (+ s 1))
+  )
+  (if (!= ok 0)
+    (do
+      ; Intent rows are the scratch rows (big-endian) in host order
+      (let rows (calloc cnt 24))
+      (if (== rows 0)
+        (set ok 0)
+        (do
+          (let w 0)
+          (while (< w (* cnt 3))
+            (store64 (+ rows (* w 8)) (bswap64 (load64 (+ scratch (* w 8)))))
+            (set w (+ w 1))
+          )
+          (if (== (txlog_write rows cnt) 0) (set ok 0))
+          (free rows)
+        )
+      )
+    )
+  )
+  (if (== ok 0)
+    (do
+      (unlock_shards locked)
+      (pthread_mutex_unlock META_MTX)
+      (return 500)
+    )
+  )
+  ; Rewritten keys lose their TTL. Cleared before the rows change so no reader
+  ; sees a new row under its old TTL. Standalone records suffice: from here on a
+  ; crash replays the intent record, TTL clears included.
+  (if (> (arrow TTL_IDX len) 0)
+    (do
+      (pthread_rwlock_wrlock META_RWLOCK)
+      (set i 0)
+      (while (< i cnt)
+        (let tk (bswap64 (load64 (+ scratch (* i 24)))))
+        (if (> (ttl_hash_delete TTL_IDX tk) 0)
+          (if (== (persist_ttl_record tk 0 0 0 0 META_STANDALONE) 0) (fatal_exit "TTL log write failed"))
+        )
+        (set i (+ i 1))
+      )
+      (pthread_rwlock_unlock META_RWLOCK)
+    )
+  )
+  (shards_begin_write bcnts)
+  (set s 0)
+  (while (< s NUM_SHARDS)
+    (let bc (idx bcnts s))
+    (if (> bc 0)
+      (shard_upsert_rows_be (arrow (idx (arrow SHARDS_T slots) s) idx) (+ scratch (idx boffs s)) bc)
+    )
+    (set s (+ s 1))
+  )
+  (shards_end_write bcnts)
+  ; Flushing a WAL syncs the TTL log first (meta_sync in shard_commit_wal)
+  (set s 0)
+  (while (< s NUM_SHARDS)
+    (if (> (idx bcnts s) 0)
+      (shard_commit_wal s (arrow (arrow (idx (arrow SHARDS_T slots) s) idx) wal_len))
+    )
+    (set s (+ s 1))
+  )
+  (if (== (txlog_clear) 0) (fatal_exit "cannot retire .txlog intent record; restart to replay it"))
+  (unlock_shards locked)
+  (pthread_mutex_unlock META_MTX)
+  (flush_subscribers)
+  (return 0)
+)
+
 ; --- OP_ENCRYPTED --------------------------------------------------------------
 ; Payload: [nonce 12][ciphertext][tag 32], the same in both directions. The
 ; ciphertext is a whole wire frame. Key, nonce layout and tag are in README.
@@ -3756,155 +3928,9 @@
       (if (|| (<= cnt 0) (> cnt PUT_BATCH_MAX_ROWS) (> (+ 8 (* cnt 24)) plen))
         (return (wire_build_err rep req_id 3))
       )
-      (let bcnts (array 16 i64))
-      (let s 0)
-      (while (< s NUM_SHARDS)
-        (set (idx bcnts s) 0)
-        (set s (+ s 1))
-      )
-      (let i 0)
-      (while (< i cnt)
-        (let p (+ payload 8 (* i 24)))
-        (let raw_k (bswap64 (load64 (+ p 0))))
-        (if (== (key_valid_for_db db_id raw_k) 0)
-          (return (wire_build_err rep req_id 400))
-        )
-        (let pv1 (bswap64 (load64 (+ p 8))))
-        (if (< pv1 0)
-          (return (wire_build_err rep req_id 409))
-        )
-        (let sid (& (load8 (+ p 7)) SHARD_MASK))
-        (set (idx bcnts sid) (+ (idx bcnts sid) 1))
-        (set i (+ i 1))
-      )
-      (let boffs (array 16 i64))
-      (let bcur (array 16 i64))
-      (let run 0)
-      (set s 0)
-      (while (< s NUM_SHARDS)
-        (set (idx boffs s) run)
-        (set (idx bcur s) run)
-        (set run (+ run (* (idx bcnts s) 24)))
-        (set s (+ s 1))
-      )
-      (let scratch (+ rep 64))
-      (set i 0)
-      (while (< i cnt)
-        (let p (+ payload 8 (* i 24)))
-        (let sid (& (load8 (+ p 7)) SHARD_MASK))
-        (let dst (+ scratch (idx bcur sid)))
-        (if (== db_id 0)
-          (store64 (+ dst 0) (load64 (+ p 0)))
-          (do
-            (let sk (scope_key db_id (bswap64 (load64 (+ p 0)))))
-            (store64 (+ dst 0) (bswap64 sk))
-          )
-        )
-        (store64 (+ dst 8) (load64 (+ p 8)))
-        (store64 (+ dst 16) (load64 (+ p 16)))
-        (set (idx bcur sid) (+ (idx bcur sid) 24))
-        (set i (+ i 1))
-      )
-      ; All-or-nothing, like TX_COMMIT: under META_MTX (the .txlog slot is shared
-      ; with TX_COMMIT/TX_BATCH), lock every touched shard in ascending order and
-      ; reserve WAL room and table capacity for the whole batch, then make the rows
-      ; durable as an intent record before applying any of them. The shards stay
-      ; locked until every shard WAL is durable and the record is retired, so a
-      ; crash in between replays the whole batch at startup (recover_txlog) instead
-      ; of leaving it torn across shards or cut short inside one shard's WAL.
-      (pthread_mutex_lock META_MTX)
-      ; The shards to lock: those written, or all if UNIQUE/FK rules must be checked
-      (let locked (array 16 i64))
-      (set s 0)
-      (while (< s NUM_SHARDS)
-        (set (idx locked s) (idx bcnts s))
-        (set s (+ s 1))
-      )
-      (if (db_has_relational_rules db_id) (mark_all_shards locked))
-      (if (== (put_batch_lock_shards scratch cnt locked) 0)
-        (do
-          (pthread_mutex_unlock META_MTX)
-          (return (wire_build_err rep req_id 500))
-        )
-      )
-      (let rule_err (put_batch_check_rules (+ payload 8) cnt db_id))
-      (if (!= rule_err 0)
-        (do
-          (unlock_shards locked)
-          (pthread_mutex_unlock META_MTX)
-          (return (wire_build_err rep req_id rule_err))
-        )
-      )
-      (let ok 1)
-      (set s 0)
-      (while (&& (!= ok 0) (< s NUM_SHARDS))
-        (if (&& (> (idx bcnts s) 0) (== (shard_prepare_locked s (idx bcnts s) (idx bcnts s)) 0)) (set ok 0))
-        (set s (+ s 1))
-      )
-      (if (!= ok 0)
-        (do
-          ; Intent rows are the scratch rows (big-endian) in host order
-          (let rows (calloc cnt 24))
-          (if (== rows 0)
-            (set ok 0)
-            (do
-              (let w 0)
-              (while (< w (* cnt 3))
-                (store64 (+ rows (* w 8)) (bswap64 (load64 (+ scratch (* w 8)))))
-                (set w (+ w 1))
-              )
-              (if (== (txlog_write rows cnt) 0) (set ok 0))
-              (free rows)
-            )
-          )
-        )
-      )
-      (if (== ok 0)
-        (do
-          (unlock_shards locked)
-          (pthread_mutex_unlock META_MTX)
-          (return (wire_build_err rep req_id 500))
-        )
-      )
-      ; Rewritten keys lose their TTL. Cleared before the rows change so no reader
-      ; sees a new row under its old TTL. Standalone records suffice: from here on a
-      ; crash replays the intent record, TTL clears included.
-      (if (> (arrow TTL_IDX len) 0)
-        (do
-          (pthread_rwlock_wrlock META_RWLOCK)
-          (set i 0)
-          (while (< i cnt)
-            (let tk (bswap64 (load64 (+ scratch (* i 24)))))
-            (if (> (ttl_hash_delete TTL_IDX tk) 0)
-              (if (== (persist_ttl_record tk 0 0 0 0 META_STANDALONE) 0) (fatal_exit "TTL log write failed"))
-            )
-            (set i (+ i 1))
-          )
-          (pthread_rwlock_unlock META_RWLOCK)
-        )
-      )
-      (shards_begin_write bcnts)
-      (set s 0)
-      (while (< s NUM_SHARDS)
-        (let bc (idx bcnts s))
-        (if (> bc 0)
-          (shard_upsert_rows_be (arrow (idx (arrow SHARDS_T slots) s) idx) (+ scratch (idx boffs s)) bc)
-        )
-        (set s (+ s 1))
-      )
-      (shards_end_write bcnts)
-      ; Flushing a WAL syncs the TTL log first (meta_sync in shard_commit_wal)
-      (set s 0)
-      (while (< s NUM_SHARDS)
-        (if (> (idx bcnts s) 0)
-          (shard_commit_wal s (arrow (arrow (idx (arrow SHARDS_T slots) s) idx) wal_len))
-        )
-        (set s (+ s 1))
-      )
-      (if (== (txlog_clear) 0) (fatal_exit "cannot retire .txlog intent record; restart to replay it"))
-      (unlock_shards locked)
-      (pthread_mutex_unlock META_MTX)
-      (flush_subscribers)
+      ; rep has room past the reply header for the shard-sorted copy of the rows
+      (let brc (put_batch_apply db_id (+ payload 8) cnt (+ rep 64)))
+      (if (!= brc 0) (return (wire_build_err rep req_id brc)))
       (return (wire_build_ok rep req_id (load64 SRV_EPOCH) (total_post_count) cnt cnt))
     )
   )
@@ -4134,6 +4160,124 @@
   (return (+ wpos 1))
 )
 
+; SET_TTL: gives the row raw_k of db_id a TTL of ttl_ms from now, or clears its TTL
+; if ttl_ms <= 0. Shared by the server's OP_SET_TTL and the embedded library. Caller
+; holds META_MTX. Returns 0, 404 (no live row), 409 (FK-referenced row can't get a
+; TTL), 500 (log write failed, nothing changed) or 503.
+(fn set_key_ttl (db_id raw_k ttl_ms)
+  (let key (scope_key db_id raw_k))
+  ; The shard rdlock keeps the row from being deleted (which clears its TTL)
+  ; between the existence check and the TTL change, so no TTL outlives its row.
+  ; Lock order: META_MTX (held) -> shard -> META_RWLOCK.
+  (let sid (shard_for_key key))
+  (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) sid))
+  ; Under foreign keys, a referenced row can't be given a TTL; finding out reads
+  ; every shard
+  (let ttl_locked (array 16 i64))
+  (let ts 0)
+  (while (< ts NUM_SHARDS)
+    (set (idx ttl_locked ts) 0)
+    (set ts (+ ts 1))
+  )
+  (set (idx ttl_locked sid) 1)
+  (let check_refs (&& (> ttl_ms 0) (db_has_relational_rules db_id)))
+  (if check_refs (mark_all_shards ttl_locked))
+  (set ts 0)
+  (while (< ts NUM_SHARDS)
+    (if (!= (idx ttl_locked ts) 0) (pthread_rwlock_rdlock (arrow (idx (arrow SHARDS_T slots) ts) rwlock)))
+    (set ts (+ ts 1))
+  )
+  (let referenced 0)
+  (if check_refs (set referenced (row_is_referenced db_id raw_k)))
+  ; Covers the write that made the row this TTL is set on
+  (let row_wal_len (arrow (arrow sh idx) wal_len))
+  (pthread_rwlock_wrlock META_RWLOCK)
+  (let now (op_clock_ms))
+  (let prev_exp (ttl_hash_lookup TTL_IDX key))
+  (let ttl_err 0)
+  ; A key whose TTL already passed is absent, as on every read path
+  (if (|| (== (posts_hash_lookup (arrow sh idx) key) -1) (&& (> prev_exp 0) (>= now prev_exp)))
+    (set ttl_err 404)
+    (if (!= referenced 0)
+      ; -1: out of memory while looking for references
+      (if (< referenced 0) (set ttl_err 503) (set ttl_err 409))
+      (if (<= ttl_ms 0)
+        ; Log first: the in-memory delete can't fail, so memory and disk stay equal
+        (if (== (persist_ttl_record key 0 0 0 0 META_STANDALONE) 0)
+          (set ttl_err 500)
+          (ttl_hash_delete TTL_IDX key)
+        )
+        (do
+          (let exp (+ now ttl_ms))
+          (if (< exp now) (set exp 0x7FFFFFFFFFFFFFFF))
+          ; Memory first (it can run out of room), then log; if the log write
+          ; fails, restore the previous in-memory TTL so the 500 changes nothing.
+          (if (|| (== (ttl_make_room key) 0) (< (ttl_hash_upsert TTL_IDX key exp 0) 0))
+            (set ttl_err 503)
+            (if (== (persist_ttl_record key exp 0 0 0 META_STANDALONE) 0)
+              (do
+                (set ttl_err 500)
+                (if (> prev_exp 0)
+                  (ttl_hash_upsert TTL_IDX key prev_exp 0)
+                  (ttl_hash_delete TTL_IDX key)
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  )
+  (pthread_rwlock_unlock META_RWLOCK)
+  (unlock_shards ttl_locked)
+  (if (!= ttl_err 0) (return ttl_err))
+  (meta_sync)
+  ; A MUTATE unlocks the shard before its WAL flush. Without this the TTL could
+  ; be acked, then lost with the row it was set on.
+  (shard_commit_wal sid row_wal_len)
+  (return 0)
+)
+
+; TX_READ of scoped key by TX tid into row (k0/k1/k2): the TX's own write if it has
+; one, else the live row, whose image is recorded for validation at commit. Shared by
+; the server's OP_TX_READ and the embedded library. Caller holds META_MTX. Returns 0,
+; 404 (no live row), 409 (conflict / read not repeatable) or 500.
+(fn tx_read_key (tid key (row Row))
+  (let mrc (mvcc_read SRV_MVCC tid key row))
+  (if (< mrc 0) (return 409))
+  (if (== mrc 0)
+    (do
+      ; Not written by this TX: read the live shard and remember what was seen,
+      ; so TX_COMMIT can reject the TX if a plain write changed it meanwhile.
+      ; An expired key is deleted first (as GET does), so the "absent" image
+      ; recorded below matches the shard and doesn't fail validation at commit.
+      (if (key_ttl_expired key (now_ms))
+        (do
+          (let exp_rc (expire_key key))
+          (if (== exp_rc 500) (return 500))
+        )
+      )
+      (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) (shard_for_key key)))
+      (pthread_rwlock_rdlock (arrow sh rwlock))
+      (let sk1 (posts_hash_lookup (arrow sh idx) key))
+      (let sk2 0)
+      (if (!= sk1 -1) (set sk2 (posts_hash_lookup_aux (arrow sh idx) key)))
+      (let present (row_live_locked key sh (now_ms)))
+      (let ver (load64 (row_version_slot key)))
+      (pthread_rwlock_unlock (arrow sh rwlock))
+      ; A re-read that no longer matches the first one would not be repeatable
+      (if (== (mvcc_set_read_image SRV_MVCC tid key present ver) 0)
+        (return 409)
+      )
+      (if (== present 0) (return 404))
+      (set (arrow row k0) key)
+      (set (arrow row k1) sk1)
+      (set (arrow row k2) sk2)
+    )
+  )
+  (return 0)
+)
+
 (fn handle_meta_wire (op req_id payload plen rep (conn_session ConnSession) conn_authed conn_db)
   (let secret (load64 SRV_AUTH_SECRET))
   (let db_id (load64 conn_db))
@@ -4258,77 +4402,9 @@
       (if (< plen 20) (return (wire_build_err rep req_id 3)))
       (let raw_k (wire_read_i64 payload 4))
       (if (== (key_valid_for_db db_id raw_k) 0) (return (wire_build_err rep req_id 400)))
-      (let key (scope_key db_id raw_k))
       (let ttl_ms (wire_read_i64 payload 12))
-      ; The shard rdlock keeps the row from being deleted (which clears its TTL)
-      ; between the existence check and the TTL change, so no TTL outlives its row.
-      ; Lock order: META_MTX (held) -> shard -> META_RWLOCK.
-      (let sid (shard_for_key key))
-      (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) sid))
-      ; Under foreign keys, a referenced row can't be given a TTL; finding out reads
-      ; every shard
-      (let ttl_locked (array 16 i64))
-      (let ts 0)
-      (while (< ts NUM_SHARDS)
-        (set (idx ttl_locked ts) 0)
-        (set ts (+ ts 1))
-      )
-      (set (idx ttl_locked sid) 1)
-      (let check_refs (&& (> ttl_ms 0) (db_has_relational_rules db_id)))
-      (if check_refs (mark_all_shards ttl_locked))
-      (set ts 0)
-      (while (< ts NUM_SHARDS)
-        (if (!= (idx ttl_locked ts) 0) (pthread_rwlock_rdlock (arrow (idx (arrow SHARDS_T slots) ts) rwlock)))
-        (set ts (+ ts 1))
-      )
-      (let referenced 0)
-      (if check_refs (set referenced (row_is_referenced db_id raw_k)))
-      ; Covers the write that made the row this TTL is set on
-      (let row_wal_len (arrow (arrow sh idx) wal_len))
-      (pthread_rwlock_wrlock META_RWLOCK)
-      (let now (op_clock_ms))
-      (let prev_exp (ttl_hash_lookup TTL_IDX key))
-      (let ttl_err 0)
-      ; A key whose TTL already passed is absent, as on every read path
-      (if (|| (== (posts_hash_lookup (arrow sh idx) key) -1) (&& (> prev_exp 0) (>= now prev_exp)))
-        (set ttl_err 404)
-        (if (!= referenced 0)
-          ; -1: out of memory while looking for references
-          (if (< referenced 0) (set ttl_err 503) (set ttl_err 409))
-          (if (<= ttl_ms 0)
-            ; Log first: the in-memory delete can't fail, so memory and disk stay equal
-            (if (== (persist_ttl_record key 0 0 0 0 META_STANDALONE) 0)
-              (set ttl_err 500)
-              (ttl_hash_delete TTL_IDX key)
-            )
-            (do
-              (let exp (+ now ttl_ms))
-              (if (< exp now) (set exp 0x7FFFFFFFFFFFFFFF))
-              ; Memory first (it can run out of room), then log; if the log write
-              ; fails, restore the previous in-memory TTL so the 500 changes nothing.
-              (if (|| (== (ttl_make_room key) 0) (< (ttl_hash_upsert TTL_IDX key exp 0) 0))
-                (set ttl_err 503)
-                (if (== (persist_ttl_record key exp 0 0 0 META_STANDALONE) 0)
-                  (do
-                    (set ttl_err 500)
-                    (if (> prev_exp 0)
-                      (ttl_hash_upsert TTL_IDX key prev_exp 0)
-                      (ttl_hash_delete TTL_IDX key)
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-      (pthread_rwlock_unlock META_RWLOCK)
-      (unlock_shards ttl_locked)
+      (let ttl_err (set_key_ttl db_id raw_k ttl_ms))
       (if (!= ttl_err 0) (return (wire_build_err rep req_id ttl_err)))
-      (meta_sync)
-      ; A MUTATE unlocks the shard before its WAL flush. Without this the TTL could
-      ; be acked, then lost with the row it was set on.
-      (shard_commit_wal sid row_wal_len)
       (return (wire_build_ok rep req_id (load64 SRV_EPOCH) 0 0 ttl_ms))
     )
   )
@@ -4797,38 +4873,8 @@
       (if (== (key_valid_for_db db_id raw_k) 0) (return (wire_build_err rep req_id 400)))
       (let key (scope_key db_id raw_k))
       (let row (struct Row))
-      (let mrc (mvcc_read SRV_MVCC tid key row))
-      (if (< mrc 0) (return (wire_build_err rep req_id 409)))
-      (if (== mrc 0)
-        (do
-          ; Not written by this TX: read the live shard and remember what was seen,
-          ; so TX_COMMIT can reject the TX if a plain write changed it meanwhile.
-          ; An expired key is deleted first (as GET does), so the "absent" image
-          ; recorded below matches the shard and doesn't fail validation at commit.
-          (if (key_ttl_expired key (now_ms))
-            (do
-              (let exp_rc (expire_key key))
-              (if (== exp_rc 500) (return (wire_build_err rep req_id 500)))
-            )
-          )
-          (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) (shard_for_key key)))
-          (pthread_rwlock_rdlock (arrow sh rwlock))
-          (let sk1 (posts_hash_lookup (arrow sh idx) key))
-          (let sk2 0)
-          (if (!= sk1 -1) (set sk2 (posts_hash_lookup_aux (arrow sh idx) key)))
-          (let present (row_live_locked key sh (now_ms)))
-          (let ver (load64 (row_version_slot key)))
-          (pthread_rwlock_unlock (arrow sh rwlock))
-          ; A re-read that no longer matches the first one would not be repeatable
-          (if (== (mvcc_set_read_image SRV_MVCC tid key present ver) 0)
-            (return (wire_build_err rep req_id 409))
-          )
-          (if (== present 0) (return (wire_build_err rep req_id 404)))
-          (set (arrow row k0) key)
-          (set (arrow row k1) sk1)
-          (set (arrow row k2) sk2)
-        )
-      )
+      (let read_err (tx_read_key tid key row))
+      (if (!= read_err 0) (return (wire_build_err rep req_id read_err)))
       (wire_write_header rep OP_ROW_DATA req_id 26)
       (wire_put_i64 rep 12 raw_k)
       (wire_put_i64 rep 20 (arrow row k1))
@@ -6579,6 +6625,7 @@
   (if (>= (load64 SRV_SEQ_FD) 0) (do (close (load64 SRV_SEQ_FD)) (store64 SRV_SEQ_FD -1)))
   (if (>= (load64 SRV_PITR_FD) 0) (do (close (load64 SRV_PITR_FD)) (store64 SRV_PITR_FD -1)))
   (if (>= (load64 SRV_LOCK_FD) 0) (do (close (load64 SRV_LOCK_FD)) (store64 SRV_LOCK_FD -1)))
+  (store64 SRV_LOCK_HELD 0)
   (if (!= (arrow BLOBS_IDX keys) 0) (do (free (arrow BLOBS_IDX keys)) (set (arrow BLOBS_IDX keys) 0)))
   (if (!= (arrow BLOBS_IDX vals) 0) (do (free (arrow BLOBS_IDX vals)) (set (arrow BLOBS_IDX vals) 0)))
   (if (!= (arrow BLOBS_IDX aux) 0) (do (free (arrow BLOBS_IDX aux)) (set (arrow BLOBS_IDX aux) 0)))
