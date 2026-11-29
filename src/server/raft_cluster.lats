@@ -2325,9 +2325,8 @@
 
 ; Refused in cluster mode (see README). Interactive transactions keep their snapshot,
 ; read set and SSI state in the leader's memory only, so a commit can't be replayed
-; identically elsewhere. Views and CHECK constraints are not persisted: a restarted
-; node, or one that loaded a snapshot, would lack them, and a missing constraint
-; would make it accept writes the others refuse.
+; identically elsewhere. Views aren't persisted, and constraint rules are kept outside
+; the log and snapshots: a node without a rule would accept writes the others refuse.
 (fn raft_op_unsupported (op)
   (return (|| (== op OP_TX_BEGIN) (== op OP_TX_READ) (== op OP_TX_WRITE) (== op OP_TX_COMMIT)
               (== op OP_TX_ABORT) (== op OP_ADD_CONSTRAINT) (== op OP_DEFINE_VIEW) (== op OP_DROP_VIEW)))

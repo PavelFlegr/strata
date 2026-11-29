@@ -381,18 +381,16 @@
   (return found)
 )
 
-; Checks whether any row with a different PK holds `val` in `slot_idx` (for O(log N) UNIQUE check).
-(fn auto_index_has_other_pk ((m AutoIndexManager) slot_idx val skip_pk)
+; Stores at out_pk the nth (0-based) primary key holding `val` in `slot_idx`.
+; Returns 0 when fewer rows hold it.
+(fn auto_index_holder ((m AutoIndexManager) slot_idx val nth out_pk)
   (let s (struct AutoIndexSlot) (idx (arrow m slots) slot_idx))
   (if (== (arrow s active) 0) (return 0))
   (let entries (arrow s entries))
-  (let len (arrow s len))
-  (let pos (sec_lower_bound entries len val AUTO_I64_MIN))
-  (while (< pos len)
-    (let e (+ entries (* pos SEC_ENTRY_SIZE)))
-    (if (!= (load64 e) val) (break))
-    (if (!= (load64 (+ e 8)) skip_pk) (return 1))
-    (set pos (+ pos 1))
-  )
-  (return 0)
+  (let pos (+ (sec_lower_bound entries (arrow s len) val AUTO_I64_MIN) nth))
+  (if (>= pos (arrow s len)) (return 0))
+  (let e (+ entries (* pos SEC_ENTRY_SIZE)))
+  (if (!= (load64 e) val) (return 0))
+  (store64 out_pk (load64 (+ e 8)))
+  (return 1)
 )
