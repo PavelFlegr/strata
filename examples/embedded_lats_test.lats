@@ -1,0 +1,62 @@
+; Pure Lattice (.lats) embedded library test — no C, no sockets, no server.
+; Compile & run:
+;   ../lattice/lattice compile examples/embedded_lats_test.lats -o build/embedded_lats_test
+;   ./build/embedded_lats_test
+
+(import "../src/lib/libstrata.lats")
+
+(fn fail (msg)
+  (printf "[FAIL] %s\n" msg)
+  (exit 1)
+)
+
+(fn main ()
+  (let path "/tmp/strata_embed_lats_test.img")
+  (system "rm -f /tmp/strata_embed_lats_test.img*")
+
+  (if (!= (strata_open path 0) 0) (fail "strata_open"))
+
+  (let db (strata_create_db "app"))
+  (if (<= db 0) (fail "strata_create_db"))
+
+  (let msg "pure lattice embedded strata")
+  (if (!= (strata_put db 42 10 20 msg 28) 0) (fail "strata_put"))
+  (if (!= (strata_patch_add db 42 2 5) 0) (fail "strata_patch_add"))
+
+  (let k1 (array 8 u8))
+  (let k2 (array 8 u8))
+  (let blen (array 8 u8))
+  (let buf (array 64 u8))
+  (memset buf 0 64)
+
+  (if (!= (strata_get db 42 k1 k2 buf 63 blen) 0) (fail "strata_get"))
+  (if (|| (!= (load64 k1) 10) (!= (load64 k2) 25) (!= (load64 blen) 28))
+    (fail "row values mismatch")
+  )
+  (if (!= (memcmp buf msg 28) 0) (fail "blob mismatch"))
+
+  ; Multi-word FTS
+  (let hits (array 64 u8))
+  (let nhits (strata_fts_search db "lattice embedded" 16 hits 8))
+  (if (|| (!= nhits 1) (!= (load64 hits) 42)) (fail "fts mismatch"))
+
+  ; SSI MVCC transaction
+  (let tx (strata_tx_begin))
+  (if (<= tx 0) (fail "tx_begin"))
+  (if (!= (strata_tx_write tx 0 7 111 222) 0) (fail "tx_write"))
+  (if (!= (strata_tx_commit tx) 0) (fail "tx_commit"))
+
+  ; Checkpoint, close, reopen
+  (if (!= (strata_checkpoint) 0) (fail "checkpoint"))
+  (if (!= (strata_close) 0) (fail "close"))
+
+  (if (!= (strata_open path 0) 0) (fail "reopen"))
+  (if (!= (strata_use_db "app") db) (fail "use_db after reopen"))
+  (if (!= (strata_get 0 7 k1 k2 0 0 0) 0) (fail "get tx row after reopen"))
+  (if (|| (!= (load64 k1) 111) (!= (load64 k2) 222)) (fail "tx row values"))
+
+  (strata_close)
+  (system "rm -f /tmp/strata_embed_lats_test.img*")
+  (printf "[PASS] Embedded pure Lattice (.lats) library mode\n")
+  (return 0)
+)

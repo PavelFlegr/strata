@@ -97,8 +97,46 @@ make LATTICE=../lattice/lattice
 # Or build just the server
 make lats-server LATTICE=../lattice/lattice
 
+# Or build the embedded SQLite-style static library (build/libstrata.a + include/strata.h)
+make lib lib-test LATTICE=../lattice/lattice
+
 # Benchmark binaries: pipelined GET client and storage microbenchmarks
 make bench-client microbench LATTICE=../lattice/lattice
+```
+
+## Embedded Library Mode (`libstrata.a`)
+
+Strata can be embedded directly in-process (like SQLite) with zero sockets or network serialization, sharing the exact same 16-shard engine and on-disk format as `strata-lats-server`:
+
+```bash
+make lib          # builds build/libstrata.a (header: include/strata.h)
+make lib-test     # builds and runs examples/embedded_c_test.c (~25 Mops/s single-threaded GET)
+```
+
+```c
+#include "strata.h"
+
+strata_open("/var/lib/app/data.img", /*sync_io=*/1);
+int64_t db = strata_create_db("notes");
+strata_put(db, 1, 100, 200, "hello embedded strata", 21);
+
+int64_t k1, k2, blen;
+char buf[64];
+strata_get(db, 1, &k1, &k2, buf, sizeof(buf), &blen);
+strata_close();
+```
+
+Link your C/C++/FFI binary with `build/libstrata.a -lpthread`. Full C API (multi-DB, `strata_patch_add`, `strata_set_ttl`, `strata_fts_search`, SSI MVCC `strata_tx_*`, `strata_checkpoint`) is declared in [`include/strata.h`](include/strata.h).
+
+From **Lattice (`.lats`)**, you don't even need `libstrata.a` — just import [`src/lib/libstrata.lats`](src/lib/libstrata.lats) directly (see [`examples/embedded_lats_test.lats`](examples/embedded_lats_test.lats)):
+
+```lisp
+(import "../strata-lattice/src/lib/libstrata.lats")
+
+(strata_open "/var/lib/app/data.img" 1)
+(let db (strata_create_db "notes"))
+(strata_put db 1 100 200 "hello from lattice" 18)
+(strata_close)
 ```
 
 ## Testing

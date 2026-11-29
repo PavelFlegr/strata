@@ -11,7 +11,7 @@ LATTICE ?= $(SIBLINGS)/lattice/lattice
 STRATA_KERNEL_DIR ?= $(SIBLINGS)/strata/src/kernel
 KERNEL_LINK_SKIP = Ring-0 kernel ELF not linked: no boot.S in $(STRATA_KERNEL_DIR) (set STRATA_KERNEL_DIR)
 
-.PHONY: all build check clean test test-bin dst-bin regress server lats-server cli dst kernel freestanding bench-client microbench
+.PHONY: all build check clean test test-bin dst-bin regress server lats-server cli dst kernel freestanding bench-client microbench lib lib-test
 
 all: freestanding test lats-server cli dst kernel
 
@@ -72,6 +72,18 @@ bench-client: build
 # In-process storage microbenchmarks
 microbench: build
 	$(LATTICE) compile src/test/lats_strata_bench.lats -o build/lats_strata_bench
+
+# Embedded SQLite-style static library (build/libstrata.a + include/strata.h)
+lib: build
+	$(LATTICE) compile src/lib/libstrata.lats -o build/libstrata.o
+	ar rcs build/libstrata.a build/libstrata.o
+	@echo "[OK] Built embedded library: build/libstrata.a (header: include/strata.h)"
+
+lib-test: lib
+	gcc -O2 -Iinclude examples/embedded_c_test.c build/libstrata.a -lpthread -o build/embedded_c_test
+	./build/embedded_c_test
+	$(LATTICE) compile examples/embedded_lats_test.lats -o build/embedded_lats_test
+	./build/embedded_lats_test
 
 clean:
 	rm -rf build
