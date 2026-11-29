@@ -583,7 +583,9 @@
   )
   (free buf)
   (if (&& (!= ok 0) (!= (rename tmp SRV_CONS_PATH) 0)) (set ok 0))
-  (if (&& (!= ok 0) (== (fsync_data_dir) 0)) (set ok 0))
+  ; After the rename the new file may or may not survive a crash, so neither answer
+  ; to the client would be true
+  (if (&& (!= ok 0) (== (fsync_data_dir) 0)) (fatal_exit "cannot sync the data directory after replacing .cons"))
   (return ok)
 )
 
@@ -626,6 +628,16 @@
   (return rc)
 )
 
+; Safe under shard locks: shard_commit_wal takes only the group-commit and meta-sync locks
+(fn commit_all_shard_wals ()
+  (let s 0)
+  (while (< s NUM_SHARDS)
+    (shard_commit_wal s (arrow (arrow (idx (arrow SHARDS_T slots) s) idx) wal_len))
+    (set s (+ s 1))
+  )
+  (return 0)
+)
+
 ; ADD_CONSTRAINT. Caller holds META_MTX. Every shard is locked while the stored rows
 ; are validated and the rule is published, so no write falls between the two. A CHECK
 ; rule only governs later writes; UNIQUE and FOREIGN KEY checks rely on the stored rows
@@ -641,7 +653,14 @@
   (if (!= kind RULE_CHECK) (set valid (existing_rows_satisfy kind db_id col)))
   (if (< valid 0) (set rc 503))
   (if (== valid 0) (set rc 409))
-  (if (== rc 0) (set rc (constraints_add_persisted kind db_id tid col op_ref val)))
+  (if (== rc 0)
+    (do
+      ; The rows just validated may include writes still waiting for their WAL flush.
+      ; Losing one after the rule is durable would bring back a row that violates it.
+      (commit_all_shard_wals)
+      (set rc (constraints_add_persisted kind db_id tid col op_ref val))
+    )
+  )
   (unlock_shards all_shards)
   (return rc)
 )

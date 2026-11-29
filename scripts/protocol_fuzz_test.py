@@ -617,7 +617,8 @@ class Fuzz:
         reader_ops = {OP_PING, OP_GET, OP_STATS, OP_VERIFY, OP_EVAL_PLAN, OP_EXPLAIN, OP_READ_VIEW,
                       OP_LIST_VIEWS, OP_DESCRIBE_RELATION, OP_FTS_SEARCH, OP_LIST_DBS, OP_USE_DB,
                       OP_TX_BEGIN, OP_TX_READ, OP_TX_COMMIT, OP_TX_ABORT, OP_AUTH, OP_USER_AUTH,
-                      OP_SUBSCRIBE, OP_UNSUBSCRIBE}
+                      OP_SUBSCRIBE, OP_UNSUBSCRIBE,
+                      OP_ENCRYPTED}  # the inner request is checked against the role
         admin_only = {OP_SHUTDOWN, OP_CHECKPOINT, OP_CREATE_DB, OP_REPL_PULL, OP_RAFT_VOTE,
                       OP_RAFT_APPEND, OP_RAFT_SNAPSHOT}
         for user in ("reader", "writer"):
