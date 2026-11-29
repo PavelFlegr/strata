@@ -90,7 +90,7 @@ What is not run is listed in the summary as `[SKIP]`:
 - Benchmarks in `e2e_test.py` and `full_lats_test.py` are opt-in: `STRATA_BENCH=1`.
 - Interop and comparison with the Odin implementation need its binaries (`STRATA_ODIN_CLI`, `STRATA_ODIN_BIN`; default `../strata/build/` relative to this checkout).
 - `--uring` cases are skipped where the kernel refuses io_uring (e.g. most containers).
-- The Ring-0 ELF is linked only if `STRATA_KERNEL_DIR` has `boot.S`. No test boots it, so QEMU is not needed.
+- The Ring-0 ELF is linked only if `STRATA_KERNEL_DIR` has `boot.S`. `kernel_boot_test.py` boots it when it was linked and `qemu-system-x86_64` is installed.
 
 GitHub Actions (`.github/workflows/test.yml`) runs `make check` on every push and pull request, building the current `main` of the Lattice compiler.
 
