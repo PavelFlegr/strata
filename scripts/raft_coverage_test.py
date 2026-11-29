@@ -6,8 +6,8 @@ other raft suites don't cover:
     is not deleted on read; overwriting or deleting it removes it;
   - a cluster member refuses to start with constraint rules in <data>.cons;
   - a follower that needs a snapshot while the leader is taking one keeps getting
-    heartbeats, so it doesn't depose the leader (a known bug, reported as
-    [KNOWN FAILURE] while it is open).
+    heartbeats, so it doesn't depose the leader; also when the leader lost its
+    .snap.meta and has no snapshot at all until it writes a new one.
 
 Ports 19100-19199; data under a temp dir. The snapshot case needs gcc."""
 import os
@@ -202,7 +202,7 @@ class TermWatch:
 
 def watch_terms(nodes, lagger, term_before, seconds):
     """Samples every node's /healthz for `seconds` (a restarting node is skipped
-    while it doesn't answer)."""
+    while it doesn't answer, and while it hasn't heard of term_before yet)."""
     watch = TermWatch()
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
@@ -211,6 +211,8 @@ def watch_terms(nodes, lagger, term_before, seconds):
             try:
                 h = n.health()
             except (OSError, ValueError):
+                continue
+            if h["term"] < term_before:
                 continue
             watch.terms.add(h["term"])
             if h["role"] == "leader":
@@ -253,19 +255,14 @@ def test_snapshot_transfer_keeps_heartbeats(td, so):
             f"the leader's snapshot fsync was never slowed, so nothing was tested (delayed: {delayed})"
 
         seen = f"terms {term_before} -> {sorted(watch.terms)}, leaders seen {sorted(watch.leaders)}"
-        deposed = watch.terms != {term_before} or watch.leaders != {leader.nid}
-        if deposed and watch.term_changed_during_transfer:
-            # The leader's peer thread for the lagger only sends the snapshot, and that
-            # waits for the snapshot being taken: no heartbeats reach the lagger, which
-            # campaigns and deposes the leader
-            print(f"  [KNOWN FAILURE] a follower waiting for a snapshot while the leader takes one gets no "
-                  f"heartbeats and deposes the leader ({seen}) (review 2026-11-30)")
-        else:
-            # Also a deposition that isn't the known bug (the term moved only after
-            # the lagger had installed its snapshot)
-            assert not deposed, f"leader {leader.nid} was deposed: {seen}"
+        # The leader's peer thread for the lagger can't send a snapshot while one is
+        # being taken; without heartbeats meanwhile the lagger campaigns
+        assert not watch.term_changed_during_transfer, \
+            f"the term moved while the lagger waited for a snapshot: {seen}"
+        assert watch.terms == {term_before} and watch.leaders == {leader.nid}, \
+            f"leader {leader.nid} was deposed: {seen}"
 
-        # Either way the lagger must end up with every acked write
+        # The lagger must end up with every acked write
         wait_for(lambda: "installed snapshot" in lagger.log_text(), "snapshot install on the lagger", 20)
         wait_caught_up(nodes, wait_for_leader(nodes))
         assert_has_all(lagger, KEYS)
@@ -274,8 +271,59 @@ def test_snapshot_transfer_keeps_heartbeats(td, so):
         kill_all(nodes)
         if writer is not None:
             writer.join(5)
-    if not deposed:
-        print("  [PASS] A follower needing a snapshot while the leader takes one keeps the leader and term")
+    print("  [PASS] A follower needing a snapshot while the leader takes one keeps the leader and term")
+
+
+def test_lost_snapshot_meta_keeps_heartbeats(td, so):
+    disk = SlowDisk(td, so, ".snap.seqs", SLOW_SNAPSHOT_SYNC_MS)
+    nodes = make_cluster(td, "lostmeta", 19130, ("--raft-snapshot-every", str(SNAPSHOT_EVERY)), env=disk.env())
+    try:
+        for n in nodes:
+            n.start()
+        leader = wait_for_leader(nodes)
+        lagger = next(n for n in nodes if n is not leader)
+        lagger.kill()
+        time.sleep(1)
+        put_all(leader, KEYS)
+        # Both up-to-date nodes take snapshots of their own (whichever leads next must
+        # have a compacted log)
+        up_to_date = [n for n in nodes if n is not lagger]
+        for n in up_to_date:
+            wait_for(lambda: "log compacted" in n.log_text(), f"log compaction on node {n.nid}")
+        # Both up-to-date nodes lose .snap.meta (as if a crash came between its unlink
+        # and rewrite): whichever of them leads next starts without a snapshot to send
+        # and writes a new one at startup, whose .snap.seqs fsync takes 3 s
+        kill_all(up_to_date)
+        for n in up_to_date:
+            os.unlink(n.data + ".snap.meta")
+        disk.arm()
+        for n in up_to_date:
+            n.start()
+        new_leader = wait_for_leader(nodes)
+        term_before = new_leader.health()["term"]
+        snapshots_before = new_leader.log_text().count("raft: snapshot at index")
+        lagger.start()
+        watch = watch_terms(nodes, lagger, term_before, SLOW_SNAPSHOT_SYNC_MS / 1000 + 3)
+        disk.disarm()
+
+        delayed = disk.delayed_paths()
+        assert any(path.startswith(new_leader.data + ".snap.seqs") for path in delayed), \
+            f"the new leader's snapshot fsync was never slowed, so nothing was tested (delayed: {delayed})"
+        seen = f"terms {term_before} -> {sorted(watch.terms)}, leaders seen {sorted(watch.leaders)}"
+        assert not watch.term_changed_during_transfer, \
+            f"the term moved while the lagger waited for the leader's first snapshot: {seen}"
+        assert watch.terms == {term_before} and watch.leaders == {new_leader.nid}, \
+            f"leader {new_leader.nid} was deposed: {seen}"
+
+        # The leader wrote a new snapshot and the lagger got it
+        wait_for(lambda: new_leader.log_text().count("raft: snapshot at index") > snapshots_before,
+                 "a new snapshot on the leader")
+        wait_for(lambda: "installed snapshot" in lagger.log_text(), "snapshot install on the lagger", 20)
+        wait_caught_up(nodes, wait_for_leader(nodes))
+        assert_has_all(lagger, KEYS)
+    finally:
+        kill_all(nodes)
+    print("  [PASS] A follower needing a snapshot while the leader has none (lost .snap.meta) keeps the leader and term")
 
 
 def main():
@@ -286,6 +334,7 @@ def main():
         so = build_slowsync(td)
         if so:
             test_snapshot_transfer_keeps_heartbeats(td, so)
+            test_lost_snapshot_meta_keeps_heartbeats(td, so)
         else:
             print("  [SKIP] snapshot heartbeat case: gcc not found")
     finally:

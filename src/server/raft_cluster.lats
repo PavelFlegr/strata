@@ -113,11 +113,20 @@
 (const SNAPIN_RECEIVING 0)
 (const SNAPIN_VERIFYING 1)
 (const SNAPIN_INSTALLED 2)
+; The `installed` byte of an OP_RAFT_SNAPSHOT reply: not yet; verified and about to
+; restart to load it; or nothing to install, as the follower's log already covers
+; the snapshot (so it doesn't restart and keeps acking appends)
+(const SNAP_REPLY_PENDING 0)
+(const SNAP_REPLY_RESTARTING 1)
+(const SNAP_REPLY_COVERED 2)
 ; Results of sending (part of) a snapshot to a peer
 (const SNAP_SEND_IO -1)
 (const SNAP_SEND_STOP 0)
 (const SNAP_SEND_OK 1)
-(const SNAP_SEND_INSTALLED 2)
+(const SNAP_SEND_RESTARTING 2)
+(const SNAP_SEND_COVERED 3)
+; peer_send_snapshot: no snapshot to send right now (being written, or none yet)
+(const PEER_SNAPSHOT_UNAVAILABLE 1)
 ; A transfer (or the catch-up after it) that makes no progress for this long no
 ; longer holds back new snapshots
 (const RAFT_SNAP_PIN_TIMEOUT_US 10000000)
@@ -1899,7 +1908,7 @@
   (let old_term (arrow SRV_RAFT current_term))
   (let old_vote (arrow SRV_RAFT voted_for))
   (let ok 0)
-  (let installed 0)
+  (let installed SNAP_REPLY_PENDING)
   ; One from our own id is refused, changing nothing (see raft_handle_append)
   (if (! (raft_rpc_from_own_id leader))
     (if (== (load64 SRV_RAFT_INSTALLING) 0)
@@ -1911,7 +1920,7 @@
               ; We already hold everything the snapshot covers
               (rlog_sync_locked)
               (set ok 1)
-              (set installed 1)
+              (set installed SNAP_REPLY_COVERED)
             )
             (set ok (snapin_accept_chunk snap_index snap_term file_no off flags (+ payload SNAP_REQ_HDR) (- plen SNAP_REQ_HDR)))
           )
@@ -1923,7 +1932,7 @@
       (if (&& (== term (arrow SRV_RAFT current_term)) (snapin_matches snap_index snap_term))
         (do
           (set ok 1)
-          (set installed (== (load64 SRV_SNAPIN_PHASE) SNAPIN_INSTALLED))
+          (if (== (load64 SRV_SNAPIN_PHASE) SNAPIN_INSTALLED) (set installed SNAP_REPLY_RESTARTING))
         )
       )
     )
@@ -2169,7 +2178,9 @@
   ; transfer doesn't trip check-quorum (or stall read-index)
   (raft_note_peer_ack (arrow s peer) (arrow s term) sent_us)
   (raft_set_snapshot_pin (arrow s peer) (mono_us))
-  (if (!= (load8 (+ resp 25)) 0) (return SNAP_SEND_INSTALLED))
+  (let installed (load8 (+ resp 25)))
+  (if (== installed SNAP_REPLY_RESTARTING) (return SNAP_SEND_RESTARTING))
+  (if (== installed SNAP_REPLY_COVERED) (return SNAP_SEND_COVERED))
   (return SNAP_SEND_OK)
 )
 
@@ -2231,8 +2242,23 @@
   (return result)
 )
 
+; Peer s.peer holds everything our snapshot covers: replicate from after it.
+(fn peer_snapshot_delivered ((s SnapSend))
+  (pthread_mutex_lock RAFT_MTX)
+  (raft_leader_ack SRV_RAFT (arrow s term) (arrow s peer) (arrow s index))
+  (pthread_mutex_unlock RAFT_MTX)
+  (printf "[strata-lats] raft: node %lld has our snapshot at index %lld\n" (arrow s peer) (arrow s index) 0 0)
+  (fflush 0)
+  (return 0)
+)
+
 ; Sends DONE with the manifest until the follower has verified and installed the
-; files; the repeats double as heartbeats while it does.
+; files; the repeats double as heartbeats while it does. A follower that installed
+; them restarts to load them, and refuses appends until then (which would walk
+; next_index back and send it the snapshot again): keep repeating DONE, answered
+; as acks, until it is gone (an I/O error; we reconnect to the restarted node).
+; Polling instead of sleeping through its restart keeps its acks counting toward
+; check-quorum for as long as it answers.
 (fn peer_send_snapshot_done ((s SnapSend))
   (let data (+ (arrow s req) WIRE_HDR_SIZE SNAP_REQ_HDR))
   (let off 0)
@@ -2240,16 +2266,25 @@
     (wire_put_i64 data off (load64 (+ (arrow s manifest) off)))
     (set off (+ off 8))
   )
+  (let delivered 0)
   (let result SNAP_SEND_OK)
-  (while (== result SNAP_SEND_OK)
+  (while (|| (== result SNAP_SEND_OK) (== result SNAP_SEND_RESTARTING))
     (set result (peer_snapshot_rpc s SNAP_FILE_COUNT 0 SNAP_FLAG_DONE SNAP_MANIFEST_BYTES))
-    (if (== result SNAP_SEND_OK) (usleep RAFT_HEARTBEAT_US))
+    ; COVERED: it caught up from the log meanwhile (or has restarted and loaded it)
+    (if (&& (! delivered) (|| (== result SNAP_SEND_RESTARTING) (== result SNAP_SEND_COVERED)))
+      (do
+        (set delivered 1)
+        (peer_snapshot_delivered s)
+      )
+    )
+    (if (|| (== result SNAP_SEND_OK) (== result SNAP_SEND_RESTARTING)) (usleep RAFT_HEARTBEAT_US))
   )
   (return result)
 )
 
 ; Leader: streams our snapshot to peer p (whose next entries were compacted). Returns
-; 0 when done or to retry later, -1 on I/O error.
+; 0 when done or to retry later, -1 on I/O error, or PEER_SNAPSHOT_UNAVAILABLE if
+; there is no snapshot to send yet (the caller must keep p's election timer reset).
 (fn peer_send_snapshot (p fd req resp)
   (let s (struct SnapSend))
   (set (arrow s peer) p)
@@ -2261,38 +2296,29 @@
   (set (arrow s term) (arrow SRV_RAFT current_term))
   (pthread_mutex_unlock RAFT_MTX)
   (if (! leader) (return 0))
+  ; Held for seconds while the apply thread writes a new snapshot: don't wait for it
+  ; here, where p would hear nothing from us meanwhile
+  (if (!= (pthread_mutex_trylock SNAP_MTX) 0) (return PEER_SNAPSHOT_UNAVAILABLE))
   ; Pinned in the same critical section as reading which snapshot we send
-  (pthread_mutex_lock SNAP_MTX)
   (set (arrow s index) (load64 SRV_SNAP_INDEX))
   (set (arrow s snap_term) (load64 SRV_SNAP_TERM))
   (memcpy (arrow s manifest) SRV_SNAP_MANIFEST SNAP_MANIFEST_BYTES)
   (if (!= (arrow s index) 0) (raft_set_snapshot_pin p (mono_us)))
   (pthread_mutex_unlock SNAP_MTX)
-  ; The snapshot for the compacted log is still being written (or was lost)
-  (if (== (arrow s index) 0)
-    (do
-      (usleep 10000)
-      (return 0)
-    )
-  )
+  ; None since startup (.snap.meta lost or from an older version): the apply thread
+  ; writes one, as the log starts past it (raft_maybe_snapshot)
+  (if (== (arrow s index) 0) (return PEER_SNAPSHOT_UNAVAILABLE))
   (let result SNAP_SEND_OK)
   (let f 0)
   (while (&& (== result SNAP_SEND_OK) (< f SNAP_FILE_COUNT))
     (set result (peer_send_snapshot_file s f))
     (set f (+ f 1))
   )
-  (if (== result SNAP_SEND_OK) (set result (peer_send_snapshot_done s)))
-  (if (== result SNAP_SEND_INSTALLED)
-    (do
-      (pthread_mutex_lock RAFT_MTX)
-      (raft_leader_ack SRV_RAFT (arrow s term) p (arrow s index))
-      (pthread_mutex_unlock RAFT_MTX)
-      (printf "[strata-lats] raft: node %lld has our snapshot at index %lld\n" p (arrow s index) 0 0)
-      (fflush 0)
-      ; If it is about to restart it refuses appends, which would bring us straight
-      ; back here: wait out its restart window so we don't spin and walk next_index back.
-      (usleep RAFT_RESTART_DELAY_US)
-    )
+  ; A chunk can be answered RESTARTING (we reconnected to a follower about to load
+  ; this snapshot) or COVERED (it caught up from the log): no need to send the rest
+  (if (|| (== result SNAP_SEND_OK) (== result SNAP_SEND_RESTARTING))
+    (set result (peer_send_snapshot_done s))
+    (if (== result SNAP_SEND_COVERED) (peer_snapshot_delivered s))
   )
   (if (== result SNAP_SEND_IO) (return -1))
   (return 0)
@@ -2311,6 +2337,53 @@
   (return 0)
 )
 
+; Leader: heartbeat for peer p, which needs a snapshot we can't send yet (one is
+; being written, or there is none since startup), so that it doesn't time out and
+; depose us meanwhile. Followers reset their election timer on any append of the
+; current term, but this one is also accepted: prev index 0 matches every log (see
+; raft_follower_begin_append) and it carries no entries, so it can't change the
+; follower's log or commit index, and its ack counts toward check-quorum. A refusal
+; says nothing about p's log, so unlike peer_replicate it doesn't move next_index.
+; Paced at the heartbeat interval: the peer thread retries the snapshot right after.
+; Returns 0, or -1 on I/O error.
+(fn peer_send_keepalive (p fd req resp)
+  (let pay (+ req WIRE_HDR_SIZE))
+  (pthread_mutex_lock RAFT_MTX)
+  (if (!= (arrow SRV_RAFT role) RAFT_LEADER)
+    (do
+      (pthread_mutex_unlock RAFT_MTX)
+      (return 0)
+    )
+  )
+  (let term (arrow SRV_RAFT current_term))
+  (wire_put_i64 pay 0 term)
+  (wire_put_u32 pay 8 (arrow SRV_RAFT id))
+  (wire_put_i64 pay 12 0)
+  (wire_put_i64 pay 20 0)
+  (wire_put_i64 pay 28 (arrow SRV_RAFT commit_index))
+  (wire_put_u32 pay 36 0)
+  (pthread_mutex_unlock RAFT_MTX)
+  (let sent_us (mono_us))
+  (let rop (peer_rpc fd OP_RAFT_APPEND req RAFT_APPEND_HDR resp 64))
+  (if (== (raft_reply_valid p rop resp OP_RAFT_APPEND_RESP RAFT_APPEND_RESP_LEN) 0) (return -1))
+  (let rterm (wire_read_i64 resp 12))
+  (pthread_mutex_lock RAFT_MTX)
+  (let old_term (arrow SRV_RAFT current_term))
+  (let old_vote (arrow SRV_RAFT voted_for))
+  (if (!= (load8 (+ resp 32)) 0)
+    (do
+      ; Its match index is its own snapshot's, which is committed
+      (raft_leader_ack SRV_RAFT rterm p (wire_read_i64 resp 24))
+      (if (== rterm term) (raft_record_peer_ack p term sent_us))
+    )
+    (if (> rterm (arrow SRV_RAFT current_term)) (raft_step_down SRV_RAFT rterm))
+  )
+  (raft_sync_if_changed old_term old_vote)
+  (pthread_mutex_unlock RAFT_MTX)
+  (usleep RAFT_HEARTBEAT_US)
+  (return 0)
+)
+
 ; Leader: sends peer p the entries from its next_index (or an empty heartbeat) and
 ; processes the reply. Returns 0, or -1 on I/O error.
 (fn peer_replicate (p fd req resp)
@@ -2325,7 +2398,9 @@
   (if (raft_peer_needs_snapshot SRV_RAFT p)
     (do
       (pthread_mutex_unlock RAFT_MTX)
-      (return (peer_send_snapshot p fd req resp))
+      (let rc (peer_send_snapshot p fd req resp))
+      (if (!= rc PEER_SNAPSHOT_UNAVAILABLE) (return rc))
+      (return (peer_send_keepalive p fd req resp))
     )
   )
   (let term (arrow SRV_RAFT current_term))
