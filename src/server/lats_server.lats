@@ -4634,6 +4634,16 @@
   (return 0)
 )
 
+; Binds an IPv4 socket to port on every interface. Returns bind's result.
+(fn bind_any_ipv4 (fd port)
+  (let addr (array 16 u8))
+  (store64 (+ addr 0) 0)
+  (store64 (+ addr 8) 0)
+  (store16 (+ addr 0) AF_INET)
+  (wire_put_u16 addr 2 port)
+  (return (bind fd addr 16))
+)
+
 (fn udp_worker (arg)
   (let uport arg)
   (let ufd (socket AF_INET SOCK_DGRAM 0))
@@ -5060,6 +5070,32 @@
 (struct UringRing
   (u IoUring)
   (lfd i64)
+)
+
+; 1 if no socket is listening on the TCP port.
+(fn tcp_port_is_free (port)
+  (let fd (socket AF_INET SOCK_STREAM 0))
+  (if (< fd 0) (return 0))
+  (let one (array 4 u8))
+  (store32 one 1)
+  (setsockopt fd SOL_SOCKET SO_REUSEADDR one 4)
+  (let rc (bind_any_ipv4 fd port))
+  (close fd)
+  (return (== rc 0))
+)
+
+; SO_REUSEPORT lets the rings share the port, but would just as silently let a second
+; server join them and take some of the connections. A socket without it can't bind
+; while anyone listens there. The listeners of a just killed (or re-executed) server
+; take a moment to go away, so wait a little before giving up.
+(fn require_free_tcp_port (port)
+  (let attempts 0)
+  (while (== (tcp_port_is_free port) 0)
+    (if (>= attempts 100) (fatal_exit "the port is already in use"))
+    (usleep 50000)
+    (set attempts (+ attempts 1))
+  )
+  (return 0)
 )
 
 ; Creates a ring plus its bound (not yet listening) SO_REUSEPORT socket.
@@ -5890,6 +5926,7 @@
       ; Set up every ring and bind every SO_REUSEPORT socket first, then start
       ; listening on all of them back to back: a listener joining the reuseport group
       ; while clients are connecting can get their handshakes reset.
+      (require_free_tcp_port port)
       (let rings (array 128 u8))
       (let nrings 0)
       (let w 0)

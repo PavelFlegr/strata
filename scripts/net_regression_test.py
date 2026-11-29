@@ -383,6 +383,20 @@ def test_subscribe_on_uring(td):
     print("  [PASS] --uring connections can subscribe, keeping their login, database and TXs")
 
 
+def test_second_server_cannot_share_port(td):
+    for n, mode in enumerate(server_modes()):
+        port = next(FRESH_PORTS)
+        first = start_srv(port, os.path.join(td, f"first{n}.img"), extra=mode)
+        try:
+            for other_mode in server_modes():
+                r = subprocess.run([SRV_BIN, "--port", str(port), "--data", os.path.join(td, f"second{n}.img"),
+                                    "--no-fsync", *other_mode], capture_output=True, text=True, timeout=20)
+                assert r.returncode == 1, (mode, other_mode, r.returncode, r.stdout)
+        finally:
+            stop(first)
+    print("  [PASS] A second server refuses a port that is already being served")
+
+
 def test_unauthenticated_idle_timeout(td):
     for n, mode in enumerate(server_modes()):
         port = next(FRESH_PORTS)
@@ -410,7 +424,8 @@ def main():
                      test_uring_counter_wrap, test_command_line_is_validated, test_healthz_not_starved,
                      test_subscribe_follows_use_db, test_send_timeout_never_resends,
                      test_large_batch_reaches_subscriber, test_connection_limit,
-                     test_subscribe_on_uring, test_unauthenticated_idle_timeout):
+                     test_subscribe_on_uring, test_second_server_cannot_share_port,
+                     test_unauthenticated_idle_timeout):
             test(td)
     print("ALL NET REGRESSION TESTS PASSED!")
 
