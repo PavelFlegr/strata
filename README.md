@@ -115,6 +115,7 @@ The command line is strict: an unknown argument, a flag without its value, an in
 Connections:
 
 - A port that another server is listening on is refused, also with `--uring` (whose `SO_REUSEPORT` sockets would otherwise share it).
+- A `--udp`, `--unix` or `--metrics-port` listener that can't be set up stops the server. An existing `--unix` path is replaced only if it is a socket nobody is listening on (as a killed server leaves it); paths over 107 bytes are refused.
 - `--max-connections N` (default 512) bounds open TCP, Unix socket and io_uring client connections; further ones are closed right after being accepted. In cluster mode, connections from a `--raft-peers` address may exceed it by 16, so clients can't keep a node's peers out.
 - `--unauth-timeout SECONDS` (default 10, `0` disables): with `--auth-secret`, a connection that has not authenticated is closed once it stays idle that long. It is an idle timeout, not a deadline: a client that keeps sending (for example `PING`) stays connected.
 

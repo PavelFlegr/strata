@@ -399,6 +399,64 @@ def test_second_server_cannot_share_port(td):
     print("  [PASS] A second server refuses a port that is already being served")
 
 
+def refuses_to_start(td, *args, status=1):
+    r = subprocess.run([SRV_BIN, "--port", str(next(FRESH_PORTS)), "--data", os.path.join(td, "refused.img"),
+                        "--no-fsync", *args], capture_output=True, text=True, timeout=20)
+    assert r.returncode == status, (args, r.returncode, r.stdout)
+
+
+def unix_ping(path):
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(5)
+    s.connect(path)
+    s.sendall(frame(OP_PING, 1))
+    reply = read_frame(s)[0]
+    s.close()
+    return reply
+
+
+def test_unix_socket_is_not_taken_over(td):
+    path = os.path.join(td, "strata.sock")
+    port = next(FRESH_PORTS)
+    first = start_srv(port, os.path.join(td, "unix.img"), extra=("--unix", path))
+    try:
+        refuses_to_start(td, "--unix", path)
+        assert unix_ping(path) == OP_OK, "the live socket was taken over"
+    finally:
+        stop(first)
+    # What a killed server leaves behind is replaced
+    assert os.path.exists(path)
+    again = start_srv(port, os.path.join(td, "unix.img"), extra=("--unix", path))
+    try:
+        assert unix_ping(path) == OP_OK
+    finally:
+        stop(again)
+
+    regular = os.path.join(td, "notes.txt")
+    with open(regular, "w") as f:
+        f.write("keep me")
+    refuses_to_start(td, "--unix", regular)
+    with open(regular) as f:
+        assert f.read() == "keep me"
+    for bad in ("", os.path.join(td, "x" * 108)):
+        refuses_to_start(td, "--unix", bad, status=2)
+    print("  [PASS] --unix never takes over a live socket or another file, nor cuts a path short")
+
+
+def test_listener_failures_stop_the_server(td):
+    for flag, kind in (("--udp", socket.SOCK_DGRAM), ("--metrics-port", socket.SOCK_STREAM)):
+        port = next(FRESH_PORTS)
+        with socket.socket(socket.AF_INET, kind) as holder:
+            holder.bind(("0.0.0.0", port))
+            if kind == socket.SOCK_STREAM:
+                holder.listen()
+            # --udp takes the server's own port, so that one is given last
+            args = ["--port", str(port), "--udp"] if flag == "--udp" else [flag, str(port)]
+            refuses_to_start(td, *args)
+    refuses_to_start(td, "--unix", os.path.join(td, "missing-dir", "s.sock"))
+    print("  [PASS] A UDP, Unix or metrics listener that can't be set up stops the server")
+
+
 def test_unauthenticated_idle_timeout(td):
     for n, mode in enumerate(server_modes()):
         port = next(FRESH_PORTS)
@@ -427,6 +485,7 @@ def main():
                      test_subscribe_follows_use_db, test_send_timeout_never_resends,
                      test_large_batch_reaches_subscriber, test_connection_limit,
                      test_subscribe_on_uring, test_second_server_cannot_share_port,
+                     test_unix_socket_is_not_taken_over, test_listener_failures_stop_the_server,
                      test_unauthenticated_idle_timeout):
             test(td)
     print("ALL NET REGRESSION TESTS PASSED!")
