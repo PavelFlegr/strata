@@ -11,7 +11,9 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # Each suite may take up to STRATA_TEST_TIMEOUT (600 s); a job killed by this
+    # limit prints no summary, so leave headroom over a normal run.
+    timeout-minutes: 45
     steps:
       - name: Check out strata
         uses: actions/checkout@v4
