@@ -10,6 +10,7 @@ malformed input:
   - appends a follower rejects still keep it from campaigning, and say where its
     log conflicts;
   - a replicated entry whose frame length disagrees with the entry is refused;
+  - a torn log entry holding record-shaped client data doesn't stop startup;
   - a standalone data directory can't be turned into a cluster member, and a
     member's can't be run standalone;
   - with --uring, blocked client writes don't delay a peer's RPCs.
@@ -23,6 +24,7 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from raft_cluster_test import (  # noqa: E402
@@ -398,6 +400,45 @@ def test_member_data_refused_standalone(td):
     print("  [PASS] A member's directory doesn't start standalone until it deliberately leaves the cluster")
 
 
+def log_record(index, term, data):
+    """A .raftlog record as the server writes it."""
+    head = struct.pack("<IIqq", 0x31524C52, len(data), index, term)
+    rec = bytearray(head + struct.pack("<II", 0, zlib.crc32(head)) + data)
+    struct.pack_into("<I", rec, 24, zlib.crc32(rec))
+    return bytes(rec)
+
+
+def test_torn_entry_holding_a_record(td):
+    """Client data shaped like a log record, inside the entry a crash cut short, is
+    not a record following it. A damaged length must still not hide later records."""
+    node = Node(td, 0, 18163, 18168, peers_arg([18163]), name="tornrec")
+    try:
+        node.start()
+        wait_for(lambda: node.health()["role"] == "leader", "single node to lead")
+        put_all(node, [1])
+        h = node.health()
+        node.kill()
+        # What a crash in the middle of appending the next entry leaves behind
+        log = node.data + ".raftlog"
+        data = log_record(7, 1, b"abcd") + b"x" * 200
+        with open(log, "ab") as f:
+            f.write(log_record(h["applied"] + 1, h["term"], data)[:-20])
+        node.start()
+        wait_for(lambda: node.health()["role"] == "leader", "restart after the torn entry")
+        assert_has_all(node, [1])
+        put_all(node, [3])
+        node.kill()
+        # The first record's length, now reaching past the end of the file
+        damaged = bytearray(open(log, "rb").read())
+        struct.pack_into("<I", damaged, 32 + 4, 100000)
+        open(log, "wb").write(bytes(damaged))
+        r = subprocess.run(node.args, capture_output=True, text=True, timeout=10)
+        assert r.returncode == 1 and "corrupt at byte 32" in r.stdout, (r.returncode, r.stdout)
+    finally:
+        node.kill()
+    print("  [PASS] .raftlog: record-shaped data in a torn entry is truncated with it; a bad length still refuses")
+
+
 def test_uring_peer_not_blocked_by_client_writes(td):
     if not uring_available():
         print("  [SKIP] --uring peer connections: io_uring is not available")
@@ -438,6 +479,7 @@ def main():
         test_malformed_entry_refused(td)
         test_standalone_data_refused(td)
         test_member_data_refused_standalone(td)
+        test_torn_entry_holding_a_record(td)
         test_deposed_leader_waits(td)
         test_rejected_appends_keep_follower_waiting(td)
         test_unreadable_or_damaged_snapshot_file(td)

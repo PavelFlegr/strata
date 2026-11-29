@@ -80,6 +80,7 @@
 (const RLOG_REC_MAGIC 0x31524C52)
 (const RLOG_HDR 32)
 (const RLOG_REC_HDR 32)
+(const RLOG_HDR_CRC_BYTES 24)
 (const RAFT_APPLY_REC 40)
 
 (const SNAP_FILE_COUNT 38)
@@ -406,8 +407,10 @@
 
 ; --- Log file (<data>.raftlog) -----------------------------------------------
 ; Header: [magic][snap_index][snap_term][crc32 of the first 24 bytes].
-; Record: [magic u32][data_len u32][index i64][term i64][crc32 u32][0 u32][data]; the
-; CRC covers the whole record with its crc field zeroed.
+; Record: [magic u32][data_len u32][index i64][term i64][crc32 u32][header crc32 u32]
+; [data]. The record CRC covers the whole record with that field zeroed. The header
+; CRC covers the first 24 bytes, so recovery can trust a damaged record's length (see
+; rlog_search_start); older logs have 0 there.
 
 ; File offset of retained entry idx. Caller holds RAFT_MTX.
 (fn rlog_entry_offset (idx)
@@ -455,6 +458,7 @@
   (store64 (+ rec 8) idx)
   (store64 (+ rec 16) term)
   (if (> dlen 0) (memcpy (+ rec RLOG_REC_HDR) data dlen))
+  (store32 (+ rec 28) (crc32_ieee rec RLOG_HDR_CRC_BYTES))
   (store32 (+ rec 24) (rlog_record_crc rec total))
   (let off (load64 SRV_RLOG_END))
   (if (== (pwrite_all (load64 SRV_RLOG_FD) rec total off) 0) (fatal_exit "Raft log write failed"))
@@ -640,15 +644,25 @@
   (return (+ RLOG_REC_HDR dlen))
 )
 
-; 1 if a valid record starts anywhere in fd after offset `from` (up to size).
+; Where to look for records following the damaged one at offset off, whose first avail
+; bytes are at rec. Its data is client bytes, which can be shaped like a record, so it
+; is skipped when the header CRC vouches for its length. Otherwise the length can't be
+; trusted (it may hide acked records), and everything after its first byte is searched.
+(fn rlog_search_start (rec avail off)
+  (if (|| (< avail RLOG_REC_HDR) (!= (load32 rec) RLOG_REC_MAGIC)) (return (+ off 1)))
+  (if (!= (load32 (+ rec 28)) (crc32_ieee rec RLOG_HDR_CRC_BYTES)) (return (+ off 1)))
+  (return (+ off RLOG_REC_HDR (load32 (+ rec 4))))
+)
+
+; 1 if a valid record starts anywhere in fd at or after offset `from` (up to size).
 (fn rlog_valid_record_after (fd from size)
   (let n (- size from))
-  (if (<= n RLOG_REC_HDR) (return 0))
+  (if (< n RLOG_REC_HDR) (return 0))
   (let buf (calloc 1 n))
   (if (== buf 0) (fatal_exit "out of memory checking the Raft log"))
   (if (!= (pread fd buf n from) n) (fatal_exit "cannot read the Raft log"))
   (let found 0)
-  (let pos 1)
+  (let pos 0)
   (while (&& (== found 0) (<= (+ pos RLOG_REC_HDR) n))
     (if (> (rlog_record_len_in (+ buf pos) (- n pos)) 0) (set found 1))
     (set pos (+ pos 1))
@@ -709,7 +723,7 @@
     )
     (if (== total 0)
       (do
-        (if (== (rlog_valid_record_after fd off size) 1)
+        (if (== (rlog_valid_record_after fd (rlog_search_start rec avail off) size) 1)
           (do
             (printf "[strata-lats] FATAL: .raftlog corrupt at byte %lld with valid records after it; refusing to truncate (inspect/restore %s)\n" off path 0 0)
             (fflush 0)
