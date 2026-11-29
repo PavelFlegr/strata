@@ -26,10 +26,17 @@ int64_t strata_close(void);
 int64_t strata_create_db(const char *name);
 int64_t strata_use_db(const char *name);
 
+typedef struct {
+    int64_t key;
+    int64_t k1;
+    int64_t k2;
+} strata_row_t;
+
 /* Row CRUD (48-bit non-negative key per DB, k1 >= 0, arbitrary i64 k2, optional blob <= 64 KiB).
  * Returns 0 on success, 404 if not found, 409 on constraint/conflict, 400 on invalid args. */
 int64_t strata_put(int64_t db_id, int64_t key, int64_t k1, int64_t k2,
                    const void *blob, int64_t blen);
+int64_t strata_put_batch(int64_t db_id, const strata_row_t *rows, int64_t count);
 int64_t strata_patch_add(int64_t db_id, int64_t key, int64_t col, int64_t delta);
 int64_t strata_get(int64_t db_id, int64_t key, int64_t *out_k1, int64_t *out_k2,
                    void *out_blob, int64_t blob_cap, int64_t *out_blen);

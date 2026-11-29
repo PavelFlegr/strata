@@ -84,6 +84,20 @@ Measured on the same Linux x86-64 host (localhost, 30,000-row table, PostgreSQL 
 
 In-process storage microbenchmarks (`build/lats_strata_bench`): **208 Mops/s** open-addressed hash index, **67 Mops/s** point lookups in the ordered (sorted-array) index.
 
+### Embedded Library Mode vs SQLite 3.51.2 (`bench/sqlite_bench.c`, in-process C, `-O2`, NVMe `btrfs`)
+
+SQLite configured for peak speed: `journal_mode=WAL`, `cache_size=64MB`, `mmap_size=256MB`, `WITHOUT ROWID`, reused prepared statements (`sqlite3_prepare_v2`), 30,000-row table:
+
+| Workload | `libstrata.a` | SQLite 3.51.2 | Speedup |
+| :--- | ---: | ---: | ---: |
+| Bulk load (30k rows: `strata_put_batch` + checkpoint vs 1 `TX`) | **1,714,379 ops/s** | 1,503,838 ops/s | **1.1×** |
+| 1-thread random `GET` (1M ops) | **11,808,350 ops/s** | 364,172 ops/s | **32.4×** |
+| 8-thread concurrent `GET` (8M ops) | **61,313,470 ops/s** | 3,094,199 ops/s | **19.8×** |
+| 1-thread async `PUT` (100k ops, `sync=OFF`) | **241,678 ops/s** | 47,998 ops/s | **5.0×** |
+| 8-thread concurrent async `PUT` (200k ops, disjoint keys) | **886,060 ops/s** | 47,734 ops/s | **18.6×** |
+| 1-thread durable `PUT` (`fdatasync` vs WAL `synchronous=FULL`) | **191 ops/s** | 184 ops/s | **1.0×** |
+| 1-thread durable `SERIALIZABLE` TX (read-modify-write, `FULL`) | **183 ops/s** | 183 ops/s | **1.0×** |
+
 *Caveats: PostgreSQL is a full SQL RDBMS while Strata is a specialized binary-protocol point-lookup/KV engine. All `fast_client` figures verify every field of every reply; the Go-vs-Go pipelined TCP row (13.9×) compares the same client language on both sides. The `GET` benchmarks exercise Strata's lock-free Seqlock fast path (no `--auth-secret`, no cluster mode, and no TTL or blob on the server); once blobs exist on the server, `GET` takes the shard read lock to read row and blob as a consistent pair. `--no-sync` skips fsync while PostgreSQL's `synchronous_commit=off` still flushes WAL periodically; the durable `MUTATE` rows enable `fdatasync` / `synchronous_commit=on` on both sides. Upgrading from pre-`8325f96` data directories (which used the old WAL layout or unrestricted default-DB keys) requires exporting from the old server and importing into the new one through `.stbk` files with `strata-cli export`/`import` from the separate Odin `strata` repo: `strata-lats-cli` has neither command, and no test here covers the import.*
 
 ## Building

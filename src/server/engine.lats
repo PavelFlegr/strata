@@ -2769,8 +2769,10 @@
     (if (&& (> (idx wcounts s) 0) (== (shard_prepare_locked s (idx wcounts s) (idx wcounts s)) 0)) (set rc 500))
     (set s (+ s 1))
   )
-  ; 4. Durable intent record
-  (if (&& (== rc 0) (> wcnt 0) (== (txlog_write rows wcnt) 0)) (set rc 500))
+  ; 4. Durable intent record (skip for a single-row commit when no TTLs exist:
+  ;    one 32-byte CRC-32 shard WAL record is already atomic on its own).
+  (let need_txlog (|| (> wcnt 1) (&& (== wcnt 1) (> (arrow TTL_IDX len) 0))))
+  (if (&& (== rc 0) (!= need_txlog 0) (== (txlog_write rows wcnt) 0)) (set rc 500))
   (if (!= rc 0)
     (do
       (unlock_shards touched)
@@ -2821,7 +2823,7 @@
     )
   )
   ; 8. Retire the intent record only once every shard WAL is durable
-  (if (&& (> wcnt 0) (== (txlog_clear) 0))
+  (if (&& (!= need_txlog 0) (== (txlog_clear) 0))
     (fatal_exit "cannot retire .txlog intent record; restart to replay it")
   )
   (unlock_shards touched)
