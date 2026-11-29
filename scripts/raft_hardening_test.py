@@ -49,8 +49,11 @@ KEYS = range(1, 101)
 
 
 def make_cluster(td, name, base_port, extra=(), env=None):
+    """Three nodes on base_port..+2 (/healthz on base_port+5..+7). env, if given, is
+    every node's environment (e.g. SlowDisk.env() to slow all their disks)."""
     ports = [base_port + i for i in range(3)]
-    return [Node(os.path.join(td, name), i, ports[i], base_port + 5 + i, peers_arg(ports), extra) for i in range(3)]
+    return [Node(os.path.join(td, name), i, ports[i], base_port + 5 + i, peers_arg(ports), extra, env=env)
+            for i in range(3)]
 
 
 def kill_all(nodes):
@@ -140,26 +143,38 @@ def build_slowsync(td):
 
 
 class SlowDisk:
-    """Nodes started inside this get the shim; fdatasync is slow while armed."""
+    """The slowsync shim: while armed, fdatasync/fsync of a file whose path contains
+    pattern takes ms longer in nodes run with env(). Every delay appends the file's
+    path to a record file, so a test can check the slow path really ran."""
 
     def __init__(self, td, so, pattern, ms):
-        self.trigger = os.path.join(td, f"slow-{pattern.strip('.')}-{ms}")
-        self.env = {"LD_PRELOAD": so, "SLOW_TRIGGER": self.trigger, "SLOW_PATTERN": pattern, "SLOW_MS": str(ms)}
+        tag = f"slow-{pattern.strip('.')}-{ms}"
+        self.trigger = os.path.join(td, tag)
+        self.record = os.path.join(td, tag + ".delays")
+        self.shim_vars = {"LD_PRELOAD": so, "SLOW_TRIGGER": self.trigger, "SLOW_PATTERN": pattern,
+                          "SLOW_MS": str(ms), "SLOW_RECORD": self.record}
+
+    def env(self):
+        return {**os.environ, **self.shim_vars}
 
     def start(self, node):
-        old = {k: os.environ.get(k) for k in self.env}
-        os.environ.update(self.env)
-        try:
-            node.start()
-        finally:
-            for k, v in old.items():
-                os.environ.pop(k) if v is None else os.environ.update({k: v})
+        """Starts node with the shim, which it then keeps across restarts."""
+        node.env = self.env()
+        node.start()
 
     def arm(self):
         open(self.trigger, "w").close()
 
     def disarm(self):
         os.unlink(self.trigger)
+
+    def delayed_paths(self):
+        """The paths whose syncs were delayed so far, one entry per delay."""
+        try:
+            with open(self.record) as f:
+                return f.read().splitlines()
+        except FileNotFoundError:
+            return []
 
 
 def transfers(node):
@@ -174,6 +189,10 @@ def test_snapshot_with_slow_follower_fsync(td, so):
         disk.arm()
         disk.start(lagger)
         wait_for(lambda: "installed snapshot" in lagger.log_text(), "install despite a 1.5 s fsync", 20)
+        # Otherwise the test would pass just as well if the shim never matched the file
+        delayed = disk.delayed_paths()
+        assert any(path.startswith(lagger.data + ".snapin.blobs") for path in delayed), \
+            f"the follower's snapshot fsync was never slowed (delayed: {delayed})"
         wait_caught_up(nodes, wait_for_leader(nodes))
         assert_has_all(lagger, KEYS)
         assert transfers(lagger) == 1, lagger.log_text()
