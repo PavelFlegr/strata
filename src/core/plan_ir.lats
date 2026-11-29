@@ -6,7 +6,7 @@
 ;   Stage :=
 ;     0x01 SCAN     [table_id: u32]
 ;     0x02 FILTER   [Expr]
-;     0x03 TRAVERSE [left_col: u16][right_col: u16]
+;     0x03 reserved (TRAVERSE is not implemented: the plan is rejected)
 ;     0x04 LIMIT    [limit: u32]
 ;     0x05 GROUP_BY [group_col: u16][sum_col: u16]
 ;     0x06 ORDER_BY [order_col: u16][desc: u8]
@@ -38,7 +38,6 @@
 
 (const STAGE_SCAN 1)
 (const STAGE_FILTER 2)
-(const STAGE_TRAVERSE 3)
 (const STAGE_LIMIT 4)
 (const STAGE_GROUP_BY 5)
 (const STAGE_ORDER_BY 6)
@@ -61,9 +60,6 @@
 
 (struct CompiledPlan
   (source_table i64)
-  (has_traverse i64)
-  (left_col i64)
-  (right_col i64)
   (has_group i64)
   (group_col i64)
   (sum_col i64)
@@ -189,8 +185,6 @@
 (fn plan_decode (b blen (out CompiledPlan))
   (if (< blen 1) (return 0))
   (mem_zero out (sizeof CompiledPlan))
-  (set (arrow out left_col) 1)
-  (set (arrow out right_col) 0)
   (expr_init_true (arrow out filter_expr))
   (let stage_count (load8 b))
   (let pos_buf (array 8 u8))
@@ -222,45 +216,36 @@
             )
           )
         )
-        (if (== tag STAGE_TRAVERSE)
+        (if (== tag STAGE_LIMIT)
           (do
             (if (> (+ pos 4) blen) (return 0))
-            (set (arrow out has_traverse) 1)
-            (set (arrow out left_col) (wire_read_u16 b pos))
-            (set (arrow out right_col) (wire_read_u16 b (+ pos 2)))
+            (set (arrow out limit) (wire_read_u32 b pos))
             (store64 pos_buf (+ pos 4))
           )
-          (if (== tag STAGE_LIMIT)
+          (if (== tag STAGE_GROUP_BY)
             (do
               (if (> (+ pos 4) blen) (return 0))
-              (set (arrow out limit) (wire_read_u32 b pos))
+              (let gc (wire_read_u16 b pos))
+              (let sc (wire_read_u16 b (+ pos 2)))
+              (if (|| (> gc 2) (> sc 2)) (return 0))
+              (set (arrow out has_group) 1)
+              (set (arrow out group_col) gc)
+              (set (arrow out sum_col) sc)
               (store64 pos_buf (+ pos 4))
             )
-            (if (== tag STAGE_GROUP_BY)
+            (if (== tag STAGE_ORDER_BY)
               (do
-                (if (> (+ pos 4) blen) (return 0))
-                (let gc (wire_read_u16 b pos))
-                (let sc (wire_read_u16 b (+ pos 2)))
-                (if (|| (> gc 2) (> sc 2)) (return 0))
-                (set (arrow out has_group) 1)
-                (set (arrow out group_col) gc)
-                (set (arrow out sum_col) sc)
-                (store64 pos_buf (+ pos 4))
+                (if (> (+ pos 3) blen) (return 0))
+                (let oc (wire_read_u16 b pos))
+                (if (> oc 2) (return 0))
+                (set (arrow out has_order) 1)
+                (set (arrow out order_col) oc)
+                (set (arrow out order_desc) (!= (load8 (+ b pos 2)) 0))
+                (store64 pos_buf (+ pos 3))
               )
-              (if (== tag STAGE_ORDER_BY)
-                (do
-                  (if (> (+ pos 3) blen) (return 0))
-                  (let oc (wire_read_u16 b pos))
-                  (if (> oc 2) (return 0))
-                  (set (arrow out has_order) 1)
-                  (set (arrow out order_col) oc)
-                  (set (arrow out order_desc) (!= (load8 (+ b pos 2)) 0))
-                  (store64 pos_buf (+ pos 3))
-                )
-                (if (== tag STAGE_DISTINCT)
-                  (set (arrow out has_distinct) 1)
-                  (return 0)
-                )
+              (if (== tag STAGE_DISTINCT)
+                (set (arrow out has_distinct) 1)
+                (return 0)
               )
             )
           )
@@ -269,5 +254,8 @@
     )
     (set si (+ si 1))
   )
+  ; Trailing bytes mean this is not a stage-list plan (the legacy cursor frame starts
+  ; like one), so the caller must not run the decoded prefix
+  (if (!= (load64 pos_buf) blen) (return 0))
   (return 1)
 )
