@@ -5,7 +5,9 @@ Random interleavings of transactions (several connections, few keys, some of the
 absent at first) and plain MUTATE writes. Every written value is unique, so each
 read names the transaction that produced it. The committed transactions (a plain
 write is one of its own) and their write-write, write-read and read-write
-dependencies form a graph; a cycle means the history is not serializable.
+dependencies form a graph; a cycle means the history is not serializable. After
+each scenario every key is read back: it must hold the last committed write, which
+catches a committed write that was lost and that nothing happened to read.
 
 Usage: ssi_history_test.py [--port P] [--scenarios N] [--seed S]
 """
@@ -17,7 +19,7 @@ import sys
 import tempfile
 from collections import Counter
 
-from model_test import (OP_MUTATE, OP_ROW_DATA, OP_TX_ABORT, OP_TX_BEGIN, OP_TX_COMMIT, OP_TX_ID,
+from model_test import (OP_GET, OP_MUTATE, OP_ROW_DATA, OP_TX_ABORT, OP_TX_BEGIN, OP_TX_COMMIT, OP_TX_ID,
                         OP_TX_READ, OP_TX_WRITE, Server, code, mutate_pay)
 
 
@@ -72,6 +74,14 @@ def dependency_graph(history, initial):
     return edges
 
 
+def lost_writes(history, initial, final):
+    """{key: (expected, found)} for keys whose final value is not the last one committed."""
+    expected = dict(initial)
+    for _, writes in history:
+        expected.update(writes)
+    return {key: (value, final[key]) for key, value in expected.items() if final[key] != value}
+
+
 def check_checker():
     """The checker must reject the classic anomalies, or a passing run means nothing."""
     write_skew = [({1: 10, 2: 20}, {1: 11}), ({1: 10, 2: 20}, {2: 21})]
@@ -81,6 +91,17 @@ def check_checker():
     assert find_cycle(dependency_graph(write_skew, initial))
     assert find_cycle(dependency_graph(lost_update, initial))
     assert find_cycle(dependency_graph(serial, initial)) is None
+    assert lost_writes(serial, initial, {1: 11, 2: 21}) == {}
+    assert lost_writes(serial, initial, {1: 11, 2: 20}) == {2: (21, 20)}
+
+
+def plain_read(conn, key):
+    """The stored value of key, or None if absent."""
+    op, pay = conn.rpc(OP_GET, struct.pack(">Iq", 0, key))
+    if op == OP_ROW_DATA:
+        return struct.unpack(">q", pay[8:16])[0]
+    assert code((op, pay)) == 404, f"GET {key}: {code((op, pay))}"
+    return None
 
 
 def tx_read(conn, tid, key):
@@ -163,9 +184,13 @@ def main():
                 for tx in cycle[:-1]:
                     print(f"  tx {tx}: reads {history[tx][0]} writes {history[tx][1]}")
                 sys.exit(1)
+            lost = lost_writes(history, initial, {key: plain_read(conns[-1], key) for key in keys})
+            if lost:
+                print(f"LOST WRITE (seed {args.seed}, scenario {scenario}): {{key: (committed, stored)}} {lost}")
+                sys.exit(1)
         server.kill()
     assert stats["committed"] > args.scenarios, f"too few commits to mean anything: {stats}"
-    print(f"[PASS] no dependency cycles in {args.scenarios} scenarios {dict(stats)}")
+    print(f"[PASS] no dependency cycles or lost writes in {args.scenarios} scenarios {dict(stats)}")
 
 
 if __name__ == "__main__":

@@ -16,12 +16,14 @@ import threading
 import time
 
 from review_regression_test import (OP_CREATE_DB, OP_DELTA, OP_ERR, OP_GET, OP_MUTATE, OP_OK, OP_PING,
-                                    OP_PUT_BATCH, OP_ROW_DATA, OP_SUBSCRIBE, OP_USE_DB, SRV_BIN, Conn,
+                                    OP_PUT_BATCH, OP_ROW_DATA, OP_SUBSCRIBE, OP_TX_BEGIN, OP_TX_COMMIT,
+                                    OP_TX_ID, OP_TX_WRITE, OP_USE_DB, SRV_BIN, Conn,
                                     err_code, frame, mutate_pay, name_pay, read_frame, server_modes,
                                     start_srv)
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 OP_UNSUBSCRIBE = 0x03
+OP_SHUTDOWN = 0x04
 OP_AUTH = 0x06
 OP_AUTH_CHALLENGE = 0x88
 PORT = 22800
@@ -161,7 +163,9 @@ def test_command_line_is_validated(td):
     data = os.path.join(td, "args.img")
     bad = [["--auth-secert", "s"], ["--auth-secret"], ["--auth-secret", ""], ["--auth-secret", "--uring"],
            ["--auth-secret=s"], ["stray"], ["--data"], ["--max-connections", "0"],
-           ["--max-connections", "many"], ["--unauth-timeout", "-1"]]
+           ["--max-connections", "many"], ["--unauth-timeout", "-1"],
+           *[[flag, value] for flag in ("--port", "--metrics-port")
+             for value in ("abc", "", "0", "65536", "7430x", "-1")]]
     for extra in bad:
         r = subprocess.run([SRV_BIN, "--port", str(PORT), "--data", data, *extra],
                            capture_output=True, text=True, timeout=5)
@@ -174,9 +178,9 @@ def test_command_line_is_validated(td):
     print("  [PASS] Unknown, valueless or empty flags stop the server instead of disabling auth")
 
 
-def healthz():
+def healthz(port=MPORT):
     start = time.monotonic()
-    s = socket.create_connection(("127.0.0.1", MPORT), timeout=5)
+    s = socket.create_connection(("127.0.0.1", port), timeout=5)
     s.sendall(b"GET /healthz HTTP/1.1\r\n\r\n")
     status = s.recv(100)[:15]
     s.close()
@@ -341,6 +345,152 @@ def test_connection_limit(td):
     print("  [PASS] --max-connections bounds clients and leaves room for Raft peers")
 
 
+def test_subscribe_on_uring(td):
+    if len(server_modes()) == 1:
+        return  # server_modes has already reported the skip
+    port = next(FRESH_PORTS)
+    p = start_srv(port, os.path.join(td, "uringsub.img"), extra=("--uring", "--auth-secret", SECRET))
+    try:
+        stranger = Conn(port)
+        for op in (OP_SUBSCRIBE, OP_UNSUBSCRIBE):
+            reply, pay = stranger.rpc(op)
+            assert reply == OP_ERR and err_code(pay) == 401, (op, reply, pay)
+
+        sub, writer = Conn(port), Conn(port)
+        login(sub)
+        login(writer)
+        assert sub.rpc(OP_UNSUBSCRIBE)[0] == OP_OK
+        assert sub.rpc(OP_CREATE_DB, name_pay(b"other"))[0] == OP_OK
+        assert sub.rpc(OP_USE_DB, name_pay(b"other"))[0] == OP_OK
+        assert writer.rpc(OP_USE_DB, name_pay(b"other"))[0] == OP_OK
+        op, pay = sub.rpc(OP_TX_BEGIN)
+        assert op == OP_TX_ID, op
+        tid = struct.unpack(">q", pay)[0]
+        assert sub.rpc(OP_TX_WRITE, struct.pack(">qqqq", tid, 5, 50, 0))[0] == OP_OK
+
+        # One packet: a reply still due from the ring, the SUBSCRIBE that moves the
+        # connection, and a request the new thread finds already buffered
+        sub.s.sendall(frame(OP_PING, 1) + frame(OP_SUBSCRIBE, 2) + frame(OP_PING, 3))
+        assert [read_frame(sub.s)[:2] for _ in range(3)] == [(OP_OK, 1), (OP_OK, 2), (OP_OK, 3)]
+
+        # Login, database and the open transaction moved with the connection
+        assert writer.rpc(OP_MUTATE, mutate_pay(7, 70))[0] == OP_OK
+        op, _, pay = read_frame(sub.s)
+        assert op == OP_DELTA and struct.unpack(">Iqqqqq", pay)[2:4] == (7, 70), (op, pay)
+        # The commit's own delta may come before or after its reply
+        sub.s.sendall(frame(OP_TX_COMMIT, 4, struct.pack(">q", tid)))
+        assert sorted(read_frame(sub.s)[0] for _ in range(2)) == [OP_OK, OP_DELTA]
+        assert writer.rpc(OP_GET, get_pay(5))[0] == OP_ROW_DATA
+    finally:
+        stop(p)
+    print("  [PASS] --uring connections can subscribe, keeping their login, database and TXs")
+
+
+def test_second_server_cannot_share_port(td):
+    for n, mode in enumerate(server_modes()):
+        port = next(FRESH_PORTS)
+        first = start_srv(port, os.path.join(td, f"first{n}.img"), extra=mode)
+        try:
+            for other_mode in server_modes():
+                r = subprocess.run([SRV_BIN, "--port", str(port), "--data", os.path.join(td, f"second{n}.img"),
+                                    "--no-fsync", *other_mode], capture_output=True, text=True, timeout=20)
+                assert r.returncode == 1, (mode, other_mode, r.returncode, r.stdout)
+        finally:
+            stop(first)
+    print("  [PASS] A second server refuses a port that is already being served")
+
+
+def refuses_to_start(td, *args, status=1):
+    r = subprocess.run([SRV_BIN, "--port", str(next(FRESH_PORTS)), "--data", os.path.join(td, "refused.img"),
+                        "--no-fsync", *args], capture_output=True, text=True, timeout=20)
+    assert r.returncode == status, (args, r.returncode, r.stdout)
+
+
+def unix_ping(path):
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(5)
+    s.connect(path)
+    s.sendall(frame(OP_PING, 1))
+    reply = read_frame(s)[0]
+    s.close()
+    return reply
+
+
+def test_unix_socket_is_not_taken_over(td):
+    path = os.path.join(td, "strata.sock")
+    port = next(FRESH_PORTS)
+    first = start_srv(port, os.path.join(td, "unix.img"), extra=("--unix", path))
+    try:
+        refuses_to_start(td, "--unix", path)
+        assert unix_ping(path) == OP_OK, "the live socket was taken over"
+    finally:
+        stop(first)
+    # What a killed server leaves behind is replaced
+    assert os.path.exists(path)
+    again = start_srv(port, os.path.join(td, "unix.img"), extra=("--unix", path))
+    try:
+        assert unix_ping(path) == OP_OK
+    finally:
+        stop(again)
+
+    regular = os.path.join(td, "notes.txt")
+    with open(regular, "w") as f:
+        f.write("keep me")
+    refuses_to_start(td, "--unix", regular)
+    with open(regular) as f:
+        assert f.read() == "keep me"
+    for bad in ("", os.path.join(td, "x" * 108)):
+        refuses_to_start(td, "--unix", bad, status=2)
+    print("  [PASS] --unix never takes over a live socket or another file, nor cuts a path short")
+
+
+def test_listener_failures_stop_the_server(td):
+    for flag, kind in (("--udp", socket.SOCK_DGRAM), ("--metrics-port", socket.SOCK_STREAM)):
+        port = next(FRESH_PORTS)
+        with socket.socket(socket.AF_INET, kind) as holder:
+            holder.bind(("0.0.0.0", port))
+            if kind == socket.SOCK_STREAM:
+                holder.listen()
+            # --udp takes the server's own port, so that one is given last
+            args = ["--port", str(port), "--udp"] if flag == "--udp" else [flag, str(port)]
+            refuses_to_start(td, *args)
+    refuses_to_start(td, "--unix", os.path.join(td, "missing-dir", "s.sock"))
+    print("  [PASS] A UDP, Unix or metrics listener that can't be set up stops the server")
+
+
+def test_healthz_reports_shutdown(td):
+    so = os.path.join(td, "slowsync.so")
+    subprocess.run(["gcc", "-shared", "-fPIC", "-O1", "-o", so,
+                    os.path.join(ROOT, "scripts", "faultinject", "slowsync.c"), "-ldl"], check=True)
+    trigger = os.path.join(td, "slow")
+    port, metrics_port = next(FRESH_PORTS), next(FRESH_PORTS)
+    # Syncing to disk, so that a write can be held in its fsync while the server drains
+    p = subprocess.Popen([SRV_BIN, "--port", str(port), "--metrics-port", str(metrics_port),
+                          "--data", os.path.join(td, "drain.img")],
+                         env=dict(os.environ, LD_PRELOAD=so, SLOW_TRIGGER=trigger, SLOW_PATTERN=".wal",
+                                  SLOW_MS="2000"),
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        for _ in range(100):
+            try:
+                writer = Conn(port)
+                break
+            except ConnectionRefusedError:
+                time.sleep(0.05)
+        stopper = Conn(port)
+        assert healthz(metrics_port)[0] == b"HTTP/1.1 200 OK"
+        open(trigger, "w").close()
+        writer.s.sendall(frame(OP_MUTATE, 1, mutate_pay(1, 1)))
+        time.sleep(0.3)
+        assert stopper.rpc(OP_SHUTDOWN)[0] == OP_OK
+        time.sleep(0.2)
+        assert healthz(metrics_port)[0] == b"HTTP/1.1 503 Se"
+        assert p.wait(timeout=20) == 0
+    finally:
+        stop(p)
+    print("  [PASS] /healthz answers 503 while the server drains for shutdown")
+
+
 def test_unauthenticated_idle_timeout(td):
     for n, mode in enumerate(server_modes()):
         port = next(FRESH_PORTS)
@@ -350,8 +500,7 @@ def test_unauthenticated_idle_timeout(td):
             authed, subscriber, silent, partial = (Conn(port) for _ in range(4))
             login(authed)
             login(subscriber)
-            if not mode:
-                assert subscriber.rpc(OP_SUBSCRIBE)[0] == OP_OK
+            assert subscriber.rpc(OP_SUBSCRIBE)[0] == OP_OK
             partial.s.sendall(frame(OP_PING, 1)[:5])
             assert admitted(Conn(port))
             assert closed_by_server(silent, 4), f"idle unauthenticated connection kept ({mode})"
@@ -369,6 +518,9 @@ def main():
                      test_uring_counter_wrap, test_command_line_is_validated, test_healthz_not_starved,
                      test_subscribe_follows_use_db, test_send_timeout_never_resends,
                      test_large_batch_reaches_subscriber, test_connection_limit,
+                     test_subscribe_on_uring, test_second_server_cannot_share_port,
+                     test_unix_socket_is_not_taken_over, test_listener_failures_stop_the_server,
+                     test_healthz_reports_shutdown,
                      test_unauthenticated_idle_timeout):
             test(td)
     print("ALL NET REGRESSION TESTS PASSED!")

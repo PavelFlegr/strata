@@ -274,31 +274,53 @@
   (return (storage_wal_has_valid_after wal_buf (+ pos STORAGE_WAL_REC_SIZE) wal_len))
 )
 
-; Replays the WAL into st. Returns the number of records replayed, or -1 on
-; mid-log corruption (which must not be silently truncated away like a torn tail).
-(fn posts_hash_recover (st wal_buf wal_len)
-  (let pos 0)
-  (let replayed 0)
+; How storage_wal_replay stopped
+(const STORAGE_REPLAY_END 0)
+(const STORAGE_REPLAY_CORRUPT 1)
+(const STORAGE_REPLAY_NEEDS_ROOM 2)
+
+; The one WAL replay loop: the server's startup recovery and posts_hash_recover
+; (core test, DST, kernel) both run it. Applies the records from byte offset
+; *pos_ptr on, advancing it past each one applied, and counts the tombstones its
+; deletes leave at tombs_ptr. Stops at the end of the log (a torn tail included),
+; at mid-log corruption (which must not be silently truncated away like a torn
+; tail), or before an upsert once live rows plus tombstones reach max_used, so the
+; caller can grow the table and call again.
+(fn storage_wal_replay (st wal_buf wal_len pos_ptr tombs_ptr max_used)
+  (let pos (load64 pos_ptr))
   (while (<= (+ pos STORAGE_WAL_REC_SIZE) wal_len)
     (let rec (+ wal_buf pos))
     (if (== (storage_wal_rec_valid rec) 0)
       (do
-        (if (== (storage_wal_corrupt_at wal_buf pos wal_len) 1) (return -1))
-        (break)
+        (if (== (storage_wal_corrupt_at wal_buf pos wal_len) 1) (return STORAGE_REPLAY_CORRUPT))
+        (return STORAGE_REPLAY_END)
       )
     )
-    (let op (load32 (+ rec 4)))
     (let key (load64 (+ rec 8)))
-    (let val (load64 (+ rec 16)))
-    (let aux (load64 (+ rec 24)))
-    (if (== op STORAGE_WAL_OP_UPSERT)
-      (hash_upsert_raw st key val aux 0 0)
-      (hash_delete_raw st key 0)
+    (if (== (load32 (+ rec 4)) STORAGE_WAL_OP_UPSERT)
+      (do
+        (if (>= (+ (load64 (+ st 16)) (load64 tombs_ptr)) max_used) (return STORAGE_REPLAY_NEEDS_ROOM))
+        (if (< (hash_upsert_raw st key (load64 (+ rec 16)) (load64 (+ rec 24)) 0 0) 0)
+          (return STORAGE_REPLAY_NEEDS_ROOM)
+        )
+      )
+      (if (> (hash_delete_raw st key 0) 0) (store64 tombs_ptr (+ (load64 tombs_ptr) 1)))
     )
-    (set replayed (+ replayed 1))
     (set pos (+ pos STORAGE_WAL_REC_SIZE))
+    (store64 pos_ptr pos)
   )
-  (return replayed)
+  (return STORAGE_REPLAY_END)
+)
+
+; Replays the WAL into a fixed-size table. Returns the number of records replayed,
+; or -1 on mid-log corruption or if the table fills up.
+(fn posts_hash_recover (st wal_buf wal_len)
+  (let pos (array 8 u8))
+  (let tombs (array 8 u8))
+  (store64 pos 0)
+  (store64 tombs 0)
+  (if (!= (storage_wal_replay st wal_buf wal_len pos tombs 0x7FFFFFFFFFFFFFFF) STORAGE_REPLAY_END) (return -1))
+  (return (>>> (load64 pos) 5))
 )
 
 (fn ttl_hash_lookup (st key) (return (hash_lookup st key)))

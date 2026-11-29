@@ -6,7 +6,9 @@ Usage: run_tests.py [--skip REASON]... [BINARY]...
 Tests run one at a time because they listen on fixed ports. A test reports a part
 it could not run by printing a line that starts with "[SKIP]"; those lines are
 repeated in the summary. --skip adds a line for something skipped before the tests
-(for example during the build). Exits 1 if any test fails.
+(for example during the build). Lines starting with "[KNOWN FAILURE]" or
+"[KNOWN-FAIL]" (failures a test tolerates) are repeated there too, so that a passing
+run cannot hide them. Exits 1 if any test fails.
 
 STRATA_TEST_TIMEOUT sets the per-test limit in seconds (default 600).
 """
@@ -22,6 +24,8 @@ import time
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(SCRIPTS_DIR)
 TIMEOUT = float(os.environ.get("STRATA_TEST_TIMEOUT", "600"))
+SKIP_MARKERS = ("[SKIP]",)
+KNOWN_FAILURE_MARKERS = ("[KNOWN FAILURE]", "[KNOWN-FAIL]")
 
 
 def kill_group(proc):
@@ -32,7 +36,7 @@ def kill_group(proc):
 
 
 def run_one(cmd):
-    """Run one test, echo its output, and return (failure reason or None, skip lines)."""
+    """Run one test, echo its output, and return (failure reason or None, output lines)."""
     # Output goes to a file, not a pipe, so a server left running by a failed
     # test can't keep the runner waiting for EOF.
     with tempfile.TemporaryFile() as log:
@@ -51,8 +55,19 @@ def run_one(cmd):
         log.seek(0)
         output = log.read().decode(errors="replace")
     print(output, end="" if output.endswith("\n") else "\n", flush=True)
-    skips = [line.strip() for line in output.splitlines() if line.strip().startswith("[SKIP]")]
-    return failure, skips
+    return failure, [line.strip() for line in output.splitlines()]
+
+
+def marked(lines, markers, test_name):
+    """The lines a test flagged with one of the markers, labelled with the test."""
+    return [f"{line}  ({test_name})" for line in lines if line.startswith(markers)]
+
+
+def print_in_summary(lines, warning_title):
+    for line in lines:
+        print(f"  {line}")
+        if os.environ.get("GITHUB_ACTIONS"):
+            print(f"::warning title={warning_title}::{line}")
 
 
 def main():
@@ -70,24 +85,25 @@ def main():
 
     results = []
     skips = [f"[SKIP] {reason}" for reason in args.skip]
+    known_failures = []
     for name, cmd in tests:
         print(f"\n=== {name}", flush=True)
         start = time.monotonic()
-        failure, test_skips = run_one(cmd)
+        failure, lines = run_one(cmd)
         results.append((name, failure, time.monotonic() - start))
-        skips += [f"{line}  ({name})" for line in test_skips]
+        skips += marked(lines, SKIP_MARKERS, name)
+        known_failures += marked(lines, KNOWN_FAILURE_MARKERS, name)
 
     print("\n=== Summary")
     for name, failure, seconds in results:
         status = "FAIL" if failure else "PASS"
         reason = f"  {failure}" if failure else ""
         print(f"  {status}  {name}  ({seconds:.1f}s){reason}")
-    for line in skips:
-        print(f"  {line}")
-        if os.environ.get("GITHUB_ACTIONS"):
-            print(f"::warning title=Skipped::{line}")
+    print_in_summary(skips, "Skipped")
+    print_in_summary(known_failures, "Known failure")
     failed = sum(1 for _, failure, _ in results if failure)
-    print(f"{len(results) - failed}/{len(results)} passed, {failed} failed, {len(skips)} skipped part(s)")
+    print(f"{len(results) - failed}/{len(results)} passed, {failed} failed, {len(skips)} skipped part(s), "
+          f"{len(known_failures)} known failure report(s)")
     sys.exit(1 if failed else 0)
 
 

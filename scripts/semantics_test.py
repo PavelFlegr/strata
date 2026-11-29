@@ -168,9 +168,13 @@ def rewind_applied_index(server):
     """Makes the node believe it crashed after applying the last entry, but before
     recording that: the one case in which Raft applies an entry twice."""
     with open(server.data + ".raftapply", "r+b") as f:
-        applied = struct.unpack("<q", f.read(8))[0]
+        # Two slots, 512 bytes apart; the newer record has the larger applied index
+        data = f.read()
+        applied = max(struct.unpack_from("<q", data, off)[0] for off in (0, 512) if off < len(data))
         record = struct.pack("<qqqq", applied - 1, 0, 0, 0)
+        # Rewritten in the single-record format of older versions, which must still load
         f.seek(0)
+        f.truncate()
         f.write(record + struct.pack("<q", zlib.crc32(record)))
 
 
@@ -351,6 +355,28 @@ def test_tx_limits(server):
     print("  [PASS] one connection can't exhaust TX slots or the version table")
 
 
+def test_tx_retention_limits(server):
+    hog, other = server.conn(), server.conn()
+    tx_begin(hog)  # holds every later commit's slot and versions
+    for n in range(31):
+        t = tx_begin(hog)
+        assert tx_write(hog, t, n, 1) is None and tx_commit(hog, t) is None
+    assert code(hog.rpc(OP_TX_BEGIN)) == 503, "retained TXs don't count against their connection"
+    t = tx_begin(other)
+    assert tx_write(other, t, 100, 1) is None and tx_commit(other, t) is None, "one client starved another"
+
+    writer = server.conn()
+    tx_begin(writer)
+    t = tx_begin(writer)
+    for key in range(256):
+        assert tx_write(writer, t, 1000 + key, 1) is None
+    assert tx_commit(writer, t) is None
+    assert tx_write(writer, tx_begin(writer), 2000, 1) == 503, "retained versions don't count"
+    t = tx_begin(other)
+    assert tx_write(other, t, 3000, 1) is None, "one client filled the version table"
+    print("  [PASS] committed TXs retained for an older one count against their connection")
+
+
 def test_verify(server):
     c = server.conn()
 
@@ -384,7 +410,7 @@ def test_verify(server):
 
 def main():
     tests = [test_patch, test_concurrent_add, test_snapshot_scans, test_views_and_fts, test_tx_validation,
-             test_tx_limits, test_verify]
+             test_tx_limits, test_tx_retention_limits, test_verify]
     for test in tests:
         # A fresh server each time: constraints and views would leak between tests
         with tempfile.TemporaryDirectory() as workdir:

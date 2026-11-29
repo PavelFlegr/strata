@@ -3,7 +3,6 @@
 (const WIRE_MAGIC 0x5354)
 (const WIRE_VERSION 1)
 (const WIRE_HDR_SIZE 12)
-(const WAL_REC_SIZE 56)
 
 (struct Row
   (k0 i64)

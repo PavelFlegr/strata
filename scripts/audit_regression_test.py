@@ -216,6 +216,7 @@ def main():
         test_raft_hard_state_persists(srv_bin, os.path.join(td, "raft.img"))
         test_user_requires_auth_secret(srv_bin, os.path.join(td, "users.img"))
         test_cli_auth(os.path.join(td, "cli.img"))
+        test_cli_rejects_bad_command_line(os.path.join(td, "cli_args.img"))
         if uring_available():
             test_uring_bad_frame_after_send_closes(srv_bin, os.path.join(td, "uring.img"))
 
@@ -296,6 +297,31 @@ def test_cli_auth(data):
         p.terminate()
         p.wait()
     print("  [PASS] CLI --auth-secret completes the HMAC challenge (wrong/missing secret rejected)")
+
+
+def test_cli_rejects_bad_command_line(data):
+    """A skipped argument once sent the command (even shutdown) to whatever server
+    the rest of the line named, by default port 7430."""
+    build = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build")
+    srv_bin = os.path.join(build, "strata-lats-server")
+    cli_bin = os.path.join(build, "strata-lats-cli")
+    port = 17448
+    good = ["--port", str(port)]
+    p = start_srv(srv_bin, port, data)
+    try:
+        for extra in (["--prot", "1", "shutdown"], ["--port=1", "shutdown"], ["shutdown", "--dry-run"],
+                      ["shutdown", "ping"], ["ping", "shutdown"], ["shutdwn"], [],
+                      ["shutdown", "--port"], ["shutdown", "--auth-secret"],
+                      ["--auth-secret", "--port", "shutdown"], ["--auth-secret", "", "shutdown"],
+                      *(["shutdown", "--port", bad] for bad in ("", "0", "65536", "17448x", "-1", "999999"))):
+            r = subprocess.run([cli_bin, *good, *extra], capture_output=True, text=True, timeout=5)
+            assert r.returncode == 2 and "usage:" in r.stdout, (extra, r.returncode, r.stdout)
+        ok = subprocess.run([cli_bin, "ping", *good], capture_output=True, text=True, timeout=5)
+        assert ok.returncode == 0, "a rejected command line reached the server, or flags after the command broke"
+    finally:
+        p.terminate()
+        p.wait()
+    print("  [PASS] CLI exits 2 on unknown or valueless flags, extra commands and invalid ports")
 
 
 def test_uring_bad_frame_after_send_closes(srv_bin, data):

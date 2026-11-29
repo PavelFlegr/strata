@@ -7,8 +7,12 @@ malformed input:
     and while writes keep triggering new snapshots;
   - the leader does not apply entries before its own log is durable;
   - a deposed leader waits a full election timeout before campaigning;
+  - appends a follower rejects still keep it from campaigning, and say where its
+    log conflicts;
   - a replicated entry whose frame length disagrees with the entry is refused;
-  - a standalone data directory can't be turned into a cluster member;
+  - a torn log entry holding record-shaped client data doesn't stop startup;
+  - a standalone data directory can't be turned into a cluster member, and a
+    member's can't be run standalone;
   - with --uring, blocked client writes don't delay a peer's RPCs.
 
 Ports 18100-18190; data under a temp dir. The slow-disk cases need gcc."""
@@ -20,6 +24,7 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from raft_cluster_test import (  # noqa: E402
@@ -28,6 +33,7 @@ from review_regression_test import OP_ERR, OP_MUTATE, OP_OK, Conn, err_code, mut
 from uring_support import uring_available  # noqa: E402
 
 OP_RAFT_APPEND = 0x31
+OP_RAFT_APPEND_RESP = 0x8E
 SCRIPTS = os.path.dirname(os.path.abspath(__file__))
 KEYS = range(1, 101)
 
@@ -307,6 +313,38 @@ def test_malformed_entry_refused(td):
     print("  [PASS] APPEND with an entry whose frame length disagrees with it is refused")
 
 
+def append(conn, term, prev_idx, prev_term, entry_terms=()):
+    """An APPEND of no-op entries from node 1. Returns (ok, conflict_term, conflict_index)."""
+    pay = struct.pack(">qIqqqI", term, 1, prev_idx, prev_term, 0, len(entry_terms))
+    pay += b"".join(struct.pack(">qI", t, 16) + struct.pack("<qq", 0, 0) for t in entry_terms)
+    op, reply = conn.rpc(OP_RAFT_APPEND, pay)
+    assert op == OP_RAFT_APPEND_RESP and len(reply) == 37, (op, reply)
+    _, _, _, ok, conflict_term, conflict_index = struct.unpack(">qIqBqq", reply)
+    return ok, conflict_term, conflict_index
+
+
+def test_rejected_appends_keep_follower_waiting(td):
+    """A leader looking for where a divergent log matches only sends appends that
+    are rejected. The follower must not campaign against it meanwhile."""
+    node = make_cluster(td, "rejects", 18180)[0]  # the other two members never start
+    term = 1000
+    try:
+        node.start()
+        c = node.conn()
+        assert append(c, term, 0, 0, (5, 5, 5))[0] == 1
+        assert append(c, term, 3, 6) == (0, 5, 1), "conflicting term and its first index"
+        end = time.monotonic() + 1.5
+        while time.monotonic() < end:
+            assert append(c, term, 100, 7) == (0, 0, 4), "log end + 1 of a shorter log"
+            time.sleep(0.05)
+        h = node.health()
+        assert (h["role"], h["term"]) == ("follower", term), f"campaigned against a live leader: {h}"
+        c.close()
+    finally:
+        node.kill()
+    print("  [PASS] Rejected appends report the conflict and still count as hearing from the leader")
+
+
 def test_standalone_data_refused(td):
     standalone = Node(td, 0, 18160, 18165, None, name="convert")
     clustered = Node(td, 0, 18160, 18165, peers_arg([18160]), name="convert")
@@ -335,6 +373,70 @@ def test_standalone_data_refused(td):
         standalone.kill()
         clustered.kill()
     print("  [PASS] Cluster mode refuses a directory with standalone data, which stays usable standalone")
+
+
+def test_member_data_refused_standalone(td):
+    member = Node(td, 0, 18162, 18167, peers_arg([18162]), name="leaver")
+    standalone = Node(td, 0, 18162, 18167, None, name="leaver")
+    try:
+        member.start()
+        wait_for(lambda: member.health()["role"] == "leader", "single node to lead")
+        put_all(member, [1])
+        member.kill()
+        r = subprocess.run(standalone.args, capture_output=True, text=True, timeout=10)
+        assert r.returncode == 1 and "belongs to a cluster member" in r.stdout, (r.returncode, r.stdout)
+        assert "To leave the cluster" in r.stdout, r.stdout
+        # Leaving deliberately, as the message says, keeps the data and is one-way
+        for suffix in (".raft", ".raftlog", ".raftapply", ".raftredo"):
+            os.unlink(standalone.data + suffix)
+        standalone.start()
+        assert_has_all(standalone, [1])
+        standalone.kill()
+        r = subprocess.run(member.args, capture_output=True, text=True, timeout=10)
+        assert r.returncode == 1 and "standalone data" in r.stdout, (r.returncode, r.stdout)
+    finally:
+        member.kill()
+        standalone.kill()
+    print("  [PASS] A member's directory doesn't start standalone until it deliberately leaves the cluster")
+
+
+def log_record(index, term, data):
+    """A .raftlog record as the server writes it."""
+    head = struct.pack("<IIqq", 0x31524C52, len(data), index, term)
+    rec = bytearray(head + struct.pack("<II", 0, zlib.crc32(head)) + data)
+    struct.pack_into("<I", rec, 24, zlib.crc32(rec))
+    return bytes(rec)
+
+
+def test_torn_entry_holding_a_record(td):
+    """Client data shaped like a log record, inside the entry a crash cut short, is
+    not a record following it. A damaged length must still not hide later records."""
+    node = Node(td, 0, 18163, 18168, peers_arg([18163]), name="tornrec")
+    try:
+        node.start()
+        wait_for(lambda: node.health()["role"] == "leader", "single node to lead")
+        put_all(node, [1])
+        h = node.health()
+        node.kill()
+        # What a crash in the middle of appending the next entry leaves behind
+        log = node.data + ".raftlog"
+        data = log_record(7, 1, b"abcd") + b"x" * 200
+        with open(log, "ab") as f:
+            f.write(log_record(h["applied"] + 1, h["term"], data)[:-20])
+        node.start()
+        wait_for(lambda: node.health()["role"] == "leader", "restart after the torn entry")
+        assert_has_all(node, [1])
+        put_all(node, [3])
+        node.kill()
+        # The first record's length, now reaching past the end of the file
+        damaged = bytearray(open(log, "rb").read())
+        struct.pack_into("<I", damaged, 32 + 4, 100000)
+        open(log, "wb").write(bytes(damaged))
+        r = subprocess.run(node.args, capture_output=True, text=True, timeout=10)
+        assert r.returncode == 1 and "corrupt at byte 32" in r.stdout, (r.returncode, r.stdout)
+    finally:
+        node.kill()
+    print("  [PASS] .raftlog: record-shaped data in a torn entry is truncated with it; a bad length still refuses")
 
 
 def test_uring_peer_not_blocked_by_client_writes(td):
@@ -376,7 +478,10 @@ def main():
     try:
         test_malformed_entry_refused(td)
         test_standalone_data_refused(td)
+        test_member_data_refused_standalone(td)
+        test_torn_entry_holding_a_record(td)
         test_deposed_leader_waits(td)
+        test_rejected_appends_keep_follower_waiting(td)
         test_unreadable_or_damaged_snapshot_file(td)
         so = build_slowsync(td)
         if so:
