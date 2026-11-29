@@ -1008,7 +1008,103 @@ def test_power_loss_model(scn, workdir, port, name):
         shutil.rmtree(case)
 
 
-TARGETED = [test_power_loss_model, test_txlog_sync_failure, test_rotation_failures, test_set_ttl_log_failure,
+SHIM_CHILD = r"""
+import os, signal, sys
+d = sys.argv[1]
+p = lambda name: os.path.join(d, name)
+def synced_dir():
+    fd = os.open(d, os.O_RDONLY)
+    os.fsync(fd)
+    os.close(fd)
+def failing(call, *args):
+    try:
+        call(*args)
+    except OSError:
+        return
+    sys.exit(f"{call.__name__} did not fail")
+step = sys.argv[2]
+if step == "rename-open-fd":
+    # The rule names the file's new name; the fd was opened under the old one
+    fd = os.open(p("f.tmp"), os.O_CREAT | os.O_WRONLY, 0o644)
+    os.pwrite(fd, b"a", 0)
+    os.rename(p("f.tmp"), p("f"))
+    os.pwrite(fd, b"b", 1)
+    failing(os.fdatasync, fd)
+elif step == "dir-errdrop":
+    fd = os.open(p("old.tmp"), os.O_CREAT | os.O_WRONLY, 0o644)
+    os.fsync(fd)
+    os.close(fd)
+    synced_dir()  # 1: old.tmp is durable
+    fd = os.open(p("new"), os.O_CREAT | os.O_WRONLY, 0o644)
+    os.close(fd)
+    os.rename(p("old.tmp"), p("old"))
+    dfd = os.open(d, os.O_RDONLY)
+    failing(os.fsync, dfd)  # 2: errdrop
+    os.close(dfd)
+    print(" ".join(sorted(n for n in os.listdir(d) if ".fibak" not in n)))
+elif step == "many-files":
+    for i in range(1500):
+        fd = os.open(p(f"m{i}"), os.O_CREAT | os.O_WRONLY, 0o644)
+        os.pwrite(fd, b"x", 0)
+        os.fdatasync(fd)
+        os.close(fd)
+        if i % 100 == 99:
+            synced_dir()  # the shim holds at most 1024 unsynced directory ops
+elif step == "exec":
+    fd = os.open(p("e"), os.O_CREAT | os.O_WRONLY, 0o644)
+    os.pwrite(fd, b"durable", 0)
+    os.fdatasync(fd)
+    os.pwrite(fd, b"+lost", 7)
+    os.close(fd)
+    synced_dir()
+    os.close(os.open(p("never-synced"), os.O_CREAT | os.O_WRONLY, 0o644))
+    os.execv(sys.executable, [sys.executable, "-c", sys.argv[3], d, "after-exec"])
+elif step == "after-exec":
+    os.kill(os.getpid(), signal.SIGUSR2)  # power loss
+    signal.pause()
+"""
+
+
+def test_shim_model_details(scn, workdir, port, name):
+    """Checks the shim's bookkeeping directly, with a small Python process doing the
+    disk calls: a rename renames the fds open on it, errdrop on a directory fsync
+    undoes the directory's unsynced entries, closed files don't pile up, and power
+    loss after an exec still loses what was not synced before it."""
+    def run(step, rules="", powerloss=False):
+        case = scn.new_case(workdir, f"{name}-{step}")
+        data = os.path.join(case, "shim")  # an empty dir, not the base image
+        os.makedirs(data)
+        trace = os.path.join(case, "trace")
+        env = dict(os.environ, LD_PRELOAD=SHIM, FAULTFS_DIR=data, FAULTFS_TRACE=trace,
+                   FAULTFS_RULES=rules, FAULTFS_POWERLOSS="1" if powerloss else "0")
+        proc = subprocess.run([sys.executable, "-c", SHIM_CHILD, data, step, SHIM_CHILD], env=env,
+                              capture_output=True, text=True, timeout=60)
+        with open(trace) as f:
+            return proc, data, f.read()
+
+    proc, _, trace = run("rename-open-fd", "fdatasync:f:1:err")
+    assert proc.returncode == 0, f"rename-open-fd: {proc.stderr}"
+    assert "pwrite f\n" in trace and "FIRED fdatasync:f:1:err" in trace, \
+        f"calls through an fd opened before a rename are not matched under the new name: {trace!r}"
+
+    proc, _, _ = run("dir-errdrop", "fsync:@dir:2:errdrop")
+    assert proc.returncode == 0, f"dir-errdrop: {proc.stderr}"
+    assert proc.stdout.split() == ["old.tmp"], \
+        f"errdrop on a directory fsync kept its unsynced entries: {proc.stdout!r}"
+
+    proc, _, _ = run("many-files")
+    assert proc.returncode == 0, f"1500 synced and closed files: rc={proc.returncode} {proc.stderr}"
+
+    proc, data, _ = run("exec", powerloss=True)
+    assert proc.returncode == -signal.SIGKILL, f"exec: rc={proc.returncode} {proc.stderr}"
+    with open(os.path.join(data, "e"), "rb") as f:
+        content = f.read()
+    assert content == b"durable", f"power loss after exec kept unsynced data: {content!r}"
+    assert not os.path.exists(os.path.join(data, "never-synced")), \
+        "power loss after exec kept a file created before it without a directory fsync"
+
+
+TARGETED = [test_power_loss_model, test_shim_model_details, test_txlog_sync_failure, test_rotation_failures, test_set_ttl_log_failure,
             test_short_blob_write_leaves_no_garbage, test_failed_rotation_then_writes,
             test_catalog_rename_failure_reported]
 
