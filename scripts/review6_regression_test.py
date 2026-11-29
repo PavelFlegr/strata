@@ -293,7 +293,8 @@ def fill_subscriber_socket(writer, server_port, client_port):
 
 def test_resubscribe_keeps_queued_deltas(port):
     """Deltas of database A acknowledged before the re-SUBSCRIBE (after USE_DB B) belong
-    before its reply, so all of them must arrive, or the subscriber be disconnected."""
+    before its reply, so all of them must arrive. The subscriber reads and the writes are
+    durable, so the server has no reason to disconnect it: that fails the test too."""
     admin = Conn(port)
     for name in (b"sub_a", b"sub_b"):
         assert admin.rpc(OP_CREATE_DB, name_pay(name))[0] == OP_OK
@@ -328,23 +329,21 @@ def test_resubscribe_keeps_queued_deltas(port):
             elif rid == resubscribe_rid:
                 assert op == OP_OK, (op, pay[:8])
                 break
-        # Is the connection still open? (A disconnect is an allowed outcome.)
+        # The connection must still be open
         ping_rid = sub.send(OP_PING)
         while True:
             op, rid, pay = sub.read_frame()
             if rid == ping_rid and op != OP_DELTA:
                 break
-    except ConnectionError:  # EOF or reset; a timeout (OSError) still fails the test
+    except ConnectionError as e:  # EOF or reset
+        raise AssertionError(f"subscriber disconnected by the re-SUBSCRIBE ({len(delivered)} of {rows} "
+                             f"deltas delivered)") from e
+    finally:
         sub.close()
-        print(f"  [PASS] subscriber disconnected after the switch ({len(delivered)} of {rows} deltas delivered)")
-        return
-    sub.close()
 
     missing = rows - len(delivered & set(range(1, rows + 1)))
-    if missing:
-        known_failure(f"re-SUBSCRIBE after USE_DB dropped {missing} of {rows} queued deltas of the old "
-                      f"database and kept the connection open (sub_switch_db)")
-        return
+    assert missing == 0, (f"re-SUBSCRIBE after USE_DB dropped {missing} of {rows} queued deltas of the old "
+                          f"database (sub_switch_db)")
     print(f"  [PASS] all {rows} queued deltas of the old database arrive before the re-SUBSCRIBE reply")
 
 

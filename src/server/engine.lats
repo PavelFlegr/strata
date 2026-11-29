@@ -118,6 +118,12 @@
 (const TX_BUF_CAP 262144)
 (const MAX_SUBSCRIBERS 16)
 (const SUB_SEND_TIMEOUT_S 2)
+; Marks a free subscriber slot (SRV_SUB_FDS) and an empty staging buffer
+; (SRV_SUB_STAGE_FD). Not 0: a server started with stdin closed hands fd 0 to a client.
+(const SUB_NO_FD -1)
+; How long a re-SUBSCRIBE to another database may wait for the old database's
+; queued deltas to become durable before it gives up and disconnects
+(const SUB_SWITCH_DRAIN_MS 5000)
 ; Must hold every delta of the largest write, PUT_BATCH_MAX_ROWS rewrites at 2
 ; deltas of 56 bytes each (280000 bytes), with room for backlog: deltas are only
 ; sent once the whole batch is durable.
@@ -1839,10 +1845,10 @@
 ; a lost or truncated delta would silently desync its stream.
 (fn sub_disconnect_locked (slot)
   (let sfd (load64 (+ SRV_SUB_FDS (* slot 8))))
-  (if (> sfd 0)
+  (if (!= sfd SUB_NO_FD)
     (do
       (shutdown sfd SHUT_RDWR)
-      (store64 (+ SRV_SUB_FDS (* slot 8)) 0)
+      (store64 (+ SRV_SUB_FDS (* slot 8)) SUB_NO_FD)
       (store64 (+ SRV_SUB_DBS (* slot 8)) 0)
       (store64 (+ SRV_SUB_QLEN (* slot 8)) 0)
       (atomic_add64 SRV_SUB_COUNT -1)
@@ -1888,6 +1894,31 @@
   (return 1)
 )
 
+; Caller holds the slot's send and queue locks, and has written everything staged
+; before. Moves the durable deltas at the head of sfd's queue, at most max_bytes of
+; them, into the staging buffer. Returns the bytes staged.
+(fn sub_stage_ready_locked (slot sfd max_bytes)
+  (if (!= (load64 (+ SRV_SUB_FDS (* slot 8))) sfd) (return 0))
+  (let qlen (load64 (+ SRV_SUB_QLEN (* slot 8))))
+  (let n (sub_ready_bytes_locked slot))
+  (if (> n max_bytes) (set n max_bytes))
+  (if (<= n 0) (return 0))
+  (let qbuf (+ SRV_SUB_QBUF (* slot SUB_QUEUE_CAP)))
+  (memcpy (+ SRV_SUB_SBUF (* slot SUB_QUEUE_CAP)) qbuf n)
+  (store64 (+ SRV_SUB_STAGE_FD (* slot 8)) sfd)
+  (store64 (+ SRV_SUB_STAGE_LEN (* slot 8)) n)
+  (store64 (+ SRV_SUB_STAGE_OFF (* slot 8)) 0)
+  ; Keep the rest queued, in order
+  (if (> qlen n)
+    (do
+      (memmove qbuf (+ qbuf n) (- qlen n))
+      (memmove (sub_delta_pos slot 0) (sub_delta_pos slot (udiv n 56)) (* (udiv (- qlen n) 56) 16))
+    )
+  )
+  (store64 (+ SRV_SUB_QLEN (* slot 8)) (- qlen n))
+  (return n)
+)
+
 ; Caller holds the slot's send lock. Writes the durable queued deltas without
 ; blocking. What the socket won't take stays staged for a later flush; only a
 ; subscriber whose queue overflows is disconnected (queue_delta). Returns 1 if
@@ -1897,30 +1928,11 @@
   (pthread_mutex_lock ql)
   (let sfd (load64 (+ SRV_SUB_FDS (* slot 8))))
   (pthread_mutex_unlock ql)
-  (if (<= sfd 0) (return 0))
+  (if (== sfd SUB_NO_FD) (return 0))
   ; The fd can't be closed meanwhile: the connection unregisters under the send lock
   (if (== (sub_send_staged slot sfd MSG_DONTWAIT_NOSIGNAL) 0) (return 1))
   (pthread_mutex_lock ql)
-  (let qlen (load64 (+ SRV_SUB_QLEN (* slot 8))))
-  (let n (sub_ready_bytes_locked slot))
-  (if (!= (load64 (+ SRV_SUB_FDS (* slot 8))) sfd) (set n 0))
-  (let qbuf (+ SRV_SUB_QBUF (* slot SUB_QUEUE_CAP)))
-  (if (> n 0)
-    (do
-      (memcpy (+ SRV_SUB_SBUF (* slot SUB_QUEUE_CAP)) qbuf n)
-      (store64 (+ SRV_SUB_STAGE_FD (* slot 8)) sfd)
-      (store64 (+ SRV_SUB_STAGE_LEN (* slot 8)) n)
-      (store64 (+ SRV_SUB_STAGE_OFF (* slot 8)) 0)
-      ; Keep the not-yet-durable tail queued, in order
-      (if (> qlen n)
-        (do
-          (memmove qbuf (+ qbuf n) (- qlen n))
-          (memmove (sub_delta_pos slot 0) (sub_delta_pos slot (udiv n 56)) (* (udiv (- qlen n) 56) 16))
-        )
-      )
-      (store64 (+ SRV_SUB_QLEN (* slot 8)) (- qlen n))
-    )
-  )
+  (let n (sub_stage_ready_locked slot sfd SUB_QUEUE_CAP))
   (pthread_mutex_unlock ql)
   (if (<= n 0) (return 0))
   (return (== (sub_send_staged slot sfd MSG_DONTWAIT_NOSIGNAL) 0))
@@ -1966,7 +1978,7 @@
     (let ql (sub_queue_lock si))
     (pthread_mutex_lock ql)
     (let sfd (load64 (+ SRV_SUB_FDS (* si 8))))
-    (if (&& (> sfd 0) (== (load64 (+ SRV_SUB_DBS (* si 8))) db_id))
+    (if (&& (!= sfd SUB_NO_FD) (== (load64 (+ SRV_SUB_DBS (* si 8))) db_id))
       (do
         (let qn (load64 (+ SRV_SUB_QLEN (* si 8))))
         (if (> (+ qn 56) SUB_QUEUE_CAP)
@@ -5206,13 +5218,13 @@
   (while (< si MAX_SUBSCRIBERS)
     ; Peek first: a taken slot's send lock can be held for as long as its subscriber
     ; is slow to read. The locked check below decides.
-    (if (== (load64 (+ SRV_SUB_FDS (* si 8))) 0)
+    (if (== (load64 (+ SRV_SUB_FDS (* si 8))) SUB_NO_FD)
       (do
         (let ql (sub_queue_lock si))
         ; Lock order is send, then queue
         (pthread_mutex_lock (sub_send_lock si))
         (pthread_mutex_lock ql)
-        (if (== (load64 (+ SRV_SUB_FDS (* si 8))) 0)
+        (if (== (load64 (+ SRV_SUB_FDS (* si 8))) SUB_NO_FD)
           (do
             (store64 (+ SRV_SUB_FDS (* si 8)) fd)
             (store64 (+ SRV_SUB_DBS (* si 8)) db_id)
@@ -5239,12 +5251,12 @@
   (pthread_mutex_lock (sub_send_lock slot))
   ; Complete a partly written delta (later replies follow it on this socket)
   (if (== (sub_send_staged slot fd MSG_NOSIGNAL) 0) (shutdown fd SHUT_RDWR))
-  (if (== (load64 (+ SRV_SUB_STAGE_FD (* slot 8))) fd) (store64 (+ SRV_SUB_STAGE_FD (* slot 8)) 0))
+  (if (== (load64 (+ SRV_SUB_STAGE_FD (* slot 8))) fd) (store64 (+ SRV_SUB_STAGE_FD (* slot 8)) SUB_NO_FD))
   (let ql (sub_queue_lock slot))
   (pthread_mutex_lock ql)
   (if (== (load64 (+ SRV_SUB_FDS (* slot 8))) fd)
     (do
-      (store64 (+ SRV_SUB_FDS (* slot 8)) 0)
+      (store64 (+ SRV_SUB_FDS (* slot 8)) SUB_NO_FD)
       (store64 (+ SRV_SUB_DBS (* slot 8)) 0)
       (store64 (+ SRV_SUB_QLEN (* slot 8)) 0)
       (atomic_add64 SRV_SUB_COUNT -1)
@@ -5266,22 +5278,65 @@
   (return db_id)
 )
 
-; Moves fd's subscription to db_id and sends the reply. Deltas carry no database
-; id, so the reply has to be the boundary: the send lock is held from before the
-; switch until it is out, putting every old delta before it and new ones after.
-(fn sub_switch_db (slot fd db_id rep rlen)
-  (pthread_mutex_lock (sub_send_lock slot))
-  (let ok (sub_send_staged slot fd MSG_NOSIGNAL))
-  (pthread_mutex_lock (sub_queue_lock slot))
-  (if (== (load64 (+ SRV_SUB_FDS (* slot 8))) fd)
-    (do
-      (store64 (+ SRV_SUB_DBS (* slot 8)) db_id)
-      (store64 (+ SRV_SUB_QLEN (* slot 8)) 0)
+; Caller holds the slot's send lock. Writes the first old_bytes of fd's queue (and
+; whatever is already staged), waiting as needed for their row writes to become
+; durable: the writers that queued them flush their WALs right after, without any
+; lock held here. Sends block, each one bounded by the subscriber's SO_SNDTIMEO.
+; Returns 1 once all are out, 0 if the socket failed, the slot was lost or the
+; next delta stayed undurable for SUB_SWITCH_DRAIN_MS.
+(fn sub_drain_queue_head (slot fd old_bytes)
+  (let ql (sub_queue_lock slot))
+  (let deadline (+ (now_ms) SUB_SWITCH_DRAIN_MS))
+  (while (== 1 1)
+    (if (== (sub_send_staged slot fd MSG_NOSIGNAL) 0) (return 0))
+    (if (<= old_bytes 0) (return 1))
+    (pthread_mutex_lock ql)
+    (let owned (== (load64 (+ SRV_SUB_FDS (* slot 8))) fd))
+    (let n 0)
+    (if owned (set n (sub_stage_ready_locked slot fd old_bytes)))
+    (pthread_mutex_unlock ql)
+    (if (! owned) (return 0))
+    (if (> n 0)
+      (do
+        (set old_bytes (- old_bytes n))
+        (set deadline (+ (now_ms) SUB_SWITCH_DRAIN_MS))
+      )
+      (do
+        (if (> (now_ms) deadline) (return 0))
+        (usleep 1000)
+      )
     )
   )
-  (pthread_mutex_unlock (sub_queue_lock slot))
-  (if (|| (== ok 0) (== (send_exact fd rep rlen) 0)) (shutdown fd SHUT_RDWR))
+  (return 0)
+)
+
+; Moves fd's subscription to db_id and sends the reply. Deltas carry no database
+; id, so the reply has to be the boundary: the send lock is held from before the
+; switch until it is out. Every delta queued for the old database (sent or not,
+; durable or not) goes out before the reply and new ones after it; if that can't
+; be done the subscriber is disconnected rather than silently missing some.
+(fn sub_switch_db (slot fd db_id rep rlen)
+  (pthread_mutex_lock (sub_send_lock slot))
+  (let ql (sub_queue_lock slot))
+  (pthread_mutex_lock ql)
+  (let owned (== (load64 (+ SRV_SUB_FDS (* slot 8))) fd))
+  ; Everything queued so far is the old database's; later deltas queue behind it
+  (let old_bytes (load64 (+ SRV_SUB_QLEN (* slot 8))))
+  (if owned (store64 (+ SRV_SUB_DBS (* slot 8)) db_id))
+  (pthread_mutex_unlock ql)
+  (let ok 0)
+  (if (&& owned (== (sub_drain_queue_head slot fd old_bytes) 1)) (set ok (send_exact fd rep rlen)))
+  (if (== ok 0)
+    (do
+      (pthread_mutex_lock ql)
+      (if (== (load64 (+ SRV_SUB_FDS (* slot 8))) fd) (sub_disconnect_locked slot))
+      (pthread_mutex_unlock ql)
+      (shutdown fd SHUT_RDWR)
+    )
+  )
   (pthread_mutex_unlock (sub_send_lock slot))
+  ; New-database deltas queued while the send lock was held
+  (if (== ok 1) (sub_try_flush slot))
   (return 0)
 )
 
@@ -6730,10 +6785,25 @@
 )
 
 
+; Marks every subscriber slot free and its staging buffer empty
+(fn sub_slots_reset ()
+  (let si 0)
+  (while (< si MAX_SUBSCRIBERS)
+    (store64 (+ SRV_SUB_FDS (* si 8)) SUB_NO_FD)
+    (store64 (+ SRV_SUB_DBS (* si 8)) 0)
+    (store64 (+ SRV_SUB_QLEN (* si 8)) 0)
+    (store64 (+ SRV_SUB_STAGE_FD (* si 8)) SUB_NO_FD)
+    (set si (+ si 1))
+  )
+  (store64 SRV_SUB_COUNT 0)
+  (return 0)
+)
+
 ; Resets process-global engine state so repeated init/close cycles (e.g. embedded
 ; libstrata) never inherit stale durable counts, PITR sequence, or reservations.
 (fn engine_reset_globals ()
   (memset SRV_SHARD_DURABLE_RECS 0 128)
+  (sub_slots_reset)
   (memset SRV_PENDING_FREE 0 512)
   (store64 SRV_PITR_SEQ 0)
   (store64 SRV_BLOB_RESERVED_BYTES 0)
