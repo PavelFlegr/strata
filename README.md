@@ -71,7 +71,9 @@ Measured on the same Linux x86-64 host (localhost, 30,000-row table, PostgreSQL 
 | 1-client `GET` (50k ops, unpipelined) | **37,869 ops/s** *(p50 24.6 µs, p99 48.1 µs)* | 35,250 ops/s *(p50 26.0 µs, p99 52.1 µs)* | 19,768 ops/s *(p50 47.8 µs, p99 87.8 µs)* | **1.9×** |
 | 16-client `GET` (160k ops, unpipelined) | **211,375 ops/s** *(p50 63.0 µs, p99 270.4 µs)* | 211,111 ops/s *(p50 65.4 µs, p99 219.8 µs)* | 129,965 ops/s *(p50 107.5 µs, p99 357.1 µs)* | **1.6×** |
 | 1-client async `MUTATE` (`--no-sync` vs `sync_commit=off`) | **26,122 ops/s** *(p50 28.6 µs, p99 55.8 µs)* | 26,035 ops/s *(p50 29.6 µs, p99 61.8 µs)* | 17,087 ops/s *(p50 55.2 µs, p99 104.2 µs)* | **1.5×** |
-| 1-client durable `MUTATE` (`fdatasync` vs `sync_commit=on`) | **24,504 ops/s** *(p50 31.1 µs, p99 60.5 µs)* | 23,057 ops/s *(p50 35.7 µs, p99 66.4 µs)* | 182 ops/s *(p50 5,650 µs, p99 9,018 µs)* | **135×** |
+| 1-client durable `MUTATE` (`fdatasync` vs `sync_commit=on`)¹ | 153 ops/s *(p50 6,368 µs, p99 12,001 µs)* | 156 ops/s *(p50 6,271 µs, p99 10,508 µs)* | **182 ops/s** *(p50 5,650 µs, p99 9,018 µs)* | 0.8× |
+
+¹ Re-measured 2026-11-30 on the same host, under other load. The earlier figure (24,504 ops/s, p50 31 µs) came from a server that was not syncing; `bench/main.go` now prints a `DURABLE_CHECK` line that compares the durable p50 with the `fdatasync` time of the directory in `STRATA_BENCH_FSYNC_DIR` and flags such a run as `NOT-DURABLE`. One unpipelined client waits for one `fdatasync` per write, so neither system can beat the disk here; group commit pays off with concurrent clients (below).
 
 ### Pipelined & Concurrent Throughput (`pipe_bench.go`, `pg_pipe_bench.go`, `fast_client.lats`)
 
