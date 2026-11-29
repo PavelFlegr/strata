@@ -234,8 +234,6 @@
 (global SRV_VIEWS (struct ViewRegistry))
 (global SRV_CONS (struct ConstraintSet))
 (global SRV_FTS (struct FtsIndex))
-; Blob writes that could not be indexed because the FTS index was full
-(global SRV_FTS_REJECTED 8)
 (global SRV_RBAC (struct RbacStore))
 (global SRV_RAFT (struct RaftNode))
 (global SRV_RAFT_FD 8)
@@ -1026,27 +1024,15 @@
   (return (meta_record_write nfd wpg key (load64 lb) 0 0 0 META_STANDALONE bp (load64 lb)))
 )
 
-; Appends every live entry. Full-text indexed blobs go first: when the index is full,
-; the docs it holds now are then the ones a replay of the new log indexes too.
+; Appends every live entry.
 (fn meta_rewrite_entries (nfd wpg is_blob)
   (let st (struct LgIndexState) TTL_IDX)
   (if (!= is_blob 0) (set st BLOBS_IDX))
-  (let pass 0)
-  (while (< pass 2)
-    (let i 0)
-    (while (< i (arrow st capacity))
-      (let sk (load64 (+ (arrow st keys) (* i 8))))
-      (if (> sk 0)
-        (do
-          (let key (- sk 1))
-          (let this_pass 0)
-          (if (&& (!= is_blob 0) (== (idx (arrow SRV_FTS doc_keys) (fts_doc_slot SRV_FTS key)) 0)) (set this_pass 1))
-          (if (&& (== pass this_pass) (== (meta_rewrite_entry nfd wpg key is_blob) 0)) (return 0))
-        )
-      )
-      (set i (+ i 1))
-    )
-    (set pass (+ pass 1))
+  (let i 0)
+  (while (< i (arrow st capacity))
+    (let sk (load64 (+ (arrow st keys) (* i 8))))
+    (if (&& (> sk 0) (== (meta_rewrite_entry nfd wpg (- sk 1) is_blob) 0)) (return 0))
+    (set i (+ i 1))
   )
   (return 1)
 )
@@ -1252,18 +1238,22 @@
   (return cnt)
 )
 
+; Makes key's blob searchable, replacing what was indexed for it before. The index is
+; sized for every blob the store can hold (checked at startup), so it is never full.
+(fn fts_index_blob (key data blen)
+  (if (== (fts_index_doc SRV_FTS key data blen) 0) (fatal_exit "FTS index full"))
+  (return 0)
+)
+
 ; Startup replay of one blob log record. The FTS index is in-memory only and is
-; rebuilt by replaying its updates in log order, which is the order they were
-; applied live (both happen under META_RWLOCK). So the rebuilt index is exactly the
-; live one, including which docs were left out because it was full (after a log
-; rewrite, see meta_rewrite_entries, a left-out doc may get indexed if it now fits).
+; rebuilt by replaying its updates (under META_RWLOCK when live).
 ; Room freed by a not-yet-durable delete is never reused (SRV_PENDING_FREE), so what
 ; replay recovers always fits; if not, starting would lose an acknowledged blob.
 (fn blob_replay_upsert (key data blen)
   (if (< (blobs_upsert_with_compact key data blen) 0)
     (fatal_exit "blob store full while replaying the blob log")
   )
-  (if (== (fts_index_doc SRV_FTS key data blen) 0) (atomic_add64 SRV_FTS_REJECTED 1))
+  (fts_index_blob key data blen)
   (return 0)
 )
 
@@ -1941,15 +1931,7 @@
     (do
       (let brc (blob_replace id (arrow m bptr) blen lsn k1 k2))
       (if (!= brc 0) (return (- 0 brc)))
-      ; fts_index_doc replaces the doc's previous postings itself
-      (if (== (fts_index_doc SRV_FTS id (arrow m bptr) blen) 0)
-        (do
-          (atomic_add64 SRV_FTS_REJECTED 1)
-          (printf "[strata-lats] FTS index full (%lld postings): db %lld key %lld is not searchable\n"
-                  FTS_MAX_POSTINGS (key_db_id id) (unscope_key id) 0)
-          (fflush 0)
-        )
-      )
+      (fts_index_blob id (arrow m bptr) blen)
       (set coupled 1)
     )
   )
@@ -3527,11 +3509,11 @@
 ; records; the reply cap is applied by the caller, after this filtering. Stores the
 ; count at out_count; returns the records (caller frees), or 0 if out of memory.
 (fn fts_live_hits (db_id query qlen after out_count)
-  ; Each matching doc owns at least one posting, so this holds every match
-  (let ids (calloc FTS_MAX_POSTINGS 8))
+  ; A doc matches at most once, so this holds every match
+  (let ids (calloc FTS_MAX_DOCS 8))
   (if (== ids 0) (return 0))
   (pthread_rwlock_rdlock META_RWLOCK)
-  (let found (fts_search_term_db SRV_FTS query qlen db_id ids FTS_MAX_POSTINGS))
+  (let found (fts_search_term_db SRV_FTS query qlen db_id ids FTS_MAX_DOCS))
   (pthread_rwlock_unlock META_RWLOCK)
   (let rows (calloc (+ found 1) 24))
   (let n 0)
@@ -5440,18 +5422,6 @@
   (return cnt)
 )
 
-; Startup: reports blob writes that could not be indexed while replaying them.
-(fn report_fts_overflow ()
-  (if (> (load64 SRV_FTS_REJECTED) 0)
-    (do
-      (printf "[strata-lats] FTS index full (%lld postings): %lld replayed blob writes are not searchable\n"
-              FTS_MAX_POSTINGS (load64 SRV_FTS_REJECTED) 0 0)
-      (fflush 0)
-    )
-  )
-  (return 0)
-)
-
 (fn main (argc argv)
   ; Ignore SIGPIPE (13) so a client closing its socket mid-pipeline never kills the server
   (signal 13 1)
@@ -5732,7 +5702,10 @@
   (snprintf bpath 512 "%s.blobs" data_path 0 0)
   (store64 SRV_BLOB_FD (open bpath O_RDWR_CREAT FILE_MODE))
   (if (|| (< (load64 SRV_TTL_FD) 0) (< (load64 SRV_BLOB_FD) 0)) (fatal_exit "cannot open blob/TTL logs"))
-  ; Blob log replay rebuilds the FTS index as it goes
+  ; Blob log replay rebuilds the FTS index as it goes. Each live blob is one doc, so
+  ; these bounds are what keeps the index from ever filling up (see FTS_MAX_POSTINGS)
+  (assert (<= BLOBS_CAP FTS_MAX_DOCS))
+  (assert (<= (+ BLOB_ARENA_CAP BLOBS_CAP) (* 3 FTS_MAX_POSTINGS)))
   (fts_init SRV_FTS)
   ; Shards are replayed, so coupled blob/TTL records can be checked against them
   (recover_ttls_from_disk ttl_path)
@@ -5767,7 +5740,6 @@
   (if (< (recover_txlog) 0) (fatal_exit "cannot replay committed TX/batch from .txlog"))
   (purge_orphan_meta BLOBS_IDX 1)
   (purge_orphan_meta TTL_IDX 0)
-  (report_fts_overflow)
   ; Logs left mostly dead by the last run are compacted before serving
   (store64 SRV_BLOB_COMPACT_AT BLOB_LOG_COMPACT_MIN)
   (store64 SRV_TTL_COMPACT_AT TTL_LOG_COMPACT_MIN)

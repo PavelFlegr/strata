@@ -23,7 +23,7 @@ A fast, multi-database key-value & relational storage server written in [Lattice
 - **Queries:**
   - `EVAL_PLAN` and `READ_VIEW` return a snapshot: all shard read locks are held together while the rows are copied (writers wait meanwhile). Rows are ordered by key. `EVAL_PLAN` returns at most 4096 rows per page.
   - `DEFINE_VIEW` takes `[name][col u8][op u8][value i64]`, the filter part being optional; a column above 2, an unknown op or a partial filter gives `400`.
-  - `FTS_SEARCH` returns rows whose blob contains every word of the query (words are alphanumeric runs of 2+ characters; queries over 1024 bytes get `400`), at most 64 per reply, ordered by key; expired rows don't count towards the cap.
+  - `FTS_SEARCH` returns rows whose blob contains every word of the query (words are alphanumeric runs of 2+ characters; queries over 1024 bytes get `400`), at most 64 per reply, ordered by key; expired rows don't count towards the cap. Every stored blob is searchable: the in-memory index is sized for a full blob store, and uses memory in proportion to what is stored (it reserves about 430 MiB of address space).
   - Truncation: a `READ_VIEW` (1000 rows) or `FTS_SEARCH` (64 hits) reply that left results out ends with one extra byte `1` after the `count` entries; complete replies carry no extra byte. To fetch the next page, append `[last key i64]` to the request. Pages are separate requests, so they are not one snapshot.
   - `VERIFY` replies `checked` = WAL records whose CRC was verified (rows already checkpointed have none) and `corrupted`; `strata-lats-cli verify` exits non-zero if `corrupted` > 0.
 - **Transactions:**

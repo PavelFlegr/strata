@@ -219,35 +219,59 @@
   (return 1)
 )
 
-(const FTS_MAX_POSTINGS 16384)
-; doc_id -> first posting, open-addressed. Only docs with at least one posting have
-; an entry, so at most FTS_MAX_POSTINGS slots are used: the table never fills.
-(const FTS_DOC_SLOTS 32768)
-(const FTS_DOC_MASK 32767)
+; The index is sized so that it cannot fill while it holds at most FTS_MAX_DOCS docs
+; and 32 MiB of text (the server's blob store): a token is 2+ characters and needs a
+; separator before the next one, so all docs together have at most
+; (bytes + docs) / 3 postings. Postings are only touched once handed out, so an
+; index costs memory in proportion to its contents, not to this bound.
+(const FTS_MAX_DOCS 32768)
+(const FTS_MAX_POSTINGS 11195734)
+; doc_id -> first posting, open-addressed; twice FTS_MAX_DOCS, so probes stay short
+(const FTS_DOC_SLOTS 65536)
+(const FTS_DOC_MASK 65535)
+(const FTS_TOKEN_BUCKETS 65536)
+(const FTS_TOKEN_MASK 65535)
+; Distinct words one search may have; more than a 1024-byte query can hold
+(const FTS_MAX_QUERY_TOKENS 512)
+(const FTS_QUERY_TOKEN_BYTES 4096) ; 8 per token
 (const FTS_NONE -1)
 
 (struct FtsPosting
-  (used i64)
   (token i64)
   (doc_id i64)
   ; Used: the doc's next posting. Free: the next free slot. FTS_NONE ends either list.
   (next i64)
+  ; Neighbours in the token bucket's list, which searches walk
+  (bucket_prev i64)
+  (bucket_next i64)
 )
 
 ; Each doc's postings are chained through `next`, so adding and removing a doc
-; costs time proportional to its own postings, not to the whole index.
+; costs time proportional to its own postings, not to the whole index. They are
+; also on their token's bucket list, so a search visits only that bucket.
 (struct FtsIndex
-  (count i64)      ; slots [0, count) have been handed out; searches scan only these
+  (count i64)      ; slots [0, count) have been handed out
   (live i64)       ; used postings
   (free_head i64)  ; freed slots below count, reused before count grows
-  (postings (array FTS_MAX_POSTINGS FtsPosting))
+  (posting_cap i64) ; FTS_MAX_POSTINGS; tests lower it to reach the full case
+  (token_heads (array FTS_TOKEN_BUCKETS i64))
   (doc_keys (array FTS_DOC_SLOTS i64))   ; doc_id + 1, 0 = empty slot
   (doc_heads (array FTS_DOC_SLOTS i64))  ; first posting of that doc
+  (postings (array FTS_MAX_POSTINGS FtsPosting))
 )
 
+; Leaves the postings untouched: zeroing them would commit their memory.
 (fn fts_init ((f FtsIndex))
-  (mem_zero f (sizeof FtsIndex))
+  (set (arrow f count) 0)
+  (set (arrow f live) 0)
   (set (arrow f free_head) FTS_NONE)
+  (set (arrow f posting_cap) FTS_MAX_POSTINGS)
+  (let i 0)
+  (while (< i FTS_TOKEN_BUCKETS)
+    (set (idx (arrow f token_heads) i) FTS_NONE)
+    (set i (+ i 1))
+  )
+  (mem_zero (arrow f doc_keys) (* FTS_DOC_SLOTS 8))
   (return 0)
 )
 
@@ -311,23 +335,52 @@
   (return 0)
 )
 
-; Adds the (token, doc) posting. Returns 1 if it is present afterwards (including
-; when it already was, even with the index full), 0 if the index is full.
+(fn fts_bucket_push ((f FtsIndex) posting_idx)
+  (let p (struct FtsPosting) (idx (arrow f postings) posting_idx))
+  (let bucket (& (arrow p token) FTS_TOKEN_MASK))
+  (let head (idx (arrow f token_heads) bucket))
+  (set (arrow p bucket_prev) FTS_NONE)
+  (set (arrow p bucket_next) head)
+  (if (!= head FTS_NONE) (set (arrow (idx (arrow f postings) head) bucket_prev) posting_idx))
+  (set (idx (arrow f token_heads) bucket) posting_idx)
+  (return 0)
+)
+
+(fn fts_bucket_unlink ((f FtsIndex) posting_idx)
+  (let p (struct FtsPosting) (idx (arrow f postings) posting_idx))
+  (let prev (arrow p bucket_prev))
+  (let next (arrow p bucket_next))
+  (if (== prev FTS_NONE)
+    (set (idx (arrow f token_heads) (& (arrow p token) FTS_TOKEN_MASK)) next)
+    (set (arrow (idx (arrow f postings) prev) bucket_next) next)
+  )
+  (if (!= next FTS_NONE) (set (arrow (idx (arrow f postings) next) bucket_prev) prev))
+  (return 0)
+)
+
+; 1 if the doc's newest postings in the token's bucket include the token. Bucket
+; lists are newest first, so during one fts_index_doc call (which starts with none of
+; the doc's postings) this finds every repeated word without walking the whole doc.
+(fn fts_just_added ((f FtsIndex) tok_hash doc_id)
+  (let i (idx (arrow f token_heads) (& tok_hash FTS_TOKEN_MASK)))
+  (while (!= i FTS_NONE)
+    (let p (struct FtsPosting) (idx (arrow f postings) i))
+    (if (!= (arrow p doc_id) doc_id) (return 0))
+    (if (== (arrow p token) tok_hash) (return 1))
+    (set i (arrow p bucket_next))
+  )
+  (return 0)
+)
+
+; Adds the (token, doc) posting unless fts_just_added finds it: callers add all of a
+; doc's tokens in one go. Returns 1 if it is present afterwards (even with the index
+; full), 0 if the index is full.
 (fn fts_add_posting ((f FtsIndex) tok_hash doc_id)
+  (if (== (fts_just_added f tok_hash doc_id) 1) (return 1))
   (let dslot (fts_doc_slot f doc_id))
   (let has_doc (!= (idx (arrow f doc_keys) dslot) 0))
-  (if has_doc
-    (do
-      (let posting_idx (idx (arrow f doc_heads) dslot))
-      (while (!= posting_idx FTS_NONE)
-        (let p (struct FtsPosting) (idx (arrow f postings) posting_idx))
-        (if (== (arrow p token) tok_hash) (return 1))
-        (set posting_idx (arrow p next))
-      )
-    )
-  )
-  (if (>= (arrow f live) FTS_MAX_POSTINGS) (return 0))
-  ; Not full, so either a freed slot exists or count < FTS_MAX_POSTINGS
+  (if (>= (arrow f live) (arrow f posting_cap)) (return 0))
+  ; Not full, so either a freed slot exists or count < posting_cap
   (let dst (arrow f free_head))
   (if (== dst FTS_NONE)
     (do
@@ -339,8 +392,8 @@
   (let np (struct FtsPosting) (idx (arrow f postings) dst))
   (set (arrow np token) tok_hash)
   (set (arrow np doc_id) doc_id)
-  (set (arrow np used) 1)
   (set (arrow np next) FTS_NONE)
+  (fts_bucket_push f dst)
   (if has_doc
     (set (arrow np next) (idx (arrow f doc_heads) dslot))
     (set (idx (arrow f doc_keys) dslot) (+ doc_id 1))
@@ -360,7 +413,7 @@
   (while (!= posting_idx FTS_NONE)
     (let p (struct FtsPosting) (idx (arrow f postings) posting_idx))
     (let next (arrow p next))
-    (set (arrow p used) 0)
+    (fts_bucket_unlink f posting_idx)
     (set (arrow p next) (arrow f free_head))
     (set (arrow f free_head) posting_idx)
     (set removed (+ removed 1))
@@ -368,7 +421,7 @@
   )
   (fts_doc_unlink f dslot)
   (set (arrow f live) (- (arrow f live) removed))
-  ; An empty index starts over so searches don't keep scanning freed slots
+  ; An empty index starts over, so it reuses the memory it has already touched
   (if (== (arrow f live) 0)
     (do
       (set (arrow f count) 0)
@@ -420,49 +473,86 @@
   (return 1)
 )
 
-(fn fts_doc_has_token ((f FtsIndex) doc_id tok_hash)
-  (let dslot (fts_doc_slot f doc_id))
-  (if (== (idx (arrow f doc_keys) dslot) 0) (return 0))
-  (let posting_idx (idx (arrow f doc_heads) dslot))
-  (while (!= posting_idx FTS_NONE)
-    (let p (struct FtsPosting) (idx (arrow f postings) posting_idx))
-    (if (== (arrow p token) tok_hash) (return 1))
-    (set posting_idx (arrow p next))
+; Position of tok_hash in the ascending array, or where it would be inserted.
+(fn fts_token_pos (tokens n tok_hash)
+  (let lo 0)
+  (let hi n)
+  (while (< lo hi)
+    (let mid (>>> (+ lo hi) 1))
+    (if (< (load64 (+ tokens (* mid 8))) tok_hash)
+      (set lo (+ mid 1))
+      (set hi mid)
+    )
   )
-  (return 0)
+  (return lo)
 )
 
-(fn fts_doc_has_all_tokens ((f FtsIndex) doc_id query qlen)
+; Stores the query's distinct token hashes, ascending, in out. Returns their number,
+; or -1 if there are more than FTS_MAX_QUERY_TOKENS.
+(fn fts_query_tokens (query qlen out)
+  (let n 0)
   (let wlen (array 8 u8))
   (let start (fts_next_token query qlen 0 wlen))
   (while (>= start 0)
-    (if (== (fts_doc_has_token f doc_id (fts_hash_token (+ query start) (load64 wlen))) 0) (return 0))
+    (let th (fts_hash_token (+ query start) (load64 wlen)))
+    (let pos (fts_token_pos out n th))
+    (if (|| (== pos n) (!= (load64 (+ out (* pos 8))) th))
+      (do
+        (if (== n FTS_MAX_QUERY_TOKENS) (return -1))
+        (let i n)
+        (while (> i pos)
+          (store64 (+ out (* i 8)) (load64 (+ out (* (- i 1) 8))))
+          (set i (- i 1))
+        )
+        (store64 (+ out (* pos 8)) th)
+        (set n (+ n 1))
+      )
+    )
     (set start (fts_next_token query qlen (+ start (load64 wlen)) wlen))
   )
-  (return 1)
+  (return n)
+)
+
+; One pass over the doc's postings (which hold distinct tokens), however many words
+; the query has: walking the doc once per word stalls on large docs.
+(fn fts_doc_has_all ((f FtsIndex) doc_id tokens n)
+  (let dslot (fts_doc_slot f doc_id))
+  (if (== (idx (arrow f doc_keys) dslot) 0) (return 0))
+  (let missing n)
+  (let posting_idx (idx (arrow f doc_heads) dslot))
+  (while (&& (> missing 0) (!= posting_idx FTS_NONE))
+    (let p (struct FtsPosting) (idx (arrow f postings) posting_idx))
+    (let pos (fts_token_pos tokens n (arrow p token)))
+    (if (&& (< pos n) (== (load64 (+ tokens (* pos 8))) (arrow p token)))
+      (set missing (- missing 1))
+    )
+    (set posting_idx (arrow p next))
+  )
+  (return (== missing 0))
 )
 
 (fn fts_search_term ((f FtsIndex) query qlen out_ids max_out)
   (return (fts_search_term_db f query qlen -1 out_ids max_out))
 )
 
-; Docs containing every token of query (none if it has no token). db_id -1 matches
-; every doc; otherwise only doc ids whose top 16 bits (the server's DB scope) equal
-; db_id, filtered BEFORE the max_out cap so DBs can't starve each other.
+; Docs containing every token of query (none if it has no token, or more than
+; FTS_MAX_QUERY_TOKENS distinct ones). db_id -1 matches every doc; otherwise only doc
+; ids whose top 16 bits (the server's DB scope) equal db_id, filtered BEFORE the
+; max_out cap so DBs can't starve each other.
 (fn fts_search_term_db ((f FtsIndex) query qlen db_id out_ids max_out)
-  (let wlen (array 8 u8))
-  (let first (fts_next_token query qlen 0 wlen))
-  (if (< first 0) (return 0))
-  ; A doc has at most one posting per token, so scanning the first token's
-  ; postings yields each candidate once
-  (let th (fts_hash_token (+ query first) (load64 wlen)))
+  (let tokens (array FTS_QUERY_TOKEN_BYTES u8))
+  (let n (fts_query_tokens query qlen tokens))
+  (if (<= n 0) (return 0))
+  ; A doc has at most one posting per token, so one token's postings yield each
+  ; candidate once
+  (let th (load64 tokens))
   (let found 0)
-  (let i 0)
-  (while (&& (< i (arrow f count)) (< found max_out))
+  (let i (idx (arrow f token_heads) (& th FTS_TOKEN_MASK)))
+  (while (&& (!= i FTS_NONE) (< found max_out))
     (let p (struct FtsPosting) (idx (arrow f postings) i))
-    (if (&& (!= (arrow p used) 0) (== (arrow p token) th))
+    (if (== (arrow p token) th)
       (if (|| (< db_id 0) (== (& (>>> (arrow p doc_id) 48) 0xFFFF) db_id))
-        (if (== (fts_doc_has_all_tokens f (arrow p doc_id) query qlen) 1)
+        (if (== (fts_doc_has_all f (arrow p doc_id) tokens n) 1)
           (do
             (store64 (+ out_ids (* found 8)) (arrow p doc_id))
             (set found (+ found 1))
@@ -470,7 +560,7 @@
         )
       )
     )
-    (set i (+ i 1))
+    (set i (arrow p bucket_next))
   )
   (return found)
 )
