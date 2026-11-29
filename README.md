@@ -208,11 +208,11 @@ Connections:
 - A port that another server is listening on is refused, also with `--uring` (whose `SO_REUSEPORT` sockets would otherwise share it).
 - A `--udp`, `--unix` or `--metrics-port` listener that can't be set up stops the server. An existing `--unix` path is replaced only if it is a socket nobody is listening on (as a killed server leaves it); paths over 107 bytes are refused.
 - `--max-connections N` (default 512) bounds open TCP, Unix socket and io_uring client connections; further ones are closed right after being accepted. In cluster mode, connections from a `--raft-peers` address may exceed it by 16, so clients can't keep a node's peers out.
-- `--unauth-timeout SECONDS` (default 10, `0` disables): with `--auth-secret`, a connection that has not authenticated is closed once it stays idle that long. It is an idle timeout, not a deadline: a client that keeps sending (for example `PING`) stays connected.
+- `--unauth-timeout SECONDS` (default 10, `0` disables): with `--auth-secret`, a connection that has not authenticated that many seconds after it was accepted is closed (threaded and `--uring` modes alike). It is a deadline from accept, not an idle timeout, so a client can't hold an unauthenticated slot by sending keep-alive `PING`s; once it authenticates the deadline no longer applies.
 
 Subscriptions: `OP_SUBSCRIBE` streams the deltas of the connection's current database. Sending it again after `OP_USE_DB` moves the subscription: deltas before its reply belong to the old database, deltas after it to the new one. A subscriber that falls behind has its deltas queued (512 KiB, enough for the largest `PUT_BATCH`, plus what is in flight) and is disconnected when the queue overflows; writers never wait for it. With `--uring`, a connection moves to its own thread at its first `OP_SUBSCRIBE` (keeping its login, database and open transactions) and stays there.
 
-Users for `OP_USER_AUTH` (role `reader`, `writer` or `admin`; repeatable). Passwords are stored as HMAC-SHA256 keyed by the user name:
+Users for `OP_USER_AUTH` (role `reader`, `writer` or `admin`; repeatable). Passwords are stored as PBKDF2-HMAC-SHA256 verifiers (the user name as salt, 1000 iterations, 32 bytes). A name is 1-32 bytes and a password at most 1024 bytes: a longer `--user` value stops the server with status 2, and an `OP_USER_AUTH` with a longer name or password gets error `3` without being hashed. The hashing runs outside the server's metadata lock, so logins don't delay transactions or other metadata operations:
 
 ```bash
 ./build/strata-lats-server --auth-secret "$SECRET" --user alice:pw1:writer --user bob:pw2:reader
