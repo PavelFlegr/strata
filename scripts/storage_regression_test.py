@@ -2,7 +2,8 @@
 """Regression tests for the storage/durability fixes: exclusive data directory lock,
 TX_BATCH intent replay on a full blob store, room freed by a not-yet-durable delete,
 zero-filled and damaged blob/TTL log tails, upgrade of logs without CRCs, startup
-fsync, PUT_BATCH and MUTATE over a key expiring while they wait, and blob/TTL log compaction.
+fsync, PUT_BATCH and MUTATE over a key expiring while they wait, blob/TTL log compaction,
+and lookups in a full TTL table.
 Cases that need disk faults use scripts/faultinject/faultfs.c (needs gcc)."""
 import glob
 import os
@@ -20,8 +21,8 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from review_regression_test import (  # noqa: E402
     BLOB_MAGIC, COUPLED_DELETE, COUPLED_UPSERT, OP_CHECKPOINT, OP_ERR, OP_GET, OP_MUTATE, OP_OK, OP_PUT_BATCH,
-    OP_REPL_PULL, OP_SET_TTL, OP_TX_BATCH, OP_TX_COMMIT, OP_TX_WRITE, SRV_BIN, TTL_MAGIC, Conn, err_code, frame,
-    fts, get_row, kill, meta_record, mutate_pay, read_frame, server_modes, tx_begin)
+    OP_REPL_PULL, OP_ROW_DATA, OP_SET_TTL, OP_TX_BATCH, OP_TX_COMMIT, OP_TX_WRITE, SRV_BIN, TTL_MAGIC, Conn, err_code,
+    frame, fts, get_row, kill, meta_record, mutate_pay, read_frame, server_modes, tx_begin)
 import strata_proc  # noqa: E402
 
 SHIM_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "faultinject", "faultfs.c")
@@ -661,6 +662,54 @@ def test_replbase_records(td):
     print("  [PASS] .replbase survives a torn record, converts the old format and refuses damage")
 
 
+TTL_CAP = 65536  # most keys with a TTL (engine.lats)
+
+
+def pipelined(c, frames, expect_op):
+    """Sends frames in chunks of 1000 and checks every reply is expect_op."""
+    for start in range(0, len(frames), 1000):
+        chunk = frames[start:start + 1000]
+        c.s.sendall(b"".join(chunk))
+        for _ in chunk:
+            op, _, pay = read_frame(c.s)
+            assert op == expect_op, (op, err_code(pay) if op == OP_ERR else pay)
+
+
+def timed_gets(c, key, count):
+    started = time.monotonic()
+    pipelined(c, [frame(OP_GET, i, struct.pack(">Iq", 0, key)) for i in range(count)], OP_ROW_DATA)
+    return time.monotonic() - started
+
+
+def test_full_ttl_table_misses_stay_cheap(td):
+    """Every GET looks its key up in the TTL table. With TTL_CAP keys holding a TTL,
+    a key without one must still be a short probe, not a walk over the whole table."""
+    s = Server(17537, fresh(td, "ttlfull"), ("--no-fsync",)).start()
+    try:
+        c = Conn(17537)
+        plain_key = TTL_CAP + 2
+        keys = list(range(1, TTL_CAP + 2)) + [plain_key]
+        pipelined(c, [frame(OP_PUT_BATCH, i, struct.pack(">II", 0, len(keys[i:i + 500])) +
+                            b"".join(struct.pack(">qqq", k, 1, 0) for k in keys[i:i + 500]))
+                      for i in range(0, len(keys), 500)], OP_OK)
+        set_ttl(c, 1, 3_600_000)
+        gets = 20000
+        baseline = timed_gets(c, plain_key, gets)
+
+        pipelined(c, [frame(OP_SET_TTL, k, struct.pack(">Iqq", 0, k, 3_600_000))
+                      for k in range(2, TTL_CAP + 1)], OP_OK)
+        op, pay = c.rpc(OP_SET_TTL, struct.pack(">Iqq", 0, TTL_CAP + 1, 3_600_000))
+        assert op == OP_ERR and err_code(pay) == 503, f"TTL {TTL_CAP + 1} was accepted (or failed otherwise)"
+        full = timed_gets(c, plain_key, gets)
+        c.close()
+    finally:
+        s.stop()
+    # A whole-table walk costs tens of microseconds per GET, many times a plain GET
+    assert full < 3 * baseline + 0.3, f"{gets} GETs took {full:.2f} s with a full TTL table, {baseline:.2f} s before"
+    print(f"  [PASS] {TTL_CAP} TTLs fit, one more gets 503, and GETs of a key without one stay cheap "
+          f"({full:.2f} s vs {baseline:.2f} s for {gets})")
+
+
 def main():
     global SHIM
     with tempfile.TemporaryDirectory(prefix="strata_storage_") as td:
@@ -682,6 +731,7 @@ def main():
         test_failed_rotation_archives_once(td)
         test_set_ttl_waits_for_durable_row(td)
         test_replbase_records(td)
+        test_full_ttl_table_misses_stay_cheap(td)
     print("ALL STORAGE REGRESSION TESTS PASSED!")
 
 
