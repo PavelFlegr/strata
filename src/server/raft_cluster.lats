@@ -1149,7 +1149,9 @@
   (let fd (open path O_RDWR_CREAT FILE_MODE))
   (if (< fd 0) (fatal_exit "cannot open .raftredo"))
   (store64 SRV_RAFT_REDO_FD fd)
-  (fsync_data_dir)
+  ; The file may be new: its directory entry must be durable before a record in it
+  ; is relied on, as for the other Raft files
+  (raft_fsync_dir_or_die)
   (return 0)
 )
 
