@@ -4841,7 +4841,8 @@
     (store32 (+ pfds (* i 8)) -1)
     (set i (+ i 1))
   )
-  (while (== (load64 SRV_SHUTDOWN) 0)
+  ; Runs until the process exits: probes during the shutdown drain must get their 503
+  (while (== 1 1)
     (if (< (poll pfds (+ HZ_MAX_CLIENTS 1) 50) 0)
       (do
         (usleep 10000)
@@ -4875,7 +4876,6 @@
       )
     )
   )
-  (close lfd)
   (return 0)
 )
 

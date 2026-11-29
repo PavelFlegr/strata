@@ -23,6 +23,7 @@ from review_regression_test import (OP_CREATE_DB, OP_DELTA, OP_ERR, OP_GET, OP_M
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 OP_UNSUBSCRIBE = 0x03
+OP_SHUTDOWN = 0x04
 OP_AUTH = 0x06
 OP_AUTH_CHALLENGE = 0x88
 PORT = 22800
@@ -177,9 +178,9 @@ def test_command_line_is_validated(td):
     print("  [PASS] Unknown, valueless or empty flags stop the server instead of disabling auth")
 
 
-def healthz():
+def healthz(port=MPORT):
     start = time.monotonic()
-    s = socket.create_connection(("127.0.0.1", MPORT), timeout=5)
+    s = socket.create_connection(("127.0.0.1", port), timeout=5)
     s.sendall(b"GET /healthz HTTP/1.1\r\n\r\n")
     status = s.recv(100)[:15]
     s.close()
@@ -457,6 +458,39 @@ def test_listener_failures_stop_the_server(td):
     print("  [PASS] A UDP, Unix or metrics listener that can't be set up stops the server")
 
 
+def test_healthz_reports_shutdown(td):
+    so = os.path.join(td, "slowsync.so")
+    subprocess.run(["gcc", "-shared", "-fPIC", "-O1", "-o", so,
+                    os.path.join(ROOT, "scripts", "faultinject", "slowsync.c"), "-ldl"], check=True)
+    trigger = os.path.join(td, "slow")
+    port, metrics_port = next(FRESH_PORTS), next(FRESH_PORTS)
+    # Syncing to disk, so that a write can be held in its fsync while the server drains
+    p = subprocess.Popen([SRV_BIN, "--port", str(port), "--metrics-port", str(metrics_port),
+                          "--data", os.path.join(td, "drain.img")],
+                         env=dict(os.environ, LD_PRELOAD=so, SLOW_TRIGGER=trigger, SLOW_PATTERN=".wal",
+                                  SLOW_MS="2000"),
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        for _ in range(100):
+            try:
+                writer = Conn(port)
+                break
+            except ConnectionRefusedError:
+                time.sleep(0.05)
+        stopper = Conn(port)
+        assert healthz(metrics_port)[0] == b"HTTP/1.1 200 OK"
+        open(trigger, "w").close()
+        writer.s.sendall(frame(OP_MUTATE, 1, mutate_pay(1, 1)))
+        time.sleep(0.3)
+        assert stopper.rpc(OP_SHUTDOWN)[0] == OP_OK
+        time.sleep(0.2)
+        assert healthz(metrics_port)[0] == b"HTTP/1.1 503 Se"
+        assert p.wait(timeout=20) == 0
+    finally:
+        stop(p)
+    print("  [PASS] /healthz answers 503 while the server drains for shutdown")
+
+
 def test_unauthenticated_idle_timeout(td):
     for n, mode in enumerate(server_modes()):
         port = next(FRESH_PORTS)
@@ -486,6 +520,7 @@ def main():
                      test_large_batch_reaches_subscriber, test_connection_limit,
                      test_subscribe_on_uring, test_second_server_cannot_share_port,
                      test_unix_socket_is_not_taken_over, test_listener_failures_stop_the_server,
+                     test_healthz_reports_shutdown,
                      test_unauthenticated_idle_timeout):
             test(td)
     print("ALL NET REGRESSION TESTS PASSED!")
