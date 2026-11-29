@@ -202,6 +202,8 @@
   (return out)
 )
 
+; Count, sum, min, max and average (x100) of column col over n rows into out.
+; Returns 1, 0 for no rows, or -1 if the sum overflows i64.
 (fn rows_aggregate (rows_ptr n col (out AggSummary))
   (mem_zero out (sizeof AggSummary))
   (if (<= n 0) (return 0))
@@ -212,7 +214,10 @@
   (let i 0)
   (while (< i n)
     (let v (qop_row_col rows_ptr i col))
-    (set sum (+ sum v))
+    (let next_sum (+ sum v))
+    ; Column values are any i64, so the sum can overflow; report it, don't wrap
+    (if (|| (&& (> v 0) (< next_sum sum)) (&& (< v 0) (> next_sum sum))) (return -1))
+    (set sum next_sum)
     (if (< v lo) (set lo v))
     (if (> v hi) (set hi v))
     (set i (+ i 1))
@@ -221,7 +226,9 @@
   (set (arrow out sum) sum)
   (set (arrow out min_val) lo)
   (set (arrow out max_val) hi)
-  (set (arrow out avg_x100) (/ (* sum 100) n))
+  ; sum * 100 could overflow, so scale the quotient and the remainder separately
+  ; (|remainder| < n, so remainder * 100 fits)
+  (set (arrow out avg_x100) (+ (* (/ sum n) 100) (/ (* (% sum n) 100) n)))
   (return 1)
 )
 
