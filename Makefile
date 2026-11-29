@@ -24,8 +24,9 @@ freestanding: build
 	test -z "$$(nm -u build/strata_core.o)"
 	@echo "[OK] build/strata_core.o is 100% freestanding .lats core (0 undefined symbols)"
 
-# Build everything, then run core_test, DST and every scripts/*_test.py
-check: freestanding test-bin lats-server cli dst-bin kernel bench-client microbench
+# Build everything, run the embedded library tests, then core_test, DST and every
+# scripts/*_test.py
+check: freestanding test-bin lats-server cli dst-bin kernel bench-client microbench lib-test
 	python3 scripts/run_tests.py $(if $(wildcard $(STRATA_KERNEL_DIR)/boot.S),,--skip "$(KERNEL_LINK_SKIP)") build/core_test build/strata-lats-dst
 
 test-bin: build
@@ -74,14 +75,24 @@ microbench: build
 	$(LATTICE) compile src/test/lats_strata_bench.lats -o build/lats_strata_bench
 
 # Embedded SQLite-style static library (build/libstrata.a + include/strata.h)
+# Only the strata_* functions declared in strata.h stay global: the engine's own
+# functions (now_ms, crc32_ieee, sha256_*, ...) are made local so they can't clash
+# with a host program's symbols. libc/pthread references stay undefined as usual.
 lib: build
-	$(LATTICE) compile src/lib/libstrata.lats -o build/libstrata.o
+	$(LATTICE) compile src/lib/libstrata.lats -o build/libstrata-all.o
+	grep -o '\bstrata_[a-z_]*(' include/strata.h | tr -d '(' | sort -u > build/libstrata.syms
+	objcopy --keep-global-symbols=build/libstrata.syms build/libstrata-all.o build/libstrata.o
+	test -z "$$(nm -g --defined-only build/libstrata.o | awk '{print $$3}' | grep -vxF -f build/libstrata.syms)"
+	test "$$(nm -g --defined-only build/libstrata.o | wc -l)" -eq "$$(wc -l < build/libstrata.syms)"
+	rm -f build/libstrata.a
 	ar rcs build/libstrata.a build/libstrata.o
-	@echo "[OK] Built embedded library: build/libstrata.a (header: include/strata.h)"
+	@echo "[OK] Built embedded library: build/libstrata.a (header: include/strata.h, exports only strata_*)"
 
 lib-test: lib
 	gcc -O2 -Iinclude examples/embedded_c_test.c build/libstrata.a -lpthread -o build/embedded_c_test
 	./build/embedded_c_test
+	gcc -O2 -Wall -Iinclude examples/embedded_regression_test.c build/libstrata.a -lpthread -o build/embedded_regression_test
+	./build/embedded_regression_test
 	$(LATTICE) compile examples/embedded_lats_test.lats -o build/embedded_lats_test
 	./build/embedded_lats_test
 
