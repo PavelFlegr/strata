@@ -72,7 +72,7 @@ Measured on the same Linux x86-64 host (localhost, 30,000-row table, PostgreSQL 
 | 16-client pipelined `GET` (depth 64, `AF_UNIX`, native client) | **33,353,826 ops/s** | 33,241,513 ops/s | 1,027,907 ops/s | **32.4×** |
 | 16-client durable NVMe `MUTATE` (`fdatasync` on, group commit) | 179,992 ops/s | **206,067 ops/s** | 184 ops/s *(1-conn)* | — |
 
-In-process storage microbenchmarks (`build/lats_strata_bench`): **208 Mops/s** open-addressed hash index, **67 Mops/s** sorted B-tree range scan.
+In-process storage microbenchmarks (`build/lats_strata_bench`): **208 Mops/s** open-addressed hash index, **67 Mops/s** point lookups in the ordered (sorted-array) index.
 
 *Caveats: PostgreSQL is a full SQL RDBMS while Strata is a specialized binary-protocol point-lookup/KV engine. All `fast_client` figures verify every field of every reply; the Go-vs-Go pipelined TCP row (13.9×) compares the same client language on both sides. The `GET` benchmarks exercise Strata's lock-free Seqlock fast path (no `--auth-secret`, no cluster mode, and no TTL or blob on the server); once blobs exist on the server, `GET` takes the shard read lock to read row and blob as a consistent pair. `--no-sync` skips fsync while PostgreSQL's `synchronous_commit=off` still flushes WAL periodically; the durable `MUTATE` rows enable `fdatasync` / `synchronous_commit=on` on both sides. Upgrading from pre-`8325f96` data directories (which used the old WAL layout or unrestricted default-DB keys) requires exporting from the old server and importing into the new one through `.stbk` files with `strata-cli export`/`import` from the separate Odin `strata` repo: `strata-lats-cli` has neither command, and no test here covers the import.*
 
@@ -222,7 +222,7 @@ Error codes (in the `OP_ERR` payload's first u32, as for every error):
 ## Project Layout
 
 - `src/core/storage.lats` — Native hash index, CRC-32 WAL + recovery, blob arena, TTL, and an ordered range scan (not used by the server).
-- `src/core/` — Freestanding core modules (`lats_core`, `hal`, `wire`, `catalog`, `crypto`, `mvcc`, `raft` (freestanding consensus rules), `query_engine`).
+- `src/core/` — Freestanding core modules (`lats_core`, `hal`, `wire`, `catalog`, `crypto`, `mvcc`, `raft` (freestanding consensus rules), `query_engine`, `plan_ir` (`EVAL_PLAN` decoding), `query_ops` (sort, grouping, joins, window functions, `LIKE`, JSON), `auto_index` (automatic secondary indexes), `datetime`). The server uses only sorting and grouping from `query_ops` and nothing from `datetime`; the rest is reached only by `core_test`.
 - `src/server/lats_server.lats` — Multi-DB server (16-shard `mmap`, Seqlock, WAL, blobs, MVCC, Auth, HTTP `/healthz`).
 - `src/server/raft_cluster.lats` — Cluster mode: Raft log file, peer replication threads, elections, apply, snapshots, read-index.
 - `src/server/io_uring.lats` — Zero-dependency raw Linux `io_uring` reactor.

@@ -359,7 +359,7 @@ func benchPostgres(dsn string) {
 	mutSP50, mutSP99 := pct(syncDurs, 0.50), pct(syncDurs, 0.99)
 	conn.Release()
 
-	fmt.Printf("RESULT|PostgreSQL 19|%.0f|%.0f|%.1f|%.1f|%.0f|%.1f|%.1f|%.0f|%.1f|%.1f|%.0f|%.1f|%.1f\n",
+	fmt.Printf("RESULT|PostgreSQL|%.0f|%.0f|%.1f|%.1f|%.0f|%.1f|%.1f|%.0f|%.1f|%.1f|%.0f|%.1f|%.1f\n",
 		float64(bulkRows)/dtBulk.Seconds(),
 		float64(getSingleOps)/dtGet1.Seconds(), get1P50, get1P99,
 		float64(getConcThreads*getConcPerThr)/dtGet16.Seconds(), get16P50, get16P99,
@@ -369,8 +369,8 @@ func benchPostgres(dsn string) {
 }
 
 func main() {
-	if len(os.Args) < 4 {
-		fmt.Fprintln(os.Stderr, "usage: bench <lats_async> <lats_sync> <odin_async> <odin_sync> <pg_dsn>")
+	if len(os.Args) < 5 {
+		fmt.Fprintln(os.Stderr, "usage: bench <lats_async> <lats_sync> <odin_async> <odin_sync> [pg_dsn]")
 		os.Exit(1)
 	}
 	benchStrata("strata-lats", os.Args[1], os.Args[2])

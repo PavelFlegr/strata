@@ -148,8 +148,10 @@ func main() {
 					if _, err := io.ReadFull(c, rx); err != nil {
 						panic(err)
 					}
-					if rx[3] != pOpRow {
-						panic("bad pipe reply")
+					for p := 0; p < pipe; p++ {
+						if rx[p*38+3] != pOpRow {
+							panic("bad pipe reply")
+						}
 					}
 				}
 			}(th)

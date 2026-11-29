@@ -958,7 +958,8 @@ def scenario_term_before_log(td):
              "-ex", "break raft_persist_hard_state", "-ex", "break raft_sync_if_changed",
              "-ex", "run", "-ex", "bt", "-ex", "kill", "--args", *victim.args],
             capture_output=True, text=True, timeout=30, preexec_fn=die_with_parent)
-        assert "Breakpoint " in r.stdout and (
+        # "Breakpoint N at" only says it was set; "Breakpoint N, " is the stop itself
+        assert re.search(r"Breakpoint \d+(\.\d+)?, ", r.stdout) and (
             "raft_persist_hard_state" in r.stdout or "raft_sync_if_changed" in r.stdout
         ), r.stdout[-2000:] + r.stderr[-500:]
         if "raft_handle_append" not in r.stdout and "raft_handle_rpc" not in r.stdout:
