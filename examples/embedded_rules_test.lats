@@ -58,6 +58,16 @@
   (return 0)
 )
 
+; A row other rows reference through a FOREIGN KEY can't be given a TTL
+(fn test_ttl_on_referenced_row (db)
+  (expect_eq "add FK(k1)" (add_rule RULE_FK db 1) 0)
+  (expect_eq "put parent" (strata_put db 5 0 0 0 0) 0)
+  (expect_eq "put child" (strata_put db 6 5 0 0 0) 0)
+  (expect_eq "TTL on the referenced parent" (strata_set_ttl db 5 60000) 409)
+  (expect_eq "TTL on the unreferenced child" (strata_set_ttl db 6 60000) 0)
+  (return 0)
+)
+
 (fn main ()
   (let path "/tmp/strata_embed_rules_test.img")
   (system "rm -f /tmp/strata_embed_rules_test.img*")
@@ -68,6 +78,7 @@
     )
   )
   (test_put_batch_unique (strata_create_db "uniq"))
+  (test_ttl_on_referenced_row (strata_create_db "fk"))
   (strata_close)
   (system "rm -f /tmp/strata_embed_rules_test.img*")
   (if (!= (load64 FAILURES) 0)
