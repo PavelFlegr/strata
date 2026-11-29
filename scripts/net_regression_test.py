@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Regression tests for the networking review findings: UDP reply loops, GET vs blob
 deletion, io_uring counter wrap, command-line validation, /healthz starvation,
-SUBSCRIBE after USE_DB, resending after a send timeout, connection limits, large batches
-to subscribers, pipelining after SUBSCRIBE and trailing bytes in writes."""
+SUBSCRIBE after USE_DB, resending after a send timeout, connection limits, large
+batches to subscribers, pipelining after SUBSCRIBE, trailing bytes in writes and
+unpredictable AUTH challenges."""
 import hashlib
 import hmac
 import itertools
@@ -563,6 +564,28 @@ def test_trailing_bytes_in_writes_are_refused(td):
     print("  [PASS] MUTATE and TX_BATCH with bytes past their last field get 400")
 
 
+def test_auth_challenges_are_random(td):
+    port = next(FRESH_PORTS)
+    data = os.path.join(td, "nonce.img")
+    nonces = []
+    for _ in range(2):
+        p = start_srv(port, data, extra=("--auth-secret", SECRET))
+        try:
+            for _ in range(10):
+                c = Conn(port)
+                op, nonce = c.rpc(OP_AUTH)
+                assert op == OP_AUTH_CHALLENGE and len(nonce) == 16, (op, nonce)
+                nonces.append(nonce)
+                assert c.rpc(OP_AUTH, hmac.new(SECRET.encode(), nonce, hashlib.sha256).digest())[0] == OP_OK
+                c.close()
+        finally:
+            stop(p)
+    assert len(set(nonces)) == len(nonces), "a challenge was handed out twice"
+    # The old challenge ended in a counter that restarted at 1 with every run
+    assert all(struct.unpack(">Q", n[8:])[0] >= 1 << 32 for n in nonces), nonces
+    print("  [PASS] AUTH challenges are random, also across restarts")
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="strata_net_") as td:
         for test in (test_udp_only_answers_reads, test_get_never_returns_blobless_row,
@@ -572,7 +595,8 @@ def main():
                      test_subscribe_on_uring, test_second_server_cannot_share_port,
                      test_unix_socket_is_not_taken_over, test_listener_failures_stop_the_server,
                      test_healthz_reports_shutdown,
-                     test_unauthenticated_idle_timeout, test_pipeline_after_subscribe_fills_buffer, test_trailing_bytes_in_writes_are_refused):
+                     test_unauthenticated_idle_timeout, test_pipeline_after_subscribe_fills_buffer,
+                     test_trailing_bytes_in_writes_are_refused, test_auth_challenges_are_random):
             test(td)
     print("ALL NET REGRESSION TESTS PASSED!")
 
