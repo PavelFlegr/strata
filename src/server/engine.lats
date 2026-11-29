@@ -727,8 +727,10 @@
         (do
           (let sb (array 8 u8))
           (store64 sb seq)
-          (pwrite_all pseq_fd sb 8 0)
-          (if (!= (load64 SRV_SYNC_IO) 0) (fdatasync pseq_fd))
+          ; A counter that did not reach disk could hand this number out again after a
+          ; restart, and the O_TRUNC below would then wipe an archived segment
+          (if (== (pwrite_all pseq_fd sb 8 0) 0) (return 0))
+          (if (&& (!= (load64 SRV_SYNC_IO) 0) (!= (fdatasync pseq_fd) 0)) (return 0))
         )
       )
       (let ppath (array 512 u8))
