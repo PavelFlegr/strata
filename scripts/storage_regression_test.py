@@ -291,6 +291,75 @@ def test_zero_tails_and_damage(td):
     print("  [PASS] Zero-filled/torn log tails are truncated; damage before intact records is fatal")
 
 
+def test_damaged_header_and_length(td):
+    data = fresh(td, "header")
+    s = Server(17532, data).start()
+    c = Conn(17532)
+    for k in range(1, 5):
+        put(c, k, 1, b"blob-%d" % k)
+        set_ttl(c, k, 3600_000)
+    c.close()
+    s.stop()
+
+    def refuses_and_keeps(name, offset, patch, why):
+        good = log_bytes(data, name)
+        damaged = good[:offset] + patch + good[offset + len(patch):]
+        with open(data + name, "wb") as f:
+            f.write(damaged)
+        Server(17532, data).refuses_to_start(why)
+        assert log_bytes(data, name) == damaged, f"{name} was rewritten"
+        with open(data + name, "wb") as f:
+            f.write(good)
+
+    for name in (".blobs", ".ttls"):
+        first = log_bytes(data, name)[0]
+        refuses_and_keeps(name, 0, bytes([first ^ 1]), "damaged header but intact records")
+    # Record 2's blob length now reaches past EOF, in front of intact records
+    second = 16 + 48 + len(b"blob-1")
+    refuses_and_keeps(".blobs", second + 8, struct.pack("<q", 60000), f"corrupt at byte {second}")
+
+    def all_there(c):
+        assert [get_row(c, k)[2] for k in range(1, 5)] == [b"blob-%d" % k for k in range(1, 5)]
+
+    restart_and(data, 17532, all_there)
+    # The same length damage in the last record is a torn append
+    last = len(log_bytes(data, ".blobs")) - 48 - len(b"blob-4")
+    with open(data + ".blobs", "r+b") as f:
+        f.seek(last + 8)
+        f.write(struct.pack("<q", 60000))
+
+    def last_dropped(c):
+        assert [get_row(c, k)[2] for k in range(1, 5)] == [b"blob-1", b"blob-2", b"blob-3", b""]
+
+    restart_and(data, 17532, last_dropped)
+    print("  [PASS] A damaged log header or length refuses to start instead of losing records")
+
+
+def test_upgrade_legacy_logs(td):
+    data = fresh(td, "legacy")
+    s = Server(17533, data).start()
+    c = Conn(17533)
+    for k in (1, 2, 3):
+        put(c, k, 1)
+    c.close()
+    s.stop()
+    # The first format: no header, [key][length][data] and [key][expiry]
+    with open(data + ".blobs", "wb") as f:
+        for key, blob in ((1, b"one"), (2, b"two" * 100), (3, b"three"), (3, b"")):
+            f.write(struct.pack("<qq", key, len(blob)) + blob)
+    with open(data + ".ttls", "wb") as f:
+        f.write(struct.pack("<qqqq", 1, 2 ** 62, 2, 2 ** 62))
+
+    def check(c):
+        assert [get_row(c, k)[2] for k in (1, 2, 3)] == [b"one", b"two" * 100, b""]
+
+    for _ in range(2):
+        restart_and(data, 17533, check)
+        assert struct.unpack("<q", log_bytes(data, ".blobs")[:8])[0] == BLOB_MAGIC
+        assert struct.unpack("<q", log_bytes(data, ".ttls")[:8])[0] == TTL_MAGIC
+    print("  [PASS] Headerless legacy logs still load and are upgraded")
+
+
 def test_upgrade_logs_without_crc(td):
     data = fresh(td, "upgrade")
     s = Server(17525, data).start()
@@ -508,6 +577,8 @@ def main():
         test_freed_room_waits_for_durable_delete(td)
         test_zero_tails_and_damage(td)
         test_upgrade_logs_without_crc(td)
+        test_damaged_header_and_length(td)
+        test_upgrade_legacy_logs(td)
         test_startup_fsync(td)
         test_put_batch_key_expiring_while_waiting(td)
         test_mutate_key_expiring_while_waiting(td)

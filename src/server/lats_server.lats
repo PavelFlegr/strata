@@ -793,6 +793,8 @@
 (const META_STANDALONE 0)
 (const META_COUPLED_UPSERT 1)
 (const META_COUPLED_DELETE 2)
+; How far into a log with an unknown header to look for an intact record
+(const META_HEADER_PROBE_BYTES 262144)
 
 ; CRC of a record: the data's CRC stands in the crc field while the header is summed.
 (fn meta_record_crc (hdr data dlen)
@@ -1157,6 +1159,26 @@
   (return 0)
 )
 
+; A log with an unknown header is read as the headerless legacy format and then
+; rewritten, which would destroy a current log whose header got damaged. Legacy
+; records carry no CRC, so an intact record with one shows it is not legacy.
+(fn meta_refuse_damaged_header (fd path is_blob)
+  (let n (lseek fd 0 2))
+  (if (> n META_HEADER_PROBE_BYTES) (set n META_HEADER_PROBE_BYTES))
+  (let head (calloc 1 (+ n 1)))
+  (if (== head 0) (fatal_exit "cannot check the header of a blob/TTL log"))
+  (pread_or_die fd head n 0)
+  (if (== (meta_valid_record_follows head META_HDR n is_blob) 1)
+    (do
+      (printf "[strata-lats] FATAL: %s has a damaged header but intact records; refusing to rewrite it (inspect/restore it)\n" path 0 0 0)
+      (fflush 0)
+      (exit 1)
+    )
+  )
+  (free head)
+  (return 0)
+)
+
 ; Reads the record at off into hdr and buf. Returns its data length, or -1 at the end
 ; of the log (including a torn tail, which the caller truncates). Corruption is fatal.
 ; A zero-filled stretch is space allocated by an append that never completed. In logs
@@ -1177,8 +1199,14 @@
       (return -1)
     )
   )
-  ; A record whose data runs past EOF is the torn tail itself
-  (if (&& (> dlen 0) (!= (pread_or_die fd buf dlen (+ off META_REC)) dlen)) (return -1))
+  ; Data running past EOF is a torn append, unless an intact record follows: then
+  ; it is the length that is damaged
+  (if (&& (> dlen 0) (!= (pread_or_die fd buf dlen (+ off META_REC)) dlen))
+    (do
+      (if (== fmt META_FMT_CURRENT) (meta_check_torn_tail fd path off META_REC is_blob))
+      (return -1)
+    )
+  )
   ; A cancelled record (key -1) no longer matches its CRC and is skipped anyway
   (if (&& (== fmt META_FMT_CURRENT) (!= (load64 hdr) -1) (!= (load32 (+ hdr 44)) (meta_record_crc hdr buf dlen)))
     (do
@@ -1217,6 +1245,7 @@
   (let fmt (meta_file_check fd TTL_LOG_MAGIC TTL_LOG_MAGIC_V3))
   (if (== fmt META_FMT_LEGACY)
     (do
+      (meta_refuse_damaged_header fd path 0)
       (recover_ttls_legacy fd)
       (store64 SRV_TTL_FD (meta_file_migrate path fd TTL_LOG_MAGIC 0))
       (return 0)
@@ -1316,6 +1345,7 @@
   (let fmt (meta_file_check fd BLOB_LOG_MAGIC BLOB_LOG_MAGIC_V3))
   (if (== fmt META_FMT_LEGACY)
     (do
+      (meta_refuse_damaged_header fd path 1)
       (recover_blobs_legacy fd tmp)
       (free tmp)
       (store64 SRV_BLOB_FD (meta_file_migrate path fd BLOB_LOG_MAGIC 1))
