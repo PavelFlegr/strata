@@ -50,16 +50,31 @@ A fast, multi-database key-value & relational storage server written in [Lattice
 
 ## Benchmarks
 
-Measured on the same Linux x86-64 host (localhost, 30,000-row table; PostgreSQL 17.11 with `shared_buffers=256MB`, `synchronous_commit=off`, prepared statements; benchmark programs: `bench/pg_pipe_bench.go`, `bench/pipe_bench.go`, and `src/bench/fast_client.lats`; see the caveats for what they do not cover):
+Measured on the same Linux x86-64 host (localhost, 30,000-row table, PostgreSQL 17.10 with `shared_buffers=256MB` and prepared statements via `pgx/v5`; reproducible via `bench/main.go`, `bench/pipe_bench.go`, `bench/pg_pipe_bench.go`, `src/bench/fast_client.lats`, and `src/test/lats_strata_bench.lats`):
 
-| Workload | Strata (`.lats`) | PostgreSQL 17.11 | Speedup |
-| :--- | ---: | ---: | ---: |
-| Pipelined `GET` (`AF_UNIX`, 16 clients, depth=64) | **15,418,488 ops/s** *(native client, opcode check)* | 836,841 ops/s *(Go pgx, full row decode)* | **18.4×** |
-| Pipelined `GET` (`AF_INET` TCP, 16 clients, depth=64) | **6,747,572 ops/s** *(native client, opcode check)* | 831,648 ops/s *(Go pgx, full row decode)* | **8.1×** |
-| Unpipelined `GET` (`AF_INET` TCP, 16 clients) | **274,507 ops/s** *(Go client)* | 109,969 ops/s *(Go pgx prepared)* | **2.5×** |
-| Single-client async `MUTATE` (`--no-fsync` vs `sync_commit=off`) | **25,610 ops/s** *(Go client)* | 13,798 ops/s *(Go pgx prepared)* | **1.9×** |
+### Head-to-Head Latency & Throughput (`bench/main.go`, Go client, `AF_INET` TCP)
 
-*Caveats: PostgreSQL is a full SQL RDBMS while Strata is a specialized binary-protocol point-lookup/KV engine. The pipelined rows compare a native `.lats` client against Go `pgx` (decoding full rows). They were recorded when `fast_client` checked only each reply's opcode byte; it now verifies every field of every reply, and the figures have not been re-measured since. They also measure only the server's inline `GET` fast path, which requires no `--auth-secret`, no cluster mode, and no TTL or blob anywhere on the server; otherwise `GET`s take the general handler, for which no figure is given. The 25,610 `MUTATE` figure has no producing program among the three cited above, so it cannot be reproduced from them. `--no-fsync` skips fsync while PostgreSQL's `synchronous_commit=off` still flushes WAL periodically. The unpipelined (2.5×) and single-client write (1.9×) figures are more representative of typical application workloads. Upgrading from pre-`8325f96` data directories (which used the old WAL layout or unrestricted default-DB keys) requires exporting from the old server and importing into the new one through `.stbk` files with `strata-cli export`/`import` from the separate Odin `strata` repo: `strata-lats-cli` has neither command, and no test here covers the import.*
+| Workload | Strata (thread/conn) | Strata (`--uring`) | PostgreSQL 17.10 | Speedup |
+| :--- | ---: | ---: | ---: | ---: |
+| Bulk load (30k rows: `PUT_BATCH` 500 vs `COPY`) | **1,670,094 rows/s** | 1,609,478 rows/s | 747,955 rows/s | **2.2×** |
+| 1-client `GET` (50k ops, unpipelined) | **37,869 ops/s** *(p50 24.6 µs, p99 48.1 µs)* | 35,250 ops/s *(p50 26.0 µs, p99 52.1 µs)* | 19,768 ops/s *(p50 47.8 µs, p99 87.8 µs)* | **1.9×** |
+| 16-client `GET` (160k ops, unpipelined) | **211,375 ops/s** *(p50 63.0 µs, p99 270.4 µs)* | 211,111 ops/s *(p50 65.4 µs, p99 219.8 µs)* | 129,965 ops/s *(p50 107.5 µs, p99 357.1 µs)* | **1.6×** |
+| 1-client async `MUTATE` (`--no-sync` vs `sync_commit=off`) | **26,122 ops/s** *(p50 28.6 µs, p99 55.8 µs)* | 26,035 ops/s *(p50 29.6 µs, p99 61.8 µs)* | 17,087 ops/s *(p50 55.2 µs, p99 104.2 µs)* | **1.5×** |
+| 1-client durable `MUTATE` (`fdatasync` vs `sync_commit=on`) | **24,504 ops/s** *(p50 31.1 µs, p99 60.5 µs)* | 23,057 ops/s *(p50 35.7 µs, p99 66.4 µs)* | 182 ops/s *(p50 5,650 µs, p99 9,018 µs)* | **135×** |
+
+### Pipelined & Concurrent Throughput (`pipe_bench.go`, `pg_pipe_bench.go`, `fast_client.lats`)
+
+| Workload | Strata (thread/conn) | Strata (`--uring`) | PostgreSQL 17.10 | Speedup |
+| :--- | ---: | ---: | ---: | ---: |
+| 16-client unpipelined `GET` (`AF_INET` TCP, Go client) | **290,350 ops/s** | 243,452 ops/s | 139,807 ops/s | **2.1×** |
+| 16-client pipelined `GET` (depth 64, `AF_INET` TCP, Go client) | **13,820,818 ops/s** | 13,607,490 ops/s | 993,818 ops/s | **13.9×** |
+| 16-client pipelined `GET` (depth 64, `AF_INET` TCP, native client) | **16,907,786 ops/s** | 16,413,150 ops/s | 993,818 ops/s | **17.0×** |
+| 16-client pipelined `GET` (depth 64, `AF_UNIX`, native client) | **33,353,826 ops/s** | 33,241,513 ops/s | 1,027,907 ops/s | **32.4×** |
+| 16-client durable NVMe `MUTATE` (`fdatasync` on, group commit) | 179,992 ops/s | **206,067 ops/s** | 184 ops/s *(1-conn)* | — |
+
+In-process storage microbenchmarks (`build/lats_strata_bench`): **208 Mops/s** open-addressed hash index, **67 Mops/s** sorted B-tree range scan.
+
+*Caveats: PostgreSQL is a full SQL RDBMS while Strata is a specialized binary-protocol point-lookup/KV engine. All `fast_client` figures verify every field of every reply; the Go-vs-Go pipelined TCP row (13.9×) compares the same client language on both sides. The `GET` benchmarks exercise Strata's lock-free Seqlock fast path (no `--auth-secret`, no cluster mode, and no TTL or blob on the server); once blobs exist on the server, `GET` takes the shard read lock to read row and blob as a consistent pair. `--no-sync` skips fsync while PostgreSQL's `synchronous_commit=off` still flushes WAL periodically; the durable `MUTATE` rows enable `fdatasync` / `synchronous_commit=on` on both sides. Upgrading from pre-`8325f96` data directories (which used the old WAL layout or unrestricted default-DB keys) requires exporting from the old server and importing into the new one through `.stbk` files with `strata-cli export`/`import` from the separate Odin `strata` repo: `strata-lats-cli` has neither command, and no test here covers the import.*
 
 ## Building
 
