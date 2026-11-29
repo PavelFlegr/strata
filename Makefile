@@ -57,6 +57,9 @@ kernel: build
 	$(LATTICE) compile src/kernel/kernel.lats -o build/kernel.o --freestanding
 	test -z "$$(nm -u build/kernel.o)"
 	@echo "[OK] build/kernel.o is 100% freestanding Ring-0 .lats (0 undefined symbols)"
+	@# An ELF from an earlier build would otherwise be booted by kernel_boot_test.py
+	@# although it no longer matches build/kernel.o
+	rm -f build/strata-lats-kernel.elf build/strata-lats-kernel.elf64 build/boot.o
 	@if [ -n "$(STRATA_KERNEL_DIR)" ]; then \
 		if [ -f "$(STRATA_KERNEL_DIR)/boot.S" ]; then \
 			as --64 "$(STRATA_KERNEL_DIR)/boot.S" -o build/boot.o && \

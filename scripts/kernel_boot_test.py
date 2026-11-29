@@ -8,6 +8,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KERNEL = os.path.join(ROOT, "build", "strata-lats-kernel.elf")
+KERNEL_OBJECT = os.path.join(ROOT, "build", "kernel.o")
 QEMU = "qemu-system-x86_64"
 # The kernel writes 0x10 (pass) or 0x11 (fail) to isa-debug-exit; QEMU then exits
 # with (value << 1) | 1. Any other status, e.g. 0 after a triple fault, is a failure.
@@ -16,11 +17,12 @@ EXIT_PASS = 33
 
 def main():
     if not os.path.exists(KERNEL):
-        if os.environ.get("STRATA_KERNEL_DIR"):
-            print("[SKIP] Ring-0 kernel ELF not built: not booted")
-        else:
-            print("[INFO] Ring-0 kernel ELF not linked (set STRATA_KERNEL_DIR to link and boot in QEMU)")
+        print("[SKIP] Ring-0 kernel ELF not linked (set STRATA_KERNEL_DIR to link and boot it in QEMU)")
         return
+    # `make kernel` removes the ELF unless it links a new one; an older one would
+    # boot a kernel other than the one just built
+    if os.path.exists(KERNEL_OBJECT) and os.path.getmtime(KERNEL) < os.path.getmtime(KERNEL_OBJECT):
+        sys.exit(f"[FAIL] {KERNEL} is older than {KERNEL_OBJECT}: relink it with `make kernel`")
     if not shutil.which(QEMU):
         print(f"[SKIP] {QEMU} not installed: Ring-0 kernel not booted")
         return
