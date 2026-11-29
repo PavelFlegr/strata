@@ -2,7 +2,7 @@
 """Regression tests for the networking review findings: UDP reply loops, GET vs blob
 deletion, io_uring counter wrap, command-line validation, /healthz starvation,
 SUBSCRIBE after USE_DB, resending after a send timeout, connection limits, large batches
-to subscribers and pipelining after SUBSCRIBE."""
+to subscribers, pipelining after SUBSCRIBE and trailing bytes in writes."""
 import hashlib
 import hmac
 import itertools
@@ -16,9 +16,9 @@ import threading
 import time
 
 from review_regression_test import (OP_CREATE_DB, OP_DELTA, OP_ERR, OP_GET, OP_MUTATE, OP_OK, OP_PING,
-                                    OP_PUT_BATCH, OP_ROW_DATA, OP_SUBSCRIBE, OP_TX_BEGIN, OP_TX_COMMIT,
+                                    OP_PUT_BATCH, OP_ROW_DATA, OP_SUBSCRIBE, OP_TX_BATCH, OP_TX_BEGIN, OP_TX_COMMIT,
                                     OP_TX_ID, OP_TX_WRITE, OP_USE_DB, SRV_BIN, Conn,
-                                    err_code, frame, mutate_pay, name_pay, read_frame, server_modes,
+                                    err_code, frame, get_row, mutate_pay, name_pay, read_frame, server_modes,
                                     start_srv)
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
@@ -535,6 +535,34 @@ def test_pipeline_after_subscribe_fills_buffer(td):
     print("  [PASS] A frame cut off by a full buffer after SUBSCRIBE is still read")
 
 
+def test_trailing_bytes_in_writes_are_refused(td):
+    p = start_srv(PORT, os.path.join(td, "trail.img"))
+    try:
+        c = Conn(PORT)
+        delete = struct.pack(">BIqH", 3, 0, 5, 0)
+        refused = [mutate_pay(1, 1) + b"\x00", mutate_pay(2, 1, blob=b"xy") + b"z", delete + b"\x00",
+                   delete + b"\x00\x00\x00", mutate_pay(3, 1)[:-1]]
+        for n, pay in enumerate(refused):
+            op, rpay = c.rpc(OP_MUTATE, pay)
+            assert op == OP_ERR and err_code(rpay) == 400, (n, op, rpay)
+        for frames, tail in (([mutate_pay(4, 1)], b"\x00"), ([mutate_pay(4, 1), mutate_pay(5, 1) + b"\x00"], b"")):
+            pay = struct.pack(">H", len(frames)) + b"".join(struct.pack(">H", len(f)) + f for f in frames) + tail
+            op, rpay = c.rpc(OP_TX_BATCH, pay)
+            assert op == OP_ERR and err_code(rpay) == 400, (frames, op, rpay)
+        for key in (1, 2, 4, 5):
+            assert get_row(c, key) is None, key
+        # Well-formed writes, with and without a blob section, still go through
+        assert c.rpc(OP_MUTATE, mutate_pay(1, 1, blob=b"xy"))[0] == OP_OK
+        assert c.rpc(OP_MUTATE, struct.pack(">BIqH", 1, 0, 2, 1) + struct.pack(">HBq", 1, 0, 7))[0] == OP_OK
+        assert c.rpc(OP_MUTATE, delete)[0] == OP_OK
+        pay = struct.pack(">H", 2) + b"".join(struct.pack(">H", len(f)) + f for f in (mutate_pay(4, 1), mutate_pay(5, 1)))
+        assert c.rpc(OP_TX_BATCH, pay)[0] == OP_OK
+        assert get_row(c, 5) is not None
+    finally:
+        stop(p)
+    print("  [PASS] MUTATE and TX_BATCH with bytes past their last field get 400")
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="strata_net_") as td:
         for test in (test_udp_only_answers_reads, test_get_never_returns_blobless_row,
@@ -544,7 +572,7 @@ def main():
                      test_subscribe_on_uring, test_second_server_cannot_share_port,
                      test_unix_socket_is_not_taken_over, test_listener_failures_stop_the_server,
                      test_healthz_reports_shutdown,
-                     test_unauthenticated_idle_timeout, test_pipeline_after_subscribe_fills_buffer):
+                     test_unauthenticated_idle_timeout, test_pipeline_after_subscribe_fills_buffer, test_trailing_bytes_in_writes_are_refused):
             test(td)
     print("ALL NET REGRESSION TESTS PASSED!")
 

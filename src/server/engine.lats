@@ -2157,6 +2157,40 @@
   (return (constraints_check_row SRV_CONS db_id 0 raw_id k1 k2))
 )
 
+; How many bytes the MUTATE frame at payload spans: the 15-byte head, its columns
+; and the optional blob section (u16 length + bytes); -1 if it is cut short.
+(fn mutate_frame_wire_len (payload plen)
+  (if (< plen 15) (return -1))
+  (let pos (+ 15 (* (wire_read_u16 payload 13) 11)))
+  (if (> pos plen) (return -1))
+  (if (<= (+ pos 2) plen) (set pos (+ pos 2 (wire_read_u16 payload pos))))
+  (if (> pos plen) (return -1))
+  (return pos)
+)
+
+; 1 if a client's MUTATE or TX_BATCH payload holds nothing past its last field.
+; Checked where requests arrive, not in parse_mutate_frame: .txlog intent records and
+; Raft entries written before this check may carry such bytes and must still replay.
+(fn mutate_payload_exact (op payload plen)
+  (if (== op OP_MUTATE) (return (== (mutate_frame_wire_len payload plen) plen)))
+  (if (< plen 2) (return 1))
+  (let cnt (wire_read_u16 payload 0))
+  ; Bad counts and cut-short frames get their usual error from tx_batch_execute
+  (if (<= cnt 0) (return 1))
+  (let pos 2)
+  (let i 0)
+  (while (< i cnt)
+    (if (> (+ pos 2) plen) (return 1))
+    (let slen (wire_read_u16 payload pos))
+    (set pos (+ pos 2))
+    (if (> (+ pos slen) plen) (return 1))
+    (if (!= (mutate_frame_wire_len (+ payload pos) slen) slen) (return 0))
+    (set pos (+ pos slen))
+    (set i (+ i 1))
+  )
+  (return (== pos plen))
+)
+
 ; Parses and validates one mutate frame without side effects:
 ;   [kind u8][rel_id u32][key i64][col_count u16]
 ;   ([col u16][op u8][value i64])*  [blob_len u16][blob]      (blob part optional)
@@ -3649,6 +3683,9 @@
   )
   (if (|| (== op OP_RAFT_VOTE) (== op OP_RAFT_APPEND) (== op OP_RAFT_SNAPSHOT))
     (return (raft_handle_rpc op req_id payload plen rep))
+  )
+  (if (&& (|| (== op OP_MUTATE) (== op OP_TX_BATCH)) (== (mutate_payload_exact op payload plen) 0))
+    (return (wire_build_err rep req_id 400))
   )
   (if (!= (load64 SRV_RAFT_ON) 0)
     (do
