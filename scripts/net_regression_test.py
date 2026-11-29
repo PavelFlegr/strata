@@ -16,7 +16,8 @@ import threading
 import time
 
 from review_regression_test import (OP_CREATE_DB, OP_DELTA, OP_ERR, OP_GET, OP_MUTATE, OP_OK, OP_PING,
-                                    OP_PUT_BATCH, OP_ROW_DATA, OP_SUBSCRIBE, OP_USE_DB, SRV_BIN, Conn,
+                                    OP_PUT_BATCH, OP_ROW_DATA, OP_SUBSCRIBE, OP_TX_BEGIN, OP_TX_COMMIT,
+                                    OP_TX_ID, OP_TX_WRITE, OP_USE_DB, SRV_BIN, Conn,
                                     err_code, frame, mutate_pay, name_pay, read_frame, server_modes,
                                     start_srv)
 
@@ -341,6 +342,47 @@ def test_connection_limit(td):
     print("  [PASS] --max-connections bounds clients and leaves room for Raft peers")
 
 
+def test_subscribe_on_uring(td):
+    if len(server_modes()) == 1:
+        return  # server_modes has already reported the skip
+    port = next(FRESH_PORTS)
+    p = start_srv(port, os.path.join(td, "uringsub.img"), extra=("--uring", "--auth-secret", SECRET))
+    try:
+        stranger = Conn(port)
+        for op in (OP_SUBSCRIBE, OP_UNSUBSCRIBE):
+            reply, pay = stranger.rpc(op)
+            assert reply == OP_ERR and err_code(pay) == 401, (op, reply, pay)
+
+        sub, writer = Conn(port), Conn(port)
+        login(sub)
+        login(writer)
+        assert sub.rpc(OP_UNSUBSCRIBE)[0] == OP_OK
+        assert sub.rpc(OP_CREATE_DB, name_pay(b"other"))[0] == OP_OK
+        assert sub.rpc(OP_USE_DB, name_pay(b"other"))[0] == OP_OK
+        assert writer.rpc(OP_USE_DB, name_pay(b"other"))[0] == OP_OK
+        op, pay = sub.rpc(OP_TX_BEGIN)
+        assert op == OP_TX_ID, op
+        tid = struct.unpack(">q", pay)[0]
+        assert sub.rpc(OP_TX_WRITE, struct.pack(">qqqq", tid, 5, 50, 0))[0] == OP_OK
+
+        # One packet: a reply still due from the ring, the SUBSCRIBE that moves the
+        # connection, and a request the new thread finds already buffered
+        sub.s.sendall(frame(OP_PING, 1) + frame(OP_SUBSCRIBE, 2) + frame(OP_PING, 3))
+        assert [read_frame(sub.s)[:2] for _ in range(3)] == [(OP_OK, 1), (OP_OK, 2), (OP_OK, 3)]
+
+        # Login, database and the open transaction moved with the connection
+        assert writer.rpc(OP_MUTATE, mutate_pay(7, 70))[0] == OP_OK
+        op, _, pay = read_frame(sub.s)
+        assert op == OP_DELTA and struct.unpack(">Iqqqqq", pay)[2:4] == (7, 70), (op, pay)
+        # The commit's own delta may come before or after its reply
+        sub.s.sendall(frame(OP_TX_COMMIT, 4, struct.pack(">q", tid)))
+        assert sorted(read_frame(sub.s)[0] for _ in range(2)) == [OP_OK, OP_DELTA]
+        assert writer.rpc(OP_GET, get_pay(5))[0] == OP_ROW_DATA
+    finally:
+        stop(p)
+    print("  [PASS] --uring connections can subscribe, keeping their login, database and TXs")
+
+
 def test_unauthenticated_idle_timeout(td):
     for n, mode in enumerate(server_modes()):
         port = next(FRESH_PORTS)
@@ -350,8 +392,7 @@ def test_unauthenticated_idle_timeout(td):
             authed, subscriber, silent, partial = (Conn(port) for _ in range(4))
             login(authed)
             login(subscriber)
-            if not mode:
-                assert subscriber.rpc(OP_SUBSCRIBE)[0] == OP_OK
+            assert subscriber.rpc(OP_SUBSCRIBE)[0] == OP_OK
             partial.s.sendall(frame(OP_PING, 1)[:5])
             assert admitted(Conn(port))
             assert closed_by_server(silent, 4), f"idle unauthenticated connection kept ({mode})"
@@ -369,7 +410,7 @@ def main():
                      test_uring_counter_wrap, test_command_line_is_validated, test_healthz_not_starved,
                      test_subscribe_follows_use_db, test_send_timeout_never_resends,
                      test_large_batch_reaches_subscriber, test_connection_limit,
-                     test_unauthenticated_idle_timeout):
+                     test_subscribe_on_uring, test_unauthenticated_idle_timeout):
             test(td)
     print("ALL NET REGRESSION TESTS PASSED!")
 

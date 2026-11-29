@@ -885,15 +885,9 @@ class Seq:
 
     # -- subscribers, checkpoints, restarts
     def sub_addr(self):
-        # SUBSCRIBE is not implemented on io_uring connections; the unix socket of
-        # the same server is served by threads and delivers deltas for all writers
-        return self.srv.sock if self.srv.mode != "tcp" else self.srv.port
+        return self.srv.sock if self.srv.mode == "unix" else self.srv.port
 
     def subscribe(self):
-        if self.srv.mode == "uring":
-            c = self.srv.conn()
-            assert code(c.rpc(OP_SUBSCRIBE)) == 5
-            c.close()
         for db in (b"default", b"tenant"):
             if db not in self.dbs:
                 continue
