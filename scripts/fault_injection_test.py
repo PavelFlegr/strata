@@ -1027,6 +1027,16 @@ KNOWN_FAILING = [
 
 # --- Runner ------------------------------------------------------------------
 
+def known_failure_entry(name, error):
+    """The KNOWN_FAILING entry that excuses this failure, or None. An entry may add a
+    third item, a regex the error must match, so that a different failure of the same
+    case still fails the run."""
+    for entry in KNOWN_FAILING:
+        name_pattern, _, *error_pattern = entry
+        if re.search(name_pattern, name) and all(re.search(p, error) for p in error_pattern):
+            return entry
+    return None
+
 def build_shim(workdir):
     out = os.path.join(workdir, "faultfs.so")
     subprocess.run(["gcc", "-shared", "-fPIC", "-O1", "-Wall", "-o", out, SHIM_SRC, "-ldl", "-lpthread"],
@@ -1100,18 +1110,24 @@ def main():
                 total += 1
                 if error is None:
                     continue
-                why = next((w for pat, w in KNOWN_FAILING if re.search(pat, name)), None)
-                (known if why else failures).append((name, why or error))
+                entry = known_failure_entry(name, error)
+                if entry:
+                    known.append((name, entry))
+                else:
+                    failures.append((name, error))
     finally:
         if args.keep and failures:
             print(f"data kept in {workdir}")
         else:
             shutil.rmtree(workdir, ignore_errors=True)
 
-    for pattern, why in KNOWN_FAILING:
-        hits = [name for name, w in known if w == why]
+    for entry in KNOWN_FAILING:
+        pattern, why, *_ = entry
+        hits = [name for name, matched in known if matched == entry]
         if hits:
             print(f"  [KNOWN-FAIL] {len(hits)} cases like {hits[0]}: {why}")
+        elif not args.only:  # a filtered run may simply not have run its cases
+            failures.append((f"KNOWN_FAILING {pattern}", "stale entry: no case fails this way any more; remove it"))
     for name, error in failures:
         print(f"  [FAIL] {name}: {error}")
     print(f"{total} cases, {len(failures)} failed, {len(known)} known failures, "
