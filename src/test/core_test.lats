@@ -734,6 +734,24 @@
   (return 0)
 )
 
+; Edge cases of query_ops, plan_ir and datetime
+
+(fn test_datetime_rejects_partial_times ()
+  (let dt (struct DateTime))
+  (assert (== (dt_parse_iso8601 "2024-01-01T25:00" 16 dt) 0))
+  (assert (== (dt_parse_iso8601 "2024-01-01T12" 13 dt) 0))
+  (assert (== (dt_parse_iso8601 "2024-01-01T12:30:0" 18 dt) 0))
+  (assert (== (dt_parse_iso8601 "2024-01-01T25:00:00" 19 dt) 0))
+  (assert (== (dt_parse_iso8601 "2024-01-01T12:30:00X" 20 dt) 0))
+  (assert (== (dt_parse_iso8601 "2024-01-01T12:30:00Z " 21 dt) 0))
+  (assert (== (dt_parse_iso8601 "2024-01-01 12:30:45" 19 dt) 1))
+  (assert (&& (== (arrow dt hour) 12) (== (arrow dt minute) 30) (== (arrow dt second) 45)))
+  (assert (== (dt_parse_iso8601 "2024-02-29" 10 dt) 1))
+  (assert (&& (== (arrow dt day) 29) (== (arrow dt hour) 0)))
+  (printf "[PASS] ISO-8601 parse rejects partial or invalid time parts\n" 0 0 0 0)
+  (return 0)
+)
+
 (fn main (argc argv)
   (let ph_mem (array 120 u8))
   (let ph (struct LgState) ph_mem)
@@ -897,6 +915,7 @@
   (test_ssi)
   (test_fts_query)
   (test_odin_parity)
+  (test_datetime_rejects_partial_times)
   (test_crypto)
   (test_raft_elections)
   (test_raft_follower_log)

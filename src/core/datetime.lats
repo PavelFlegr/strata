@@ -104,9 +104,12 @@
   (return v)
 )
 
-; Parses "YYYY-MM-DD" or "YYYY-MM-DDTHH:MM:SS[Z]" into out. Returns 1 on success, 0 on error.
+; Parses "YYYY-MM-DD" or "YYYY-MM-DDTHH:MM:SS[Z]" (separator 'T' or ' ') into out.
+; Returns 1 on success, 0 on error. Any other length is an error, so a partial or
+; trailing time part is never read as midnight.
 (fn dt_parse_iso8601 (s slen (out DateTime))
-  (if (< slen 10) (return 0))
+  (if (&& (!= slen 10) (!= slen 19) (!= slen 20)) (return 0))
+  (if (&& (== slen 20) (!= (load8 (+ s 19)) 90)) (return 0))
   (if (|| (!= (load8 (+ s 4)) 45) (!= (load8 (+ s 7)) 45)) (return 0))
   (let y (dt_parse_digits s 0 4))
   (let mo (dt_parse_digits s 5 2))
