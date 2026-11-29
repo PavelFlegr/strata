@@ -11,7 +11,7 @@ LATTICE ?= $(SIBLINGS)/lattice/lattice
 STRATA_KERNEL_DIR ?=
 KERNEL_LINK_SKIP = Ring-0 kernel ELF not linked: no boot.S in $(STRATA_KERNEL_DIR)
 
-.PHONY: all build check clean test test-bin dst-bin regress server lats-server cli dst kernel freestanding bench-client microbench lib lib-test
+.PHONY: all build check clean test test-bin dst-bin regress server lats-server cli dst kernel freestanding bench-client microbench lib lib-test lib-test-bin
 
 all: freestanding test lats-server cli dst kernel
 
@@ -24,10 +24,11 @@ freestanding: build
 	test -z "$$(nm -u build/strata_core.o)"
 	@echo "[OK] build/strata_core.o is 100% freestanding .lats core (0 undefined symbols)"
 
-# Build everything, run the embedded library tests, then core_test, DST and every
-# scripts/*_test.py
-check: freestanding test-bin lats-server cli dst-bin kernel bench-client microbench lib-test
-	python3 scripts/run_tests.py $(if $(STRATA_KERNEL_DIR),$(if $(wildcard $(STRATA_KERNEL_DIR)/boot.S),,--skip "$(KERNEL_LINK_SKIP)")) build/core_test build/strata-lats-dst
+# Build everything, then run core_test, DST, the embedded library tests and every
+# scripts/*_test.py, all through run_tests.py so their [SKIP] and [KNOWN FAILURE]
+# lines reach the summary
+check: freestanding test-bin lats-server cli dst-bin kernel bench-client microbench lib-test-bin
+	python3 scripts/run_tests.py $(if $(STRATA_KERNEL_DIR),$(if $(wildcard $(STRATA_KERNEL_DIR)/boot.S),,--skip "$(KERNEL_LINK_SKIP)")) build/core_test build/strata-lats-dst $(EMBEDDED_TESTS)
 
 test-bin: build
 	$(LATTICE) compile src/test/core_test.lats -o build/core_test
@@ -93,15 +94,16 @@ lib: build
 	ar rcs build/libstrata.a build/libstrata.o
 	@echo "[OK] Built embedded library: build/libstrata.a (header: include/strata.h, exports only strata_*)"
 
-lib-test: lib
+EMBEDDED_TESTS = build/embedded_c_test build/embedded_regression_test build/embedded_lats_test build/embedded_rules_test
+
+lib-test-bin: lib
 	gcc -O2 -Iinclude examples/embedded_c_test.c build/libstrata.a -lpthread -o build/embedded_c_test
-	./build/embedded_c_test
 	gcc -O2 -Wall -Iinclude examples/embedded_regression_test.c build/libstrata.a -lpthread -o build/embedded_regression_test
-	./build/embedded_regression_test
 	$(LATTICE) compile examples/embedded_lats_test.lats -o build/embedded_lats_test
-	./build/embedded_lats_test
 	$(LATTICE) compile examples/embedded_rules_test.lats -o build/embedded_rules_test
-	./build/embedded_rules_test
+
+lib-test: lib-test-bin
+	for t in $(EMBEDDED_TESTS); do ./$$t || exit 1; done
 
 clean:
 	rm -rf build
