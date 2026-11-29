@@ -4322,21 +4322,16 @@
             )
           )
           (let rng (struct IndexRange))
+          ; Mirrors eval_plan_filtered_rows: an index on the range's column serves the
+          ; plan, anything else is a full scan (there is no key-range scan, so
+          ; EXPLAIN_PK_RANGE_SCAN is never reported)
           (if (!= (extract_index_range SRV_AUTO_IDX db_id (arrow plan filter_expr) rng) 0)
-            (if (== (arrow rng col) 0)
+            (if (>= (auto_index_find SRV_AUTO_IDX db_id (arrow rng col)) 0)
               (do
-                (set strat EXPLAIN_PK_RANGE_SCAN)
-                (set icol 0)
+                (set strat EXPLAIN_SEC_INDEX_SCAN)
+                (set icol (arrow rng col))
                 (set est (/ est 10))
                 (if (< est 1) (set est 1))
-              )
-              (if (>= (auto_index_find SRV_AUTO_IDX db_id (arrow rng col)) 0)
-                (do
-                  (set strat EXPLAIN_SEC_INDEX_SCAN)
-                  (set icol (arrow rng col))
-                  (set est (/ est 10))
-                  (if (< est 1) (set est 1))
-                )
               )
             )
           )
@@ -4740,7 +4735,7 @@
   (pthread_mutex_lock AUTO_IDX_MTX)
   (extract_index_range SRV_AUTO_IDX db_id (arrow plan filter_expr) rng)
   (pthread_mutex_unlock AUTO_IDX_MTX)
-  (let indexable (&& (!= (arrow rng valid) 0) (> (arrow rng col) 0)))
+  (let indexable (!= (arrow rng valid) 0))
   (if indexable
     (do
       (let rows (srv_auto_idx_query db_id (arrow rng col) (arrow rng min_val) (arrow rng max_val) (arrow plan filter_expr) after out_count))

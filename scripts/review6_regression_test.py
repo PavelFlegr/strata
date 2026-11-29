@@ -352,22 +352,19 @@ def test_resubscribe_keeps_queued_deltas(port):
 
 def test_key_range_and_column_filter_uses_column_index(c):
     """FILTER key >= 1 AND k1 == 3: the server has no key-range scan for plans, so the k1
-    index is the only one that helps. Scans of this filter should build it, and EXPLAIN
-    should report it (today the key range wins: PK_RANGE_SCAN and a full scan)."""
+    index is the only one that helps. Scans of this filter build it, and EXPLAIN
+    reports it."""
     combined = filter_plan(bytes([EXPR_AND]) + expr_cmp(0, CMP_GE, 1) + expr_cmp(1, CMP_EQ, 3))
     expected = [k for k in range(1, 3001) if k % 10 == 3]
-    problems = []
 
     # 1. Scans of the combined filter alone build the k1 index
     use_new_db(c, b"combo_build")
     put_rows(c, [(k, k % 10, 0) for k in range(1, 3001)])
     for _ in range(4):
         assert query_keys(c, combined) == expected
-    strategy, col, active = explain(c, combined)
-    if active != 1:
-        problems.append(f"{active} index(es) built after 4 scans")
-    if (strategy, col) != (EXPLAIN_SEC_INDEX_SCAN, 1):
-        problems.append(f"EXPLAIN reports strategy {strategy} col {col}")
+    assert explain(c, combined) == (EXPLAIN_SEC_INDEX_SCAN, 1, 1), \
+        f"after 4 scans of the combined filter EXPLAIN reports {explain(c, combined)}"
+    assert query_keys(c, combined) == expected  # now served from the index
 
     # 2. Once a k1 index exists (built by a plain k1 filter), the combined filter uses it
     use_new_db(c, b"combo_use")
@@ -377,13 +374,9 @@ def test_key_range_and_column_filter_uses_column_index(c):
         assert query_keys(c, plain) == expected
     assert explain(c, plain) == (EXPLAIN_SEC_INDEX_SCAN, 1, 1), "plain k1 filter built no index"
     strategy, col, _ = explain(c, combined)
+    assert (strategy, col) == (EXPLAIN_SEC_INDEX_SCAN, 1), \
+        f"with a k1 index present EXPLAIN reports strategy {strategy} col {col}"
     assert query_keys(c, combined) == expected
-    if (strategy, col) != (EXPLAIN_SEC_INDEX_SCAN, 1):
-        problems.append(f"with a k1 index present EXPLAIN still reports strategy {strategy} col {col}")
-
-    if problems:
-        known_failure("FILTER key-range AND k1 == v resolves to the key column: " + "; ".join(problems))
-        return
     print("  [PASS] key range AND k1 filter builds and uses the k1 index")
 
 

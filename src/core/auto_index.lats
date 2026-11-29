@@ -227,8 +227,11 @@
   (return 1)
 )
 
-; Extracts an indexable `[min_val, max_val]` range from an ExprProgram node.
-; Prefers PK (col 0) or a column that already has an active index for db_id.
+; Extracts an indexable `[min_val, max_val]` range on k1 or k2 from an ExprProgram
+; node. The key column (col 0) never yields a range: plans have no key-range scan,
+; so a key range would only stand in for a k1/k2 range that an index could serve.
+; Of two ranges on different columns under AND, prefers one with an active index
+; for db_id, else the left one; the other operand still filters the rows.
 (fn extract_index_range_node ((m AutoIndexManager) db_id (p ExprProgram) node_idx (out IndexRange))
   (mem_zero out (sizeof IndexRange))
   (if (|| (< node_idx 0) (>= node_idx (arrow p count))) (return 0))
@@ -239,7 +242,7 @@
       (let col (arrow n col))
       (let op (arrow n cmp_op))
       (let val (arrow n val))
-      (if (|| (> col 2) (== op CMP_NE)) (return 0))
+      (if (|| (< col 1) (> col 2) (== op CMP_NE)) (return 0))
       (set (arrow out valid) 1)
       (set (arrow out col) col)
       (if (== op CMP_EQ)
@@ -318,8 +321,8 @@
               (return 1)
             )
           )
-          (let l_idx (|| (== (arrow lr col) 0) (>= (auto_index_find m db_id (arrow lr col)) 0)))
-          (let r_idx (|| (== (arrow rr col) 0) (>= (auto_index_find m db_id (arrow rr col)) 0)))
+          (let l_idx (>= (auto_index_find m db_id (arrow lr col)) 0))
+          (let r_idx (>= (auto_index_find m db_id (arrow rr col)) 0))
           (if (&& (!= r_idx 0) (== l_idx 0))
             (do
               (mem_copy out rr (sizeof IndexRange))
