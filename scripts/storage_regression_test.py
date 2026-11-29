@@ -4,6 +4,7 @@ TX_BATCH intent replay on a full blob store, room freed by a not-yet-durable del
 zero-filled and damaged blob/TTL log tails, upgrade of logs without CRCs, startup
 fsync, PUT_BATCH and MUTATE over a key expiring while they wait, and blob/TTL log compaction.
 Cases that need disk faults use scripts/faultinject/faultfs.c (needs gcc)."""
+import glob
 import os
 import select
 import shutil
@@ -11,14 +12,15 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import zlib
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from review_regression_test import (  # noqa: E402
-    BLOB_MAGIC, COUPLED_DELETE, COUPLED_UPSERT, OP_ERR, OP_MUTATE, OP_OK, OP_PING, OP_PUT_BATCH,
-    OP_SET_TTL, OP_TX_BATCH, OP_TX_COMMIT, OP_TX_WRITE, SRV_BIN, TTL_MAGIC, Conn, err_code, frame,
+    BLOB_MAGIC, COUPLED_DELETE, COUPLED_UPSERT, OP_CHECKPOINT, OP_ERR, OP_GET, OP_MUTATE, OP_OK, OP_PING, OP_PUT_BATCH,
+    OP_REPL_PULL, OP_SET_TTL, OP_TX_BATCH, OP_TX_COMMIT, OP_TX_WRITE, SRV_BIN, TTL_MAGIC, Conn, err_code, frame,
     fts, get_row, kill, meta_record, mutate_pay, read_frame, server_modes, tx_begin)
 
 SHIM_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "faultinject", "faultfs.c")
@@ -290,6 +292,75 @@ def test_zero_tails_and_damage(td):
     print("  [PASS] Zero-filled/torn log tails are truncated; damage before intact records is fatal")
 
 
+def test_damaged_header_and_length(td):
+    data = fresh(td, "header")
+    s = Server(17532, data).start()
+    c = Conn(17532)
+    for k in range(1, 5):
+        put(c, k, 1, b"blob-%d" % k)
+        set_ttl(c, k, 3600_000)
+    c.close()
+    s.stop()
+
+    def refuses_and_keeps(name, offset, patch, why):
+        good = log_bytes(data, name)
+        damaged = good[:offset] + patch + good[offset + len(patch):]
+        with open(data + name, "wb") as f:
+            f.write(damaged)
+        Server(17532, data).refuses_to_start(why)
+        assert log_bytes(data, name) == damaged, f"{name} was rewritten"
+        with open(data + name, "wb") as f:
+            f.write(good)
+
+    for name in (".blobs", ".ttls"):
+        first = log_bytes(data, name)[0]
+        refuses_and_keeps(name, 0, bytes([first ^ 1]), "damaged header but intact records")
+    # Record 2's blob length now reaches past EOF, in front of intact records
+    second = 16 + 48 + len(b"blob-1")
+    refuses_and_keeps(".blobs", second + 8, struct.pack("<q", 60000), f"corrupt at byte {second}")
+
+    def all_there(c):
+        assert [get_row(c, k)[2] for k in range(1, 5)] == [b"blob-%d" % k for k in range(1, 5)]
+
+    restart_and(data, 17532, all_there)
+    # The same length damage in the last record is a torn append
+    last = len(log_bytes(data, ".blobs")) - 48 - len(b"blob-4")
+    with open(data + ".blobs", "r+b") as f:
+        f.seek(last + 8)
+        f.write(struct.pack("<q", 60000))
+
+    def last_dropped(c):
+        assert [get_row(c, k)[2] for k in range(1, 5)] == [b"blob-1", b"blob-2", b"blob-3", b""]
+
+    restart_and(data, 17532, last_dropped)
+    print("  [PASS] A damaged log header or length refuses to start instead of losing records")
+
+
+def test_upgrade_legacy_logs(td):
+    data = fresh(td, "legacy")
+    s = Server(17533, data).start()
+    c = Conn(17533)
+    for k in (1, 2, 3):
+        put(c, k, 1)
+    c.close()
+    s.stop()
+    # The first format: no header, [key][length][data] and [key][expiry]
+    with open(data + ".blobs", "wb") as f:
+        for key, blob in ((1, b"one"), (2, b"two" * 100), (3, b"three"), (3, b"")):
+            f.write(struct.pack("<qq", key, len(blob)) + blob)
+    with open(data + ".ttls", "wb") as f:
+        f.write(struct.pack("<qqqq", 1, 2 ** 62, 2, 2 ** 62))
+
+    def check(c):
+        assert [get_row(c, k)[2] for k in (1, 2, 3)] == [b"one", b"two" * 100, b""]
+
+    for _ in range(2):
+        restart_and(data, 17533, check)
+        assert struct.unpack("<q", log_bytes(data, ".blobs")[:8])[0] == BLOB_MAGIC
+        assert struct.unpack("<q", log_bytes(data, ".ttls")[:8])[0] == TTL_MAGIC
+    print("  [PASS] Headerless legacy logs still load and are upgraded")
+
+
 def test_upgrade_logs_without_crc(td):
     data = fresh(td, "upgrade")
     s = Server(17525, data).start()
@@ -445,6 +516,153 @@ def test_compaction_is_crash_atomic(td):
     print("  [PASS] A crash or error during compaction leaves a complete log")
 
 
+def stamped_reads_go_backwards(port, write_op, batch, first, last, seconds=3):
+    """Repeats batch(version), which writes keys first..last in that order, while a
+    reader pipelines GET first, GET last. Returns the reads where the later GET saw an
+    older version than the earlier one, i.e. a half-applied batch."""
+    stop = threading.Event()
+    failed = []
+
+    def writer():
+        w = Conn(port)
+        version = 0
+        while not stop.is_set():
+            version += 1
+            try:
+                ok(w, write_op, batch(version))
+            except Exception as e:
+                failed.append(e)
+                return
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+    reader = Conn(port)
+    pair = frame(OP_GET, 1, struct.pack(">Iq", 0, first)) + frame(OP_GET, 2, struct.pack(">Iq", 0, last))
+    torn, deadline = [], time.time() + seconds
+    while time.time() < deadline and not torn:
+        reader.s.sendall(pair)
+        seen = [struct.unpack(">q", read_frame(reader.s)[2][8:16])[0] for _ in range(2)]
+        if seen[0] > seen[1]:
+            torn.append(seen)
+    stop.set()
+    thread.join()
+    assert not failed, failed
+    return torn
+
+
+def test_batches_are_not_seen_half_applied(td):
+    data = fresh(td, "atomic_reads")
+    s = Server(17531, data, ("--no-fsync",)).start()
+    c = Conn(17531)
+    # No blob or TTL anywhere, so GET reads lock-free under the shard seqlocks
+    for name, op, keys, batch in (
+            ("PUT_BATCH", OP_PUT_BATCH, 2496,
+             lambda v: struct.pack(">II", 0, 2496) + b"".join(struct.pack(">qqq", k, v, 0) for k in range(2496))),
+            ("TX_BATCH", OP_TX_BATCH, 256,
+             lambda v: tx_batch([mutate_pay(k, v) for k in range(256)]))):
+        ok(c, op, batch(0))
+        torn = stamped_reads_go_backwards(17531, op, batch, 0, keys - 1)
+        assert not torn, f"{name} seen half applied: GET 0 then GET {keys - 1} read versions {torn[0]}"
+    c.close()
+    s.stop()
+    print("  [PASS] Lock-free GETs never see a PUT_BATCH or TX_BATCH half applied")
+
+
+def test_failed_rotation_archives_once(td):
+    data = fresh(td, "pitr")
+    s = Server(17534, data).start()
+    c = Conn(17534)
+
+    def archived_keys():
+        segments = sorted(glob.glob(data + ".pitr.*.seg"), key=lambda p: int(p.split(".")[-2]))
+        keys = []
+        for path in segments:
+            with open(path, "rb") as f:
+                raw = f.read()
+            keys.append([struct.unpack_from("<q", raw, i + 8)[0] for i in range(0, len(raw), 32)])
+        return keys
+
+    put(c, 0, 1)
+    # Nothing can be written as shard 0's new checkpoint, so its rotation fails
+    os.mkdir(data + ".s0.idx.new")
+    for _ in range(3):
+        assert c.rpc(OP_CHECKPOINT)[0] == OP_ERR
+    put(c, 16, 1)
+    assert c.rpc(OP_CHECKPOINT)[0] == OP_ERR
+    os.rmdir(data + ".s0.idx.new")
+    ok(c, OP_CHECKPOINT, b"")
+    assert archived_keys() == [[0], [16]], archived_keys()
+    c.close()
+    s.stop()
+    print("  [PASS] A failed rotation does not archive the same WAL records again")
+
+
+def test_set_ttl_waits_for_durable_row(td):
+    data = fresh(td, "ttl_row")
+    s = Server(17535, data, arm=True).start()
+    writer, setter = Conn(17535), Conn(17535)
+    # The row is visible, but its WAL write stalls
+    s.arm("pwrite:d.img.s0.wal:1:stall")
+    writer.s.sendall(frame(OP_MUTATE, 1, mutate_pay(0, 7)))
+    time.sleep(0.3)
+    setter.s.sendall(frame(OP_SET_TTL, 2, struct.pack(">Iqq", 0, 0, 3600_000)))
+    assert not readable(setter, 0.6), "SET_TTL acked on a row that is not durable"
+    assert read_frame(setter.s)[0] == OP_OK
+    s.stop()
+    restart_and(data, 17535, lambda c: None if get_row(c, 0) == (7, 0, b"") else sys.exit("acked row lost"))
+    print("  [PASS] SET_TTL is acked only once the row it was set on is durable")
+
+
+def replbase_slots(raw, shard):
+    """Shard's records in .replbase as (generation, offset, base, valid)."""
+    slots = []
+    for offset in (shard * 96, shard * 96 + 48):
+        fields = struct.unpack_from("<qqqqqq", raw, offset)
+        slots.append((fields[4], offset, fields[0], zlib.crc32(raw[offset:offset + 40]) == fields[5]))
+    return slots
+
+
+def test_replbase_records(td):
+    data = fresh(td, "replbase")
+    s = Server(17536, data).start()
+    c = Conn(17536)
+    put(c, 0, 1, b"one")
+    put(c, 0, 2)
+    ok(c, OP_CHECKPOINT, b"")  # shard 0's base moves to 2
+    put(c, 0, 3, b"after")
+    c.close()
+    s.stop()
+    good = log_bytes(data, ".replbase")
+    newest = max(slot for slot in replbase_slots(good, 0) if slot[3])
+    assert len(good) == 1536 and newest[2] == 2, (len(good), newest)
+
+    def check(c):
+        assert get_row(c, 0) == (3, 0, b"after"), get_row(c, 0)
+        op, pay = c.rpc(OP_REPL_PULL, struct.pack(">qI", 2, 0))
+        assert op != OP_ERR and len(pay) == 32, "replication position moved"
+
+    def restart_with(raw):
+        with open(data + ".replbase", "wb") as f:
+            f.write(raw)
+        restart_and(data, 17536, check)
+
+    # The newest record half written: the one before it still gives the right base
+    torn = bytearray(good)
+    torn[newest[1] + 24:newest[1] + 48] = bytes(24)
+    restart_with(bytes(torn))
+    # The old format, one unchecksummed record per shard, is converted
+    restart_with(struct.pack("<qqqq", 2, 0, 0, 0))
+    assert len(log_bytes(data, ".replbase")) == 1536
+    restart_and(data, 17536, check)
+    damaged = bytearray(log_bytes(data, ".replbase"))
+    for offset in (0, 48):
+        damaged[offset + 1] ^= 1
+    with open(data + ".replbase", "wb") as f:
+        f.write(damaged)
+    Server(17536, data).refuses_to_start("corrupt .replbase")
+    print("  [PASS] .replbase survives a torn record, converts the old format and refuses damage")
+
+
 def main():
     global SHIM
     with tempfile.TemporaryDirectory(prefix="strata_storage_") as td:
@@ -455,11 +673,17 @@ def main():
         test_freed_room_waits_for_durable_delete(td)
         test_zero_tails_and_damage(td)
         test_upgrade_logs_without_crc(td)
+        test_damaged_header_and_length(td)
+        test_upgrade_legacy_logs(td)
         test_startup_fsync(td)
         test_put_batch_key_expiring_while_waiting(td)
         test_mutate_key_expiring_while_waiting(td)
         test_log_compaction(td)
         test_compaction_is_crash_atomic(td)
+        test_batches_are_not_seen_half_applied(td)
+        test_failed_rotation_archives_once(td)
+        test_set_ttl_waits_for_durable_row(td)
+        test_replbase_records(td)
     print("ALL STORAGE REGRESSION TESTS PASSED!")
 
 

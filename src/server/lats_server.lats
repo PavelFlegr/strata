@@ -159,8 +159,15 @@
 (const PUT_BATCH_MAX_ROWS 2500)
 ; TX_BATCH intent record: [magic][db_id][len][raw TX_BATCH payload][crc32 of db_id..payload]
 (const TXLOG_BATCH_MAGIC 0x4843544258415453)
-; .replbase: per shard [base_rec][pending_base][pending_first_crc][pending_flag]
-(const REPLBASE_REC 32)
+; .replbase: two slots per shard, written alternately so that a torn write leaves
+; the previous record: [base_rec][pending_base][pending_first_crc][pending_flag]
+; [generation][crc32 of the 40 bytes before it]
+(const REPLBASE_SLOT 48)
+(const REPLBASE_SHARD_BYTES 96)
+(const REPLBASE_FILE_BYTES 1536)
+; Older servers kept one unchecksummed 32-byte record per shard
+(const REPLBASE_LEGACY_REC 32)
+(const REPLBASE_LEGACY_MAX_BYTES 512)
 
 (struct LgIndexState
   (keys ptr)
@@ -197,6 +204,8 @@
   ; Tombstones in the index (upper bound: reused tombstones aren't subtracted).
   ; Counted toward the load factor so delete churn triggers a same-size rehash.
   (tombs i64)
+  ; Generation of the newest .replbase record known to be written
+  (replbase_gen i64)
 )
 
 (struct ShardTable
@@ -689,8 +698,15 @@
       (let sok 1)
       (if (&& (!= wok 0) (!= (load64 SRV_SYNC_IO) 0) (!= (fdatasync pfd) 0)) (set sok 0))
       (close pfd)
-      (if (|| (== wok 0) (== sok 0)) (return 0))
-      (if (== (fsync_data_dir) 0) (return 0))
+      (if (|| (== wok 0) (== sok 0) (== (fsync_data_dir) 0))
+        (do
+          ; The next attempt archives these records again, into a new segment
+          (unlink ppath)
+          (return 0)
+        )
+      )
+      ; If the rotation fails from here on, a retry archives only newer records
+      (set (arrow sh pitr_archived) wlen)
     )
   )
   (if (== (shard_write_checkpoint sh) 0) (return 0))
@@ -727,17 +743,95 @@
   (return 1)
 )
 
+(fn replbase_encode (slot base pending_base pending_crc pending_flag gen)
+  (store64 (+ slot 0) base)
+  (store64 (+ slot 8) pending_base)
+  (store64 (+ slot 16) pending_crc)
+  (store64 (+ slot 24) pending_flag)
+  (store64 (+ slot 32) gen)
+  (store64 (+ slot 40) (crc32_ieee slot 40))
+  (return 0)
+)
+
+(fn replbase_slot_valid (slot)
+  (return (== (load64 (+ slot 40)) (crc32_ieee slot 40)))
+)
+
+; Replaces shard sid's record. It goes into the slot not holding the last record
+; written successfully, and only success moves on, so a write that fails or is cut
+; short (or the retry after it) never touches that last good one.
 (fn replbase_write (sid base pending_base pending_crc pending_flag)
   (let fd (load64 SRV_REPLBASE_FD))
   (if (< fd 0) (return 1))
-  (let rec (array 32 u8))
-  (store64 (+ rec 0) base)
-  (store64 (+ rec 8) pending_base)
-  (store64 (+ rec 16) pending_crc)
-  (store64 (+ rec 24) pending_flag)
-  (if (== (pwrite_all fd rec REPLBASE_REC (* sid REPLBASE_REC)) 0) (return 0))
+  (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) sid))
+  (let gen (+ (arrow sh replbase_gen) 1))
+  (let slot (array 48 u8))
+  (replbase_encode slot base pending_base pending_crc pending_flag gen)
+  (let off (+ (* sid REPLBASE_SHARD_BYTES) (* (& gen 1) REPLBASE_SLOT)))
+  (if (== (pwrite_all fd slot REPLBASE_SLOT off) 0) (return 0))
   (if (&& (!= (load64 SRV_SYNC_IO) 0) (!= (fdatasync fd) 0)) (return 0))
+  (set (arrow sh replbase_gen) gen)
   (return 1)
+)
+
+; Startup: copies shard sid's newest intact record to rec. Returns 0 if none was
+; ever completed. Later writes continue from its generation.
+(fn replbase_read (sid rec)
+  (let fd (load64 SRV_REPLBASE_FD))
+  (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) sid))
+  (let pair (array 96 u8))
+  (if (!= (pread_or_die fd pair REPLBASE_SHARD_BYTES (* sid REPLBASE_SHARD_BYTES)) REPLBASE_SHARD_BYTES)
+    (fatal_exit "short .replbase")
+  )
+  (let found 0)
+  (let i 0)
+  (while (< i 2)
+    (let slot (+ pair (* i REPLBASE_SLOT)))
+    (if (&& (replbase_slot_valid slot) (|| (== found 0) (> (load64 (+ slot 32)) (load64 (+ rec 32)))))
+      (do
+        (memcpy rec slot REPLBASE_SLOT)
+        (set found 1)
+      )
+    )
+    (set i (+ i 1))
+  )
+  ; A shard's first write goes to slot 1. Torn, it leaves slot 0 still zero; any
+  ; other state without an intact record is damage.
+  (if (&& (== found 0) (!= (load64 (+ pair 40)) 0)) (fatal_exit "corrupt .replbase"))
+  (if (!= found 0) (set (arrow sh replbase_gen) (load64 (+ rec 32))))
+  (return found)
+)
+
+; Startup: opens .replbase, first creating it or converting it from the old format
+; (write, sync, rename, so a crash leaves the old or the new file).
+(fn replbase_open (path)
+  (let fd (open path O_RDWR_CREAT FILE_MODE))
+  (if (< fd 0) (fatal_exit "cannot open .replbase"))
+  (let size (lseek fd 0 2))
+  (if (== size REPLBASE_FILE_BYTES) (return fd))
+  (if (|| (< size 0) (> size REPLBASE_LEGACY_MAX_BYTES)) (fatal_exit "corrupt .replbase (unexpected size)"))
+  (let legacy (calloc 1 REPLBASE_LEGACY_MAX_BYTES))
+  (let image (calloc 1 REPLBASE_FILE_BYTES))
+  (if (|| (== legacy 0) (== image 0)) (fatal_exit "cannot convert .replbase"))
+  (pread_or_die fd legacy size 0)
+  (close fd)
+  (let s 0)
+  (while (&& (< s NUM_SHARDS) (<= (* (+ s 1) REPLBASE_LEGACY_REC) size))
+    (let rec (+ legacy (* s REPLBASE_LEGACY_REC)))
+    (replbase_encode (+ image (* s REPLBASE_SHARD_BYTES))
+                     (load64 rec) (load64 (+ rec 8)) (load64 (+ rec 16)) (load64 (+ rec 24)) 0)
+    (set s (+ s 1))
+  )
+  (let tmp (array 520 u8))
+  (snprintf tmp 520 "%s.new" path 0 0)
+  (let nfd (open tmp O_RDWR_CREAT_TRUNC FILE_MODE))
+  (if (|| (< nfd 0) (== (pwrite_all nfd image REPLBASE_FILE_BYTES 0) 0) (!= (fsync nfd) 0)
+          (!= (rename tmp path) 0) (== (fsync_data_dir) 0))
+    (fatal_exit "cannot create .replbase")
+  )
+  (free legacy)
+  (free image)
+  (return nfd)
 )
 
 ; Loads shard sid's replication base before WAL replay. Returns 0 when no rotation
@@ -747,11 +841,9 @@
 ; the caller finalizes the record with replbase_write after handling the WAL.
 (fn replbase_recover (sid wal_buf wal_bytes)
   (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) sid))
-  (let fd (load64 SRV_REPLBASE_FD))
   (set (arrow sh wal_base_rec) 0)
-  (if (< fd 0) (return 0))
-  (let rec (array 32 u8))
-  (if (!= (pread_or_die fd rec REPLBASE_REC (* sid REPLBASE_REC)) REPLBASE_REC) (return 0))
+  (let rec (array 48 u8))
+  (if (== (replbase_read sid rec) 0) (return 0))
   (set (arrow sh wal_base_rec) (load64 (+ rec 0)))
   (if (== (load64 (+ rec 24)) 0) (return 0))
   (let pending_base (load64 (+ rec 8)))
@@ -793,6 +885,8 @@
 (const META_STANDALONE 0)
 (const META_COUPLED_UPSERT 1)
 (const META_COUPLED_DELETE 2)
+; How far into a log with an unknown header to look for an intact record
+(const META_HEADER_PROBE_BYTES 262144)
 
 ; CRC of a record: the data's CRC stands in the crc field while the header is summed.
 (fn meta_record_crc (hdr data dlen)
@@ -1157,6 +1251,26 @@
   (return 0)
 )
 
+; A log with an unknown header is read as the headerless legacy format and then
+; rewritten, which would destroy a current log whose header got damaged. Legacy
+; records carry no CRC, so an intact record with one shows it is not legacy.
+(fn meta_refuse_damaged_header (fd path is_blob)
+  (let n (lseek fd 0 2))
+  (if (> n META_HEADER_PROBE_BYTES) (set n META_HEADER_PROBE_BYTES))
+  (let head (calloc 1 (+ n 1)))
+  (if (== head 0) (fatal_exit "cannot check the header of a blob/TTL log"))
+  (pread_or_die fd head n 0)
+  (if (== (meta_valid_record_follows head META_HDR n is_blob) 1)
+    (do
+      (printf "[strata-lats] FATAL: %s has a damaged header but intact records; refusing to rewrite it (inspect/restore it)\n" path 0 0 0)
+      (fflush 0)
+      (exit 1)
+    )
+  )
+  (free head)
+  (return 0)
+)
+
 ; Reads the record at off into hdr and buf. Returns its data length, or -1 at the end
 ; of the log (including a torn tail, which the caller truncates). Corruption is fatal.
 ; A zero-filled stretch is space allocated by an append that never completed. In logs
@@ -1177,8 +1291,14 @@
       (return -1)
     )
   )
-  ; A record whose data runs past EOF is the torn tail itself
-  (if (&& (> dlen 0) (!= (pread_or_die fd buf dlen (+ off META_REC)) dlen)) (return -1))
+  ; Data running past EOF is a torn append, unless an intact record follows: then
+  ; it is the length that is damaged
+  (if (&& (> dlen 0) (!= (pread_or_die fd buf dlen (+ off META_REC)) dlen))
+    (do
+      (if (== fmt META_FMT_CURRENT) (meta_check_torn_tail fd path off META_REC is_blob))
+      (return -1)
+    )
+  )
   ; A cancelled record (key -1) no longer matches its CRC and is skipped anyway
   (if (&& (== fmt META_FMT_CURRENT) (!= (load64 hdr) -1) (!= (load32 (+ hdr 44)) (meta_record_crc hdr buf dlen)))
     (do
@@ -1217,6 +1337,7 @@
   (let fmt (meta_file_check fd TTL_LOG_MAGIC TTL_LOG_MAGIC_V3))
   (if (== fmt META_FMT_LEGACY)
     (do
+      (meta_refuse_damaged_header fd path 0)
       (recover_ttls_legacy fd)
       (store64 SRV_TTL_FD (meta_file_migrate path fd TTL_LOG_MAGIC 0))
       (return 0)
@@ -1316,6 +1437,7 @@
   (let fmt (meta_file_check fd BLOB_LOG_MAGIC BLOB_LOG_MAGIC_V3))
   (if (== fmt META_FMT_LEGACY)
     (do
+      (meta_refuse_damaged_header fd path 1)
       (recover_blobs_legacy fd tmp)
       (free tmp)
       (store64 SRV_BLOB_FD (meta_file_migrate path fd BLOB_LOG_MAGIC 1))
@@ -1979,12 +2101,10 @@
   (return coupled)
 )
 
-; Phase 2: the row itself. Caller holds the shard wrlock (shard prepared) and has
-; made phase 1's coupled records durable (the mmap'd .idx can reach disk at any time).
-(fn mutate_row ((m MutateReq) (sh ShardSlot))
+; The row change itself. Caller holds the shard wrlock (shard prepared) and has the
+; shard's seq odd, so lock-free GETs wait until it is even again.
+(fn mutate_write_row ((m MutateReq) (sh ShardSlot))
   (let id (arrow m id))
-  (atomic_add64 (arrow sh seq) 1)
-  (mfence)
   (let ok 1)
   (if (== (arrow m kind) MUT_DELETE)
     (do
@@ -1994,18 +2114,26 @@
     )
     (if (< (shard_upsert_row (arrow sh idx) id (arrow m k1) (arrow m k2)) 0) (set ok 0))
   )
-  (mfence)
-  (atomic_add64 (arrow sh seq) 1)
   ; Unreachable after shard_prepare_locked; side effects are already durable
   (if (== ok 0) (fatal_exit "shard write failed after reserving room"))
   (return 1)
 )
 
-; Both phases for a request needing blob/TTL bookkeeping (needs_meta) or not.
+; Phase 2 of a single-row write: mutate_write_row inside its own seqlock window.
+(fn mutate_row ((m MutateReq) (sh ShardSlot))
+  (atomic_add64 (arrow sh seq) 1)
+  (mfence)
+  (mutate_write_row m sh)
+  (mfence)
+  (atomic_add64 (arrow sh seq) 1)
+  (return 1)
+)
+
+; Phase 1 for a request needing blob/TTL bookkeeping (needs_meta) or not.
 ; META_RWLOCK is held only for in-memory changes and log appends, never across an
 ; fsync, so GETs reading blobs/TTLs aren't stalled behind writers.
 ; Returns 0 on success or the error code of the failed side effect.
-(fn mutate_apply_locked ((m MutateReq) (sh ShardSlot) needs_meta)
+(fn mutate_meta_locked ((m MutateReq) (sh ShardSlot) needs_meta)
   (if needs_meta
     (do
       (pthread_rwlock_wrlock META_RWLOCK)
@@ -2014,6 +2142,13 @@
       (if (< se 0) (return (- 0 se)))
     )
   )
+  (return 0)
+)
+
+; Both phases of a single-row write. Returns as mutate_meta_locked.
+(fn mutate_apply_locked ((m MutateReq) (sh ShardSlot) needs_meta)
+  (let rc (mutate_meta_locked m sh needs_meta))
+  (if (!= rc 0) (return rc))
   (mutate_row m sh)
   (return 0)
 )
@@ -2197,6 +2332,30 @@
   (return 0)
 )
 
+; A write of several rows turns the seq of every shard it touches (flags[s] != 0)
+; odd before its first row and even again after its last. Turning them one at a
+; time would let a lock-free GET see one of the new rows and then, from a shard
+; not yet written, an old one. Caller holds those shards' wrlocks.
+(fn shards_begin_write (flags)
+  (let s 0)
+  (while (< s NUM_SHARDS)
+    (if (!= (idx flags s) 0) (atomic_add64 (arrow (idx (arrow SHARDS_T slots) s) seq) 1))
+    (set s (+ s 1))
+  )
+  (mfence)
+  (return 0)
+)
+
+(fn shards_end_write (flags)
+  (mfence)
+  (let s 0)
+  (while (< s NUM_SHARDS)
+    (if (!= (idx flags s) 0) (atomic_add64 (arrow (idx (arrow SHARDS_T slots) s) seq) 1))
+    (set s (+ s 1))
+  )
+  (return 0)
+)
+
 ; Validates and durably applies TX tid. Caller holds META_MTX. Returns 0 on
 ; success, 409 on conflict, 500 on I/O failure.
 ;
@@ -2347,16 +2506,7 @@
   )
   (mvcc_commit_finalize SRV_MVCC tid)
   ; 5. Apply every row
-  (set s 0)
-  (while (< s NUM_SHARDS)
-    (if (> (idx wcounts s) 0)
-      (do
-        (atomic_add64 (arrow (idx (arrow SHARDS_T slots) s) seq) 1)
-        (mfence)
-      )
-    )
-    (set s (+ s 1))
-  )
+  (shards_begin_write wcounts)
   (set wi 0)
   (while (< wi wcnt)
     (let rp (+ rows (* wi 24)))
@@ -2367,16 +2517,7 @@
     (set (arrow pvp persisted) 1)
     (set wi (+ wi 1))
   )
-  (set s 0)
-  (while (< s NUM_SHARDS)
-    (if (> (idx wcounts s) 0)
-      (do
-        (mfence)
-        (atomic_add64 (arrow (idx (arrow SHARDS_T slots) s) seq) 1)
-      )
-    )
-    (set s (+ s 1))
-  )
+  (shards_end_write wcounts)
   ; 6. Make every shard WAL durable while the shards are still locked (a failed
   ;    flush is fatal; restart then replays the whole TX from .txlog)
   (set s 0)
@@ -2848,6 +2989,7 @@
           (set reserved 0)
         )
       )
+      (shards_begin_write touched)
       (set i 0)
       (while (< i cnt)
         (let m (struct MutateReq) (+ reqs (* i msz)))
@@ -2860,14 +3002,18 @@
             (if (< se 0)
               (fatal_exit "TX_BATCH frame failed after reservation; restart replays .txlog")
             )
-            (mutate_row m sh)
+            (mutate_write_row m sh)
           )
-          (if (!= (mutate_apply_locked m sh (mutate_needs_meta m)) 0)
-            (fatal_exit "TX_BATCH frame failed after reservation; restart replays .txlog")
+          (do
+            (if (!= (mutate_meta_locked m sh (mutate_needs_meta m)) 0)
+              (fatal_exit "TX_BATCH frame failed after reservation; restart replays .txlog")
+            )
+            (mutate_write_row m sh)
           )
         )
         (set i (+ i 1))
       )
+      (shards_end_write touched)
       (if has_blobs (pthread_rwlock_unlock META_RWLOCK))
     )
   )
@@ -3324,21 +3470,16 @@
           (pthread_rwlock_unlock META_RWLOCK)
         )
       )
+      (shards_begin_write bcnts)
       (set s 0)
       (while (< s NUM_SHARDS)
         (let bc (idx bcnts s))
         (if (> bc 0)
-          (do
-            (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) s))
-            (atomic_add64 (arrow sh seq) 1)
-            (mfence)
-            (shard_upsert_rows_be (arrow sh idx) (+ scratch (idx boffs s)) bc)
-            (mfence)
-            (atomic_add64 (arrow sh seq) 1)
-          )
+          (shard_upsert_rows_be (arrow (idx (arrow SHARDS_T slots) s) idx) (+ scratch (idx boffs s)) bc)
         )
         (set s (+ s 1))
       )
+      (shards_end_write bcnts)
       ; Flushing a WAL syncs the TTL log first (meta_sync in shard_commit_wal)
       (set s 0)
       (while (< s NUM_SHARDS)
@@ -3706,8 +3847,11 @@
       ; The shard rdlock keeps the row from being deleted (which clears its TTL)
       ; between the existence check and the TTL change, so no TTL outlives its row.
       ; Lock order: META_MTX (held) -> shard -> META_RWLOCK.
-      (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) (shard_for_key key)))
+      (let sid (shard_for_key key))
+      (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) sid))
       (pthread_rwlock_rdlock (arrow sh rwlock))
+      ; Covers the write that made the row this TTL is set on
+      (let row_wal_len (arrow (arrow sh idx) wal_len))
       (pthread_rwlock_wrlock META_RWLOCK)
       (let now (op_clock_ms))
       (let prev_exp (ttl_hash_lookup TTL_IDX key))
@@ -3745,6 +3889,9 @@
       (pthread_rwlock_unlock (arrow sh rwlock))
       (if (!= ttl_err 0) (return (wire_build_err rep req_id ttl_err)))
       (meta_sync)
+      ; A MUTATE unlocks the shard before its WAL flush. Without this the TTL could
+      ; be acked, then lost with the row it was set on.
+      (shard_commit_wal sid row_wal_len)
       (return (wire_build_ok rep req_id (load64 SRV_EPOCH) 0 0 ttl_ms))
     )
   )
@@ -5452,6 +5599,32 @@
   (return 0)
 )
 
+; Startup: replays the shard's WAL (wal_len bytes read into its buffer) into the
+; index loaded from the checkpoint, growing the index as needed. Returns the bytes
+; replayed; whatever follows them is a torn tail.
+(fn shard_replay_wal ((sh ShardSlot) wal_len wal_path)
+  (let pos (array 8 u8))
+  (let tombs (array 8 u8))
+  (store64 pos 0)
+  (while (== 1 1)
+    (store64 tombs (arrow sh tombs))
+    ; One row short of the load factor at which shard_needs_grow asks for room
+    (let max_used (- (udiv (* (arrow (arrow sh idx) capacity) 3) 4) 1))
+    (let status (storage_wal_replay (arrow sh idx) (arrow (arrow sh idx) wal_buf) wal_len pos tombs max_used))
+    (set (arrow sh tombs) (load64 tombs))
+    (if (== status STORAGE_REPLAY_END) (return (load64 pos)))
+    (if (== status STORAGE_REPLAY_CORRUPT)
+      (do
+        (printf "[strata-lats] FATAL: shard %lld WAL corrupt at byte %lld with valid records after it; refusing to truncate (inspect/restore %s)\n" (arrow sh sid) (load64 pos) wal_path 0)
+        (fflush 0)
+        (exit 1)
+      )
+    )
+    (if (== (shard_maybe_grow sh 1) 0) (fatal_exit "cannot grow shard index during WAL replay (disk full?)"))
+  )
+  (return 0)
+)
+
 (fn main (argc argv)
   ; Ignore SIGPIPE (13) so a client closing its socket mid-pipeline never kills the server
   (signal 13 1)
@@ -5552,8 +5725,7 @@
   (sync_recovered_state data_path)
   (let rbpath (array 512 u8))
   (snprintf rbpath 512 "%s.replbase" data_path 0 0)
-  (store64 SRV_REPLBASE_FD (open rbpath O_RDWR_CREAT FILE_MODE))
-  (if (< (load64 SRV_REPLBASE_FD) 0) (fatal_exit "cannot open .replbase"))
+  (store64 SRV_REPLBASE_FD (replbase_open rbpath))
   (let total_replayed 0)
   (let s 0)
   (while (< s NUM_SHARDS)
@@ -5631,42 +5803,8 @@
     (set total_replayed (+ total_replayed (arrow sh wal_base_rec)))
     (if (> rbytes 0)
       (do
-        ; Replay WAL records incrementally, growing the shard table as needed!
-        (set (arrow (arrow sh idx) wal_cap) 0)
-        (let wpos 0)
-        (let rep_s 0)
-        (let wb (arrow (arrow sh idx) wal_buf))
-        (while (<= (+ wpos 32) rbytes)
-          (let rec (+ wb wpos))
-          (if (== (storage_wal_rec_valid rec) 0)
-            (do
-              ; Zero holes are torn (unacked) writes; a non-zero invalid record
-              ; followed by valid ones is mid-log corruption and must not be truncated.
-              (if (== (storage_wal_corrupt_at wb wpos rbytes) 1)
-                (do
-                  (printf "[strata-lats] FATAL: shard %lld WAL corrupt at byte %lld with valid records after it; refusing to truncate (inspect/restore %s)\n" s wpos wpath 0)
-                  (fflush 0)
-                  (exit 1)
-                )
-              )
-              (break)
-            )
-          )
-          (let rop (load32 (+ rec 4)))
-          (let rk (load64 (+ rec 8)))
-          (let rv (load64 (+ rec 16)))
-          (let ra (load64 (+ rec 24)))
-          (if (== rop STORAGE_WAL_OP_UPSERT)
-            (if (|| (== (shard_maybe_grow sh 1) 0) (< (hash_upsert_raw (arrow sh idx) rk rv ra 0 0) 0))
-              (fatal_exit "cannot grow shard index during WAL replay (disk full?)")
-            )
-            (if (> (hash_delete_raw (arrow sh idx) rk 0) 0) (set (arrow sh tombs) (+ (arrow sh tombs) 1)))
-          )
-          (set rep_s (+ rep_s 1))
-          (set wpos (+ wpos 32))
-        )
-        (set (arrow (arrow sh idx) wal_cap) SHARD_WAL_CAP)
-        (let valid_bytes (* rep_s 32))
+        (let valid_bytes (shard_replay_wal sh rbytes wpath))
+        (let rep_s (udiv valid_bytes 32))
         ; Clear stale bytes past last valid record so a second crash cannot replay old tail
         (if (< valid_bytes SHARD_WAL_CAP)
           (do

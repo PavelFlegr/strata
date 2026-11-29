@@ -89,15 +89,23 @@
   (return 0)
 )
 
-; Rebuilds the index from the first wal_len bytes of the WAL, as startup does.
-; wal_cap = 0 so replay can't append to the log it is reading.
+; Rebuilds the index from the first wal_len bytes of the WAL with the server's
+; replay loop, resumed each time it asks for room as startup does when it grows a
+; shard. Returns the records replayed, or -1 on corruption.
 (fn recover_index ((st LgIndexState) cap wal_len)
   (reset_index st cap)
-  (let saved_cap (arrow st wal_cap))
-  (set (arrow st wal_cap) 0)
-  (let replayed (posts_hash_recover st (arrow st wal_buf) wal_len))
-  (set (arrow st wal_cap) saved_cap)
-  (return replayed)
+  (let pos (array 8 u8))
+  (let tombs (array 8 u8))
+  (store64 pos 0)
+  (store64 tombs 0)
+  (let max_used 16)
+  (let status (storage_wal_replay st (arrow st wal_buf) wal_len pos tombs max_used))
+  (while (== status STORAGE_REPLAY_NEEDS_ROOM)
+    (set max_used (* max_used 2))
+    (set status (storage_wal_replay st (arrow st wal_buf) wal_len pos tombs max_used))
+  )
+  (if (== status STORAGE_REPLAY_CORRUPT) (return -1))
+  (return (udiv (load64 pos) 32))
 )
 
 ; Each op is a random upsert/delete, an fsync (WAL bytes so far become durable),
