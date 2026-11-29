@@ -9,6 +9,7 @@ import (
 	"os"
 	"sort"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -31,6 +32,10 @@ const (
 	getConcPerThr  = 10000
 	mutAsyncOps    = 10000
 	mutSyncOps     = 1000
+	// Strata's MUTATE loops run a CHECKPOINT every this many ops (see checkpointUntimed)
+	checkpointEvery = 900
+	// fdatasync calls timed to find this host's durable-write floor
+	fsyncProbeOps = 50
 )
 
 type strataClient struct {
@@ -118,6 +123,83 @@ func pct(durs []time.Duration, p float64) float64 {
 	sort.Slice(cp, func(i, j int) bool { return cp[i] < cp[j] })
 	idx := int(float64(len(cp)-1) * p)
 	return float64(cp[idx].Nanoseconds()) / 1000.0 // us
+}
+
+// checkpointUntimed runs a CHECKPOINT and returns how long it took, so the
+// MUTATE loops can leave it out of their throughput. It rewrites all 16 shard
+// index checkpoints and rotates the WALs; PostgreSQL's loops do nothing
+// comparable, and the WAL never fills in these runs (the server would rotate it by
+// itself if it did), so timing it would charge Strata alone for maintenance work.
+// The per-op latencies never included it.
+func checkpointUntimed(c *strataClient, label string) time.Duration {
+	t0 := time.Now()
+	op, _, err := c.rpc(opCheckpoint, nil)
+	if err != nil || op != opOk {
+		panic(fmt.Sprintf("%s CHECKPOINT failed: op=%x err=%v", label, op, err))
+	}
+	return time.Since(t0)
+}
+
+// fsyncFloor returns the p50 latency of appending a 32-byte record (one WAL
+// record) to a file in dir and fdatasync-ing it: the least a durable single-row
+// write on that filesystem can cost.
+func fsyncFloor(dir string) (time.Duration, error) {
+	f, err := os.CreateTemp(dir, "strata-bench-fsync-*")
+	if err != nil {
+		return 0, err
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	rec := make([]byte, 32)
+	durs := make([]time.Duration, fsyncProbeOps)
+	for i := range durs {
+		ts := time.Now()
+		if _, err := f.WriteAt(rec, int64(i*len(rec))); err != nil {
+			return 0, err
+		}
+		if err := syscall.Fdatasync(int(f.Fd())); err != nil {
+			return 0, err
+		}
+		durs[i] = time.Since(ts)
+	}
+	return time.Duration(pct(durs, 0.50) * 1000), nil
+}
+
+// checkDurableLatency warns when the "durable" MUTATE p50 is below what an
+// fdatasync costs on this host: the server at syncAddr then cannot be syncing each
+// write (started with --no-fsync, or its data is on tmpfs or a volatile cache), and
+// its numbers must not be published as durable. Neither STATS nor /healthz reports
+// the server's fsync mode, so this is judged from timing. The floor is measured in
+// $STRATA_BENCH_FSYNC_DIR (default: the current directory), which should be on the
+// server's data filesystem.
+func checkDurableLatency(durableP50us float64) {
+	dir := os.Getenv("STRATA_BENCH_FSYNC_DIR")
+	if dir == "" {
+		dir = "."
+	}
+	floor, err := fsyncFloor(dir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "WARNING: cannot measure the fdatasync floor in %s: %v; durable MUTATE numbers unchecked\n", dir, err)
+		return
+	}
+	floorUs := float64(floor.Nanoseconds()) / 1000
+	// Below this the probe itself only reached a volatile cache, so it proves nothing
+	const meaningfulFloorUs = 50
+	switch {
+	case floorUs < meaningfulFloorUs:
+		fmt.Printf("DURABLE_CHECK|unknown|fdatasync p50 in %s is %.1f us (tmpfs or volatile cache?); "+
+			"set STRATA_BENCH_FSYNC_DIR to a dir on the server's data filesystem\n", dir, floorUs)
+	case durableP50us < floorUs/2:
+		fmt.Printf("DURABLE_CHECK|NOT-DURABLE|durable MUTATE p50 %.1f us < half the fdatasync p50 %.1f us in %s\n",
+			durableP50us, floorUs, dir)
+		fmt.Fprintf(os.Stderr, "\n*** WARNING: the durable MUTATE numbers are not durable writes.\n"+
+			"*** p50 is %.1f us, but one fdatasync here takes %.1f us: the server at <lats_sync>\n"+
+			"*** is not syncing each write (--no-fsync? data on tmpfs?). Do not publish them.\n\n",
+			durableP50us, floorUs)
+	default:
+		fmt.Printf("DURABLE_CHECK|ok|durable MUTATE p50 %.1f us >= half the fdatasync p50 %.1f us in %s\n",
+			durableP50us, floorUs, dir)
+	}
 }
 
 func seedStrata(c *strataClient, name string) {
@@ -220,6 +302,7 @@ func benchStrata(name, asyncAddr, syncAddr string) {
 
 	// 4. Single-row MUTATE (async / no-fsync, 10,000 ops)
 	mutDurs := make([]time.Duration, mutAsyncOps)
+	var checkpointTime time.Duration
 	t0 = time.Now()
 	for i := 0; i < mutAsyncOps; i++ {
 		ts := time.Now()
@@ -228,14 +311,11 @@ func benchStrata(name, asyncAddr, syncAddr string) {
 		if err != nil || op != opOk {
 			panic(fmt.Sprintf("%s async MUTATE failed: i=%d op=%x err=%v", name, i, op, err))
 		}
-		if (i+1)%900 == 0 {
-			op, _, err := c.rpc(opCheckpoint, nil)
-			if err != nil || op != opOk {
-				panic(fmt.Sprintf("%s async CHECKPOINT failed: op=%x err=%v", name, op, err))
-			}
+		if (i+1)%checkpointEvery == 0 {
+			checkpointTime += checkpointUntimed(c, name+" async")
 		}
 	}
-	dtMutAsync := time.Since(t0)
+	dtMutAsync := time.Since(t0) - checkpointTime
 	mutAP50, mutAP99 := pct(mutDurs, 0.50), pct(mutDurs, 0.99)
 
 	// 5. Durable fdatasync MUTATE (1,000 ops against pre-seeded 30k-row store)
@@ -246,6 +326,7 @@ func benchStrata(name, asyncAddr, syncAddr string) {
 	defer cs.close()
 	seedStrata(cs, name+"-sync")
 	syncDurs := make([]time.Duration, mutSyncOps)
+	checkpointTime = 0
 	t0 = time.Now()
 	for i := 0; i < mutSyncOps; i++ {
 		ts := time.Now()
@@ -254,15 +335,13 @@ func benchStrata(name, asyncAddr, syncAddr string) {
 		if err != nil || op != opOk {
 			panic(fmt.Sprintf("%s sync MUTATE failed: i=%d op=%x err=%v", name, i, op, err))
 		}
-		if (i+1)%900 == 0 {
-			op, _, err := cs.rpc(opCheckpoint, nil)
-			if err != nil || op != opOk {
-				panic(fmt.Sprintf("%s sync CHECKPOINT failed: op=%x err=%v", name, op, err))
-			}
+		if (i+1)%checkpointEvery == 0 {
+			checkpointTime += checkpointUntimed(cs, name+" sync")
 		}
 	}
-	dtMutSync := time.Since(t0)
+	dtMutSync := time.Since(t0) - checkpointTime
 	mutSP50, mutSP99 := pct(syncDurs, 0.50), pct(syncDurs, 0.99)
+	checkDurableLatency(mutSP50)
 
 	fmt.Printf("RESULT|%s|%.0f|%.0f|%.1f|%.1f|%.0f|%.1f|%.1f|%.0f|%.1f|%.1f|%.0f|%.1f|%.1f\n",
 		name,
