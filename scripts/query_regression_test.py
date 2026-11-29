@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Regression tests for EVAL_PLAN decoding, DISTINCT and the automatic secondary index."""
+"""Regression tests for EVAL_PLAN decoding, paging, GROUP_BY, DISTINCT and the automatic
+secondary index."""
 import os
 import shutil
 import struct
@@ -8,8 +9,9 @@ import time
 
 from odin_parity_test import (
     CMP_EQ, CMP_GE, OP_CREATE_DB, OP_ERR, OP_EVAL_PLAN, OP_EXPLAIN, OP_MUTATE, OP_OK,
-    OP_PUT_BATCH, OP_USE_DB, STAGE_DISTINCT, STAGE_FILTER, STAGE_LIMIT, Client, build_plan,
-    err_code, expr_cmp, mutate_delete, mutate_upsert, parse_query_rows, start_server,
+    OP_PUT_BATCH, OP_USE_DB, STAGE_DISTINCT, STAGE_FILTER, STAGE_GROUP_BY,
+    STAGE_LIMIT, STAGE_ORDER_BY, STAGE_SCAN, Client, build_plan, err_code, expr_cmp,
+    mutate_delete, mutate_upsert, parse_query_rows, start_server,
 )
 
 PORT = 17820
@@ -23,6 +25,33 @@ def filter_plan(col, cmp_op, val, *more):
 
 def query(c, plan):
     return parse_query_rows(*c.rpc(OP_EVAL_PLAN, plan))
+
+
+def query_page(c, plan):
+    """The reply's rows and whether the 4096-row cap left rows out (trailing byte 1)."""
+    op, pay = c.rpc(OP_EVAL_PLAN, plan)
+    rows = parse_query_rows(op, pay)
+    tail = pay[10 + 24 * len(rows):]
+    assert tail in (b"", b"\x01"), tail[:8]
+    return rows, tail == b"\x01"
+
+
+def query_error(c, plan):
+    op, pay = c.rpc(OP_EVAL_PLAN, plan)
+    assert op == OP_ERR, (plan, op, pay[:16])
+    return err_code(pay)
+
+
+def order_by(col, desc):
+    return struct.pack(">BHB", STAGE_ORDER_BY, col, desc)
+
+
+def limit(n):
+    return struct.pack(">BI", STAGE_LIMIT, n)
+
+
+def group_by(group_col, sum_col):
+    return struct.pack(">BHH", STAGE_GROUP_BY, group_col, sum_col)
 
 
 def active_indexes(c):
@@ -53,6 +82,67 @@ def test_legacy_paging_frames(c):
     assert len(next_page) == 19
     assert [r[0] for r in query(c, next_page)] == list(range(4097, 5001))
     print("  [PASS] legacy paged EVAL_PLAN frames honour the cursor")
+
+
+def test_stage_order(c):
+    """Stages run filter, group, order, limit; a plan that says otherwise is refused."""
+    use_new_db(c, b"order")
+    put_rows(c, [(k, k % 10, k) for k in range(1, 101)])
+    top = build_plan([order_by(2, 1), limit(10)])
+    assert [r[0] for r in query(c, top)] == list(range(100, 90, -1))
+    filt = bytes([STAGE_FILTER]) + expr_cmp(1, CMP_EQ, 3)
+    for stages in ([limit(10), order_by(2, 1)], [group_by(1, 2), filt], [order_by(2, 0), group_by(1, 2)],
+                   [limit(1), limit(2)], [order_by(1, 0), order_by(2, 0)], [group_by(1, 2), group_by(2, 1)],
+                   [filt, struct.pack(">BI", STAGE_SCAN, 0)], [struct.pack(">BI", STAGE_SCAN, 5)]):
+        assert query_error(c, build_plan(stages)) == 3, stages
+    # Every FILTER is applied to the stored rows, before grouping
+    two_filters = build_plan([filt, bytes([STAGE_FILTER]) + expr_cmp(2, CMP_GE, 50), group_by(1, 2)])
+    assert query(c, two_filters) == [(3, 5, 53 + 63 + 73 + 83 + 93)]
+    # LIMIT 0 means no limit
+    assert len(query(c, build_plan([limit(0)]))) == 100
+    print("  [PASS] plans out of stage order are rejected; canonical ones mean what they say")
+
+
+def test_group_by_overflow(c):
+    use_new_db(c, b"overflow")
+    put_rows(c, [(1, 7, 0x7000000000000000), (2, 7, 0x7000000000000000), (3, 8, 1)])
+    assert query_error(c, build_plan([group_by(1, 2)])) == 409
+    assert query(c, build_plan([bytes([STAGE_FILTER]) + expr_cmp(1, CMP_EQ, 8), group_by(1, 2)])) == [(8, 1, 1)]
+    print("  [PASS] a GROUP_BY sum that overflows i64 gets 409")
+
+
+def test_paging(c):
+    """Key-ordered results page with a cursor; ORDER_BY/GROUP_BY ones say they were cut."""
+    use_new_db(c, b"pages")
+    n = 9000
+    put_rows(c, [(k, k % 3, k) for k in range(1, n + 1)])
+    want = [(k, k % 3, k) for k in range(1, n + 1)]
+    plain = build_plan([struct.pack(">BI", STAGE_SCAN, 0)])
+    # The filter builds an index on its first scan, so later pages come from it
+    filtered = build_plan([bytes([STAGE_FILTER]) + expr_cmp(1, CMP_GE, 0)])
+    for plan in (plain, filtered, b"\x00"):
+        got, after = [], None
+        while True:
+            req = plan if after is None else plan + struct.pack(">q", after)
+            page, truncated = query_page(c, req)
+            got += page
+            assert len(page) <= 4096 and truncated == (len(got) < n), (plan, len(page), truncated)
+            if not truncated:
+                break
+            after = page[-1][0]
+        assert got == want, plan
+    # LIMIT applies to the rows after the cursor
+    assert query_page(c, build_plan([limit(3)]) + struct.pack(">q", 4096)) == (want[4096:4099], False)
+    assert query_page(c, build_plan([limit(4096)])) == (want[:4096], False)
+    assert query_page(c, build_plan([limit(4097)])) == (want[:4096], True)
+    # ORDER_BY / GROUP_BY results are capped: flagged, and they take no cursor
+    rows, truncated = query_page(c, build_plan([order_by(2, 1)]))
+    assert truncated and rows == sorted(want, key=lambda r: -r[2])[:4096]
+    assert query_page(c, build_plan([group_by(1, 2)])) == (
+        [(g, n // 3, sum(k for k in range(1, n + 1) if k % 3 == g)) for g in range(3)], False)
+    for stages in ([order_by(2, 1)], [group_by(1, 2)]):
+        assert query_error(c, build_plan(stages) + struct.pack(">q", 10)) == 3
+    print("  [PASS] EVAL_PLAN pages carry the truncation flag and resume after a key")
 
 
 def test_unsupported_plans_are_rejected(c):
@@ -134,6 +224,9 @@ def main():
             c.s.settimeout(60)
             test_legacy_paging_frames(c)
             test_unsupported_plans_are_rejected(c)
+            test_stage_order(c)
+            test_group_by_overflow(c)
+            test_paging(c)
             test_index_matches_writes_and_ttl(c)
             test_evicted_index_waits_for_new_scans(c)
             test_large_table_is_not_quadratic(c)

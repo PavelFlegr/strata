@@ -145,21 +145,33 @@ def get(c, key):
     return k1, k2, pay[26:]
 
 
-def rows_reply(reply, want_op):
+def rows_page(reply, want_op):
+    """The rows of an EVAL_PLAN / READ_VIEW reply and whether the cap truncated it."""
     op, pay = reply
     assert op == want_op, (op, pay[:16])
     n = struct.unpack(">H", pay[8:10])[0]
-    assert len(pay) == 10 + 24 * n
-    return [struct.unpack(">qqq", pay[10 + 24 * i:34 + 24 * i]) for i in range(n)]
+    end = 10 + 24 * n
+    # A capped reply that left rows out ends with one extra byte 1
+    assert pay[end:] in (b"", b"\x01"), (len(pay), n)
+    return [struct.unpack(">qqq", pay[10 + 24 * i:34 + 24 * i]) for i in range(n)], pay[end:] == b"\x01"
 
 
-def eval_plan(c, after=None):
+def rows_reply(reply, want_op):
+    return rows_page(reply, want_op)[0]
+
+
+def eval_plan_page(c, after=None):
+    """Every row with a key > after (legacy paged frame), up to one 4096-row page."""
     pay = b""
     if after is not None:
         pay = bytearray(19)
         pay[0] = pay[6] = pay[10] = 2
         pay[11:19] = struct.pack(">q", after)
-    return rows_reply(c.rpc(OP_EVAL_PLAN, bytes(pay)), OP_QUERY_RESULT)
+    return rows_page(c.rpc(OP_EVAL_PLAN, bytes(pay)), OP_QUERY_RESULT)
+
+
+def eval_plan(c, after=None):
+    return eval_plan_page(c, after)[0]
 
 
 def fts(c, word):
@@ -1352,10 +1364,10 @@ def bulk_phase(srv, seed):
     def check():
         got, after = [], None
         while True:
-            page = eval_plan(c, after)
-            assert len(page) <= 4096
+            page, truncated = eval_plan_page(c, after)
             got += page
-            if len(page) < 4096:
+            assert len(page) <= 4096 and truncated == (len(got) < len(want)), (len(page), truncated)
+            if not truncated:
                 break
             after = page[-1][0]
         assert got == sorted((k, a, b) for k, (a, b) in want.items()), (len(got), len(want))

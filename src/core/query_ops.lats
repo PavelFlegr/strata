@@ -173,7 +173,8 @@
 
 ; In-place GROUP BY on packed 24-byte rows:
 ; Emits one row per distinct `group_col` value as (group_val, count, sum(sum_col)),
-; ordered by group_val ASC. Returns group count.
+; ordered by group_val ASC. Returns group count, or -1 if a group's sum overflows i64
+; (a wrapped sum would be a wrong answer that looks right).
 (fn rows_group_by (rows_ptr n group_col sum_col)
   (if (<= n 0) (return 0))
   (rows_order_by rows_ptr n group_col 0)
@@ -186,7 +187,10 @@
     (let j (+ i 1))
     (while (&& (< j n) (== (qop_row_col rows_ptr j group_col) gkey))
       (set gcnt (+ gcnt 1))
-      (set gsum (+ gsum (qop_row_col rows_ptr j sum_col)))
+      (let v (qop_row_col rows_ptr j sum_col))
+      (let next_sum (+ gsum v))
+      (if (|| (&& (> v 0) (< next_sum gsum)) (&& (< v 0) (> next_sum gsum))) (return -1))
+      (set gsum next_sum)
       (set j (+ j 1))
     )
     (store64 (+ rows_ptr (* out 24)) gkey)
