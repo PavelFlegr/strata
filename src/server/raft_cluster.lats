@@ -710,40 +710,45 @@
   (return 1)
 )
 
-; Replaces .raftlog with one whose log starts after base_idx (term base_term): log
-; compaction after a snapshot, or installing a leader's snapshot. Entries after
-; base_idx are kept if the log holds base_idx with that term (raft_compact_log).
-; The new file is synced, then renamed over the old one. Caller holds RAFT_SYNC_MTX
-; and RAFT_MTX, so no fdatasync can run on the old fd once it is closed.
-(fn rlog_rewrite (base_idx base_term)
-  (let keep (== (raft_entry_term SRV_RAFT base_idx) base_term))
-  (let src_off (load64 SRV_RLOG_END))
-  (if (&& keep (< base_idx (arrow SRV_RAFT last_index))) (set src_off (rlog_entry_offset (+ base_idx 1))))
-  (let tail_bytes (- (load64 SRV_RLOG_END) src_off))
-  (let path (array 512 u8))
-  (let tmp (array 520 u8))
-  (raft_file_path path "raftlog")
-  (snprintf tmp 520 "%s.new" path 0 0)
-  (let nfd (open tmp O_RDWR_CREAT_TRUNC FILE_MODE))
-  (if (< nfd 0) (fatal_exit "cannot create the compacted Raft log"))
-  (rlog_write_header nfd base_idx base_term)
-  (let old_fd (load64 SRV_RLOG_FD))
-  (let chunk (calloc 1 65536))
-  (if (== chunk 0) (fatal_exit "out of memory compacting the Raft log"))
-  (let copied 0)
-  (while (< copied tail_bytes)
-    (let want (- tail_bytes copied))
-    (if (> want 65536) (set want 65536))
-    (if (!= (pread old_fd chunk want (+ src_off copied)) want) (fatal_exit "cannot read the Raft log"))
-    (if (== (pwrite_all nfd chunk want (+ RLOG_HDR copied)) 0) (fatal_exit "cannot write the compacted Raft log"))
-    (set copied (+ copied want))
+; Log compaction copies the kept tail (up to --raft-snapshot-every entries of up to
+; 128 KiB) to a new file. Doing that under RAFT_MTX would stall heartbeats, acks and
+; writes for long enough to cause elections, so the bulk is copied and synced
+; without it, in rounds that catch up with entries appended meanwhile, and RAFT_MTX
+; is only held to copy the last few (at most this many bytes) and swap the files.
+(const RLOG_COMPACT_LOCKED_BYTES 1048576)
+(const RLOG_COMPACT_MAX_ROUNDS 8)
+; Attempts before giving up on one compaction (each is undone by a truncation)
+(const RLOG_COMPACT_ATTEMPTS 3)
+(const RLOG_COPY_CHUNK 65536)
+
+; Copies bytes [from, to) of the log in src to dst, moved back by shift bytes.
+; Returns 0 if src could not be read in full: a truncation may have cut it.
+(fn rlog_copy_range (src dst from to shift chunk)
+  (let off from)
+  (while (< off to)
+    (let want (- to off))
+    (if (> want RLOG_COPY_CHUNK) (set want RLOG_COPY_CHUNK))
+    (if (!= (pread src chunk want off) want) (return 0))
+    (if (== (pwrite_all dst chunk want (- off shift)) 0) (fatal_exit "cannot write the compacted Raft log"))
+    (set off (+ off want))
   )
-  (free chunk)
-  (if (&& (!= (load64 SRV_SYNC_IO) 0) (!= (fdatasync nfd) 0)) (fatal_exit "cannot sync the compacted Raft log"))
+  (return 1)
+)
+
+(fn rlog_sync_new_file (fd)
+  (if (&& (!= (load64 SRV_SYNC_IO) 0) (!= (fdatasync fd) 0)) (fatal_exit "cannot sync the compacted Raft log"))
+  (return 1)
+)
+
+; Caller holds RAFT_SYNC_MTX and RAFT_MTX, and nfd holds the whole kept tail
+; (starting at old offset src_off), synced: it replaces .raftlog.
+(fn rlog_swap_in (nfd tmp path keep base_idx base_term src_off)
   (if (!= (rename tmp path) 0) (fatal_exit "cannot replace the Raft log"))
+  ; Before anything else syncs (and acks) entries in the new file
   (raft_fsync_dir_or_die)
-  (close old_fd)
+  (close (load64 SRV_RLOG_FD))
   (store64 SRV_RLOG_FD nfd)
+  (let tail_bytes (- (load64 SRV_RLOG_END) src_off))
   (if keep
     (do
       ; Kept entries move to the front of the offset array and of the file
@@ -757,6 +762,7 @@
         (set k (+ k 1))
       )
     )
+    (set tail_bytes 0)
   )
   (raft_compact_log SRV_RAFT base_idx base_term)
   (store64 SRV_RLOG_END (+ RLOG_HDR tail_bytes))
@@ -765,7 +771,103 @@
   (store64 SRV_RLOG_SYNCED (arrow SRV_RAFT last_index))
   (atomic_add64 SRV_RLOG_GEN 1)
   (raft_self_ack)
-  (return keep)
+  (return 1)
+)
+
+; One try of rlog_rewrite. Returns 1 when done, or 0 if a follower truncated its log
+; meanwhile (a conflicting suffix, Raft §5.3): the bytes copied so far may then be
+; of entries that no longer exist.
+;
+; Copying without RAFT_MTX is safe because a record, once written, only changes by
+; truncation (which bumps SRV_RLOG_GEN, checked after every unlocked copy) or by
+; this function, which runs on one thread at a time (the apply thread, or startup).
+; The old file stays .raftlog until the rename, holding every synced entry, and the
+; new one holds them all, synced, before the rename: a crash at any point leaves a
+; complete log under that name.
+(fn rlog_rewrite_attempt (base_idx base_term)
+  (pthread_mutex_lock RAFT_MTX)
+  (let keep (== (raft_entry_term SRV_RAFT base_idx) base_term))
+  (let src_off (load64 SRV_RLOG_END))
+  (if (&& keep (< base_idx (arrow SRV_RAFT last_index))) (set src_off (rlog_entry_offset (+ base_idx 1))))
+  (let gen (load64 SRV_RLOG_GEN))
+  (let old_fd (load64 SRV_RLOG_FD))
+  (pthread_mutex_unlock RAFT_MTX)
+  (let shift (- src_off RLOG_HDR))
+  (let path (array 512 u8))
+  (let tmp (array 520 u8))
+  (raft_file_path path "raftlog")
+  (snprintf tmp 520 "%s.new" path 0 0)
+  (let nfd (open tmp O_RDWR_CREAT_TRUNC FILE_MODE))
+  (if (< nfd 0) (fatal_exit "cannot create the compacted Raft log"))
+  (rlog_write_header nfd base_idx base_term)
+  (let chunk (calloc 1 RLOG_COPY_CHUNK))
+  (if (== chunk 0) (fatal_exit "out of memory compacting the Raft log"))
+  (let copied src_off)
+  (let unsynced 1)
+  (let read_failed 0)
+  (let round 0)
+  ; A log emptied (not keep) gets nothing copied, also of later appends
+  (while (&& keep (< round RLOG_COMPACT_MAX_ROUNDS))
+    (pthread_mutex_lock RAFT_MTX)
+    (let end (load64 SRV_RLOG_END))
+    (let same_gen (== (load64 SRV_RLOG_GEN) gen))
+    (pthread_mutex_unlock RAFT_MTX)
+    (if (|| (! same_gen) (<= (- end copied) RLOG_COMPACT_LOCKED_BYTES)) (break))
+    (if (== (rlog_copy_range old_fd nfd copied end shift chunk) 0)
+      (do
+        (set read_failed 1)
+        (break)
+      )
+    )
+    (rlog_sync_new_file nfd)
+    (set unsynced 0)
+    (set copied end)
+    (set round (+ round 1))
+  )
+  ; RAFT_SYNC_MTX: no group commit may still be syncing the old fd once it is closed
+  (pthread_mutex_lock RAFT_SYNC_MTX)
+  (pthread_mutex_lock RAFT_MTX)
+  (let done (== (load64 SRV_RLOG_GEN) gen))
+  (if done
+    (do
+      ; Nothing truncated the log, so the read itself failed
+      (if read_failed (fatal_exit "cannot read the Raft log"))
+      (let end (load64 SRV_RLOG_END))
+      (if (&& keep (> end copied))
+        (do
+          (if (== (rlog_copy_range old_fd nfd copied end shift chunk) 0) (fatal_exit "cannot read the Raft log"))
+          (set unsynced 1)
+        )
+      )
+      (if unsynced (rlog_sync_new_file nfd))
+      (rlog_swap_in nfd tmp path keep base_idx base_term src_off)
+    )
+  )
+  (pthread_mutex_unlock RAFT_MTX)
+  (pthread_mutex_unlock RAFT_SYNC_MTX)
+  (free chunk)
+  (if (! done)
+    (do
+      (close nfd)
+      (unlink tmp)
+    )
+  )
+  (return done)
+)
+
+; Replaces .raftlog with one whose log starts after base_idx (term base_term): log
+; compaction after a snapshot, or installing a leader's snapshot at startup. Entries
+; after base_idx are kept if the log holds base_idx with that term (raft_compact_log).
+; Takes RAFT_SYNC_MTX and RAFT_MTX itself, only briefly (see rlog_rewrite_attempt).
+; Returns 1, or 0 if truncations kept getting in the way and the log stays as it is
+; (the next snapshot compacts it).
+(fn rlog_rewrite (base_idx base_term)
+  (let attempt 0)
+  (while (< attempt RLOG_COMPACT_ATTEMPTS)
+    (if (rlog_rewrite_attempt base_idx base_term) (return 1))
+    (set attempt (+ attempt 1))
+  )
+  (return 0)
 )
 
 ; Total length of a valid record at buf (avail bytes) with any index, else 0.
@@ -1334,12 +1436,19 @@
   (raft_unlock_state)
   ; Like a failed WAL fsync: the disk can no longer be trusted
   (if (== ok 0) (fatal_exit "cannot write the Raft snapshot"))
-  (pthread_mutex_lock RAFT_SYNC_MTX)
   (pthread_mutex_lock RAFT_MTX)
   (let base (raft_compaction_base index))
-  (if (> base (arrow SRV_RAFT snap_index)) (rlog_rewrite base (raft_entry_term SRV_RAFT base)))
+  (let log_base (arrow SRV_RAFT snap_index))
+  ; base is applied, so committed: its term can't change once we unlock
+  (let base_term (raft_entry_term SRV_RAFT base))
   (pthread_mutex_unlock RAFT_MTX)
-  (pthread_mutex_unlock RAFT_SYNC_MTX)
+  (if (&& (> base log_base) (== (rlog_rewrite base base_term) 0))
+    (do
+      (printf "[strata-lats] raft: snapshot at index %lld (term %lld); log not compacted (truncated meanwhile)\n" index term 0 0)
+      (fflush 0)
+      (return 1)
+    )
+  )
   (printf "[strata-lats] raft: snapshot at index %lld (term %lld); log compacted through %lld\n" index term base 0)
   (fflush 0)
   (return 1)
