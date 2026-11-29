@@ -1941,7 +1941,7 @@
 )
 
 ; Holding every shard read lock, taken in ascending order, gives one point in time.
-; Callers hold META_MTX, like every multi-shard writer: no deadlock.
+; Every multi-lock taker goes in ascending order, so no deadlock without META_MTX.
 (fn shards_rdlock_all ()
   (let s 0)
   (while (< s NUM_SHARDS)
@@ -1992,8 +1992,9 @@
 
 ; Builds a secondary auto-index for `(db_id, col)`. The shard read locks are held
 ; until it is installed, so no write is missed or duplicated; AUTO_IDX_MTX is taken
-; only to install it. Caller holds META_MTX (so builds don't race each other) and no
-; shard locks. Returns 1 if an index was built.
+; only to install it. Caller holds no shard locks. Concurrent queries may build the
+; same index at once (read locks are shared): the later one finds it installed and
+; drops its copy instead of taking a second slot. Returns 1 if an index was built.
 (fn srv_auto_idx_build (db_id col)
   (if (|| (<= col 0) (> col 2)) (return 0))
   (pthread_mutex_lock AUTO_IDX_MTX)
@@ -2013,6 +2014,14 @@
   (let len (srv_auto_idx_collect db_id col entries))
   (sec_entries_sort entries len)
   (pthread_mutex_lock AUTO_IDX_MTX)
+  (if (>= (auto_index_find SRV_AUTO_IDX db_id col) 0)
+    (do
+      (pthread_mutex_unlock AUTO_IDX_MTX)
+      (shards_unlock_all)
+      (free entries)
+      (return 0)
+    )
+  )
   (let slot_idx (auto_index_pick_slot SRV_AUTO_IDX))
   (let sl (struct AutoIndexSlot) (idx (arrow SRV_AUTO_IDX slots) slot_idx))
   (if (!= (arrow sl entries) 0) (free (arrow sl entries)))
@@ -2060,7 +2069,7 @@
 ; filter_expr and have a key > after, read from the secondary index (caller frees).
 ; Stores the count at out_count, or -1 if there is no index for (db_id, col), e.g.
 ; because a write just evicted it: the caller then scans. Returns 0 with count 0 if
-; out of memory. Caller holds META_MTX and no shard locks.
+; out of memory. Caller holds no shard locks.
 (fn srv_auto_idx_query (db_id col min_val max_val (filter_expr ExprProgram) after out_count)
   (store64 out_count -1)
   ; The shard locks keep the index, the rows and their TTLs at one point in time
