@@ -56,6 +56,7 @@
 (extern free (p))
 (extern memcpy (dst src n))
 (extern memmove (dst src n))
+(extern getrandom (buf buflen flags) -> i64)
 (extern memset (p v n))
 (extern strcmp (a b) -> i32)
 (extern strlen (s))
@@ -137,6 +138,7 @@
 (const S_IFMT 0xF000)
 (const S_IFSOCK 0xC000)
 (const ECONNREFUSED 111)
+(const ERRNO_EINTR 4)
 ; --max-connections / --unauth-timeout defaults. The connection limit leaves room
 ; for data files under the common 1024 descriptor limit.
 (const DEFAULT_MAX_CONNECTIONS 512)
@@ -284,7 +286,6 @@
 (global SRV_ROW_VERS 524288)
 (global SRV_SEQ 32)
 (global SRV_AUTH_SECRET 8)
-(global SRV_NONCE_SEQ 8)
 ; Last connection id handed out (conn_session_init)
 (global SRV_CONN_IDS 8)
 (global SRV_INFLIGHT 8)
@@ -747,8 +748,10 @@
         (do
           (let sb (array 8 u8))
           (store64 sb seq)
-          (pwrite_all pseq_fd sb 8 0)
-          (if (!= (load64 SRV_SYNC_IO) 0) (fdatasync pseq_fd))
+          ; A counter that did not reach disk could hand this number out again after a
+          ; restart, and the O_TRUNC below would then wipe an archived segment
+          (if (== (pwrite_all pseq_fd sb 8 0) 0) (return 0))
+          (if (&& (!= (load64 SRV_SYNC_IO) 0) (!= (fdatasync pseq_fd) 0)) (return 0))
         )
       )
       (let ppath (array 512 u8))
@@ -1961,7 +1964,7 @@
 )
 
 ; Holding every shard read lock, taken in ascending order, gives one point in time.
-; Callers hold META_MTX, like every multi-shard writer: no deadlock.
+; Every multi-lock taker goes in ascending order, so no deadlock without META_MTX.
 (fn shards_rdlock_all ()
   (let s 0)
   (while (< s NUM_SHARDS)
@@ -2012,8 +2015,9 @@
 
 ; Builds a secondary auto-index for `(db_id, col)`. The shard read locks are held
 ; until it is installed, so no write is missed or duplicated; AUTO_IDX_MTX is taken
-; only to install it. Caller holds META_MTX (so builds don't race each other) and no
-; shard locks. Returns 1 if an index was built.
+; only to install it. Caller holds no shard locks. Concurrent queries may build the
+; same index at once (read locks are shared): the later one finds it installed and
+; drops its copy instead of taking a second slot. Returns 1 if an index was built.
 (fn srv_auto_idx_build (db_id col)
   (if (|| (<= col 0) (> col 2)) (return 0))
   (pthread_mutex_lock AUTO_IDX_MTX)
@@ -2033,6 +2037,14 @@
   (let len (srv_auto_idx_collect db_id col entries))
   (sec_entries_sort entries len)
   (pthread_mutex_lock AUTO_IDX_MTX)
+  (if (>= (auto_index_find SRV_AUTO_IDX db_id col) 0)
+    (do
+      (pthread_mutex_unlock AUTO_IDX_MTX)
+      (shards_unlock_all)
+      (free entries)
+      (return 0)
+    )
+  )
   (let slot_idx (auto_index_pick_slot SRV_AUTO_IDX))
   (let sl (struct AutoIndexSlot) (idx (arrow SRV_AUTO_IDX slots) slot_idx))
   (if (!= (arrow sl entries) 0) (free (arrow sl entries)))
@@ -2080,7 +2092,7 @@
 ; filter_expr and have a key > after, read from the secondary index (caller frees).
 ; Stores the count at out_count, or -1 if there is no index for (db_id, col), e.g.
 ; because a write just evicted it: the caller then scans. Returns 0 with count 0 if
-; out of memory. Caller holds META_MTX and no shard locks.
+; out of memory. Caller holds no shard locks.
 (fn srv_auto_idx_query (db_id col min_val max_val (filter_expr ExprProgram) after out_count)
   (store64 out_count -1)
   ; The shard locks keep the index, the rows and their TTLs at one point in time
@@ -2164,6 +2176,40 @@
   (if (< k1 0) (return 0))
   (if (== (arrow SRV_CONS count) 0) (return 1))
   (return (constraints_check_row SRV_CONS db_id 0 raw_id k1 k2))
+)
+
+; How many bytes the MUTATE frame at payload spans: the 15-byte head, its columns
+; and the optional blob section (u16 length + bytes); -1 if it is cut short.
+(fn mutate_frame_wire_len (payload plen)
+  (if (< plen 15) (return -1))
+  (let pos (+ 15 (* (wire_read_u16 payload 13) 11)))
+  (if (> pos plen) (return -1))
+  (if (<= (+ pos 2) plen) (set pos (+ pos 2 (wire_read_u16 payload pos))))
+  (if (> pos plen) (return -1))
+  (return pos)
+)
+
+; 1 if a client's MUTATE or TX_BATCH payload holds nothing past its last field.
+; Checked where requests arrive, not in parse_mutate_frame: .txlog intent records and
+; Raft entries written before this check may carry such bytes and must still replay.
+(fn mutate_payload_exact (op payload plen)
+  (if (== op OP_MUTATE) (return (== (mutate_frame_wire_len payload plen) plen)))
+  (if (< plen 2) (return 1))
+  (let cnt (wire_read_u16 payload 0))
+  ; Bad counts and cut-short frames get their usual error from tx_batch_execute
+  (if (<= cnt 0) (return 1))
+  (let pos 2)
+  (let i 0)
+  (while (< i cnt)
+    (if (> (+ pos 2) plen) (return 1))
+    (let slen (wire_read_u16 payload pos))
+    (set pos (+ pos 2))
+    (if (> (+ pos slen) plen) (return 1))
+    (if (!= (mutate_frame_wire_len (+ payload pos) slen) slen) (return 0))
+    (set pos (+ pos slen))
+    (set i (+ i 1))
+  )
+  (return (== pos plen))
 )
 
 ; Parses and validates one mutate frame without side effects:
@@ -3489,6 +3535,30 @@
   (return 0)
 )
 
+; Fills the 16-byte AUTH challenge from the kernel CSPRNG. It must be unpredictable:
+; the HMAC over it is the reply and also seeds the session's envelope key. All zero
+; means "no challenge pending", so that draw is retried. Returns 0 if getrandom fails.
+(fn fill_auth_challenge (challenge)
+  (while (== 1 1)
+    (let got 0)
+    (while (< got 16)
+      (let r (getrandom (+ challenge got) (- 16 got) 0))
+      (if (> r 0)
+        (set got (+ got r))
+        (if (|| (== r 0) (!= (load32 (__errno_location)) ERRNO_EINTR))
+          (do
+            ; A half-filled challenge must not stay pending
+            (memset challenge 0 16)
+            (return 0)
+          )
+        )
+      )
+    )
+    (if (!= (| (load64 challenge) (load64 (+ challenge 8))) 0) (return 1))
+  )
+  (return 0)
+)
+
 ; Every request runs inside the in-flight gate: once shutdown starts, new requests
 ; are refused and main waits for running ones to finish before flushing and exiting,
 ; so no write is cut off halfway.
@@ -3810,6 +3880,9 @@
   )
   (if (|| (== op OP_RAFT_VOTE) (== op OP_RAFT_APPEND) (== op OP_RAFT_SNAPSHOT))
     (return (raft_handle_rpc op req_id payload plen rep))
+  )
+  (if (&& (|| (== op OP_MUTATE) (== op OP_TX_BATCH)) (== (mutate_payload_exact op payload plen) 0))
+    (return (wire_build_err rep req_id 400))
   )
   (if (!= (load64 SRV_RAFT_ON) 0)
     (do
@@ -4337,12 +4410,8 @@
       )
       (if (== plen 0)
         (do
-          (let seq (+ (load64 SRV_NONCE_SEQ) 1))
-          (store64 SRV_NONCE_SEQ seq)
-          (let t (now_ms))
           (let challenge (arrow conn_session challenge))
-          (wire_put_i64 challenge 0 (^ t (* seq 0x9E3779B97F4A7C15)))
-          (wire_put_i64 challenge 8 seq)
+          (if (== (fill_auth_challenge challenge) 0) (return (wire_build_err rep req_id 503)))
           (wire_write_header rep OP_AUTH_CHALLENGE req_id 16)
           (memcpy (+ rep 12) challenge 16)
           (return 28)
@@ -5260,6 +5329,16 @@
       (if (> (+ pos frame_len) have)
         (if (== tx_len 0)
           (do
+            ; A SUBSCRIBE earlier in this batch leaves tx empty with pos > 0: move the
+            ; partial frame to the front, or a full buffer would make recv read 0 bytes
+            (if (> pos 0)
+              (do
+                (let partial (- have pos))
+                (memmove rx (+ rx pos) partial)
+                (set have partial)
+                (set pos 0)
+              )
+            )
             (while (< (- have pos) frame_len)
               ; Queued deltas must keep draining while the request is incomplete
               (if (>= sub_slot 0) (sub_wait_readable cfd sub_slot))
