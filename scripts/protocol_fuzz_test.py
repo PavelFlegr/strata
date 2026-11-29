@@ -612,9 +612,11 @@ class Fuzz:
         assert err(c, OP_AUTH, proof) is None
         nonce = self.send_one(other, OP_AUTH, b"")[1]
         assert err(other, OP_AUTH, proof) == 401, "an old proof was replayed"
-        for user, pw in [(b"reader", b"w-pass"), (b"nobody", b"x"), (b"", b""), (b"reader", b""),
-                         (b"reader" * 20, b"r-pass"), (b"reader", b"r-pass" * 1000)]:
+        for user, pw in [(b"reader", b"w-pass"), (b"nobody", b"x"), (b"", b""), (b"reader", b"")]:
             assert err(other, OP_USER_AUTH, name_pay(user) + name_pay(pw)) == 401, (user, pw)
+        # A name over 32 bytes or a password over 1024 is refused as a bad payload, unhashed
+        for user, pw in [(b"reader" * 20, b"r-pass"), (b"reader", b"r-pass" * 1000)]:
+            assert err(other, OP_USER_AUTH, name_pay(user) + name_pay(pw)) == 3, (user, pw)
         assert err(other, OP_GET, struct.pack(">Iq", 0, 1)) == 401
         c.close()
         other.close()

@@ -326,7 +326,7 @@
 (global SRV_SUB_STAGE_FD 128)
 (global SRV_SUB_STAGE_LEN 128)
 (global SRV_SUB_STAGE_OFF 128)
-; Client connection limit and how long an unauthenticated one may stay idle
+; Client connection limit and how long after accept a connection has to authenticate
 (global SRV_CONN_COUNT 8)
 (global SRV_MAX_CONNS 8)
 (global SRV_UNAUTH_TIMEOUT_S 8)
@@ -3993,6 +3993,23 @@
   (return (envelope_seal_reply s req_id counter db_id rep reply_len))
 )
 
+; USER_AUTH payload: u16 name_len, name, u16 pass_len, password. Reads SRV_RBAC
+; without a lock (it is only written at startup). A name or password longer than any
+; stored user can have is refused with 3 before hashing, so a 64 KiB password can't
+; make an unauthenticated client cost the server PBKDF2 over 64 KiB keys.
+(fn handle_user_auth (req_id payload plen rep conn_authed)
+  (if (< plen 4) (return (wire_build_err rep req_id 3)))
+  (let ulen (wire_read_u16 payload 0))
+  (if (> (+ 2 ulen 2) plen) (return (wire_build_err rep req_id 3)))
+  (let pass_len (wire_read_u16 payload (+ 2 ulen)))
+  (if (> (+ 4 ulen pass_len) plen) (return (wire_build_err rep req_id 3)))
+  (if (== (rbac_credentials_fit ulen pass_len) 0) (return (wire_build_err rep req_id 3)))
+  (let role (rbac_authenticate SRV_RBAC (+ payload 2) ulen (+ payload 4 ulen) pass_len))
+  (if (== role RBAC_NONE) (return (wire_build_err rep req_id 401)))
+  (store64 conn_authed role)
+  (return (wire_build_ok rep req_id (load64 SRV_EPOCH) role 0 role))
+)
+
 (fn handle_wire_op (op req_id payload plen rep (conn_session ConnSession) conn_authed conn_db)
   (let secret (load64 SRV_AUTH_SECRET))
   (let cur_auth (load64 conn_authed))
@@ -4246,6 +4263,9 @@
       (return (wire_build_ok rep req_id (load64 SRV_EPOCH) 0 0 1))
     )
   )
+  ; Not under META_MTX: the password hash is deliberately slow, and a login must not
+  ; stall TX, DB and TTL ops on other connections.
+  (if (== op OP_USER_AUTH) (return (handle_user_auth req_id payload plen rep conn_authed)))
   (if (== op OP_EVAL_PLAN) (return (handle_eval_plan req_id payload plen rep db_id)))
   (if (== op OP_READ_VIEW)
     (do
@@ -5084,19 +5104,6 @@
       (let crc (add_constraint kind db_id tid col op_ref val))
       (if (!= crc 0) (return (wire_build_err rep req_id crc)))
       (return (wire_build_ok rep req_id (load64 SRV_EPOCH) (arrow SRV_CONS count) 0 1))
-    )
-  )
-  (if (== op OP_USER_AUTH)
-    (do
-      (if (< plen 4) (return (wire_build_err rep req_id 3)))
-      (let ulen (wire_read_u16 payload 0))
-      (if (> (+ 2 ulen 2) plen) (return (wire_build_err rep req_id 3)))
-      (let plen2 (wire_read_u16 payload (+ 2 ulen)))
-      (if (> (+ 4 ulen plen2) plen) (return (wire_build_err rep req_id 3)))
-      (let role (rbac_authenticate SRV_RBAC (+ payload 2) ulen (+ payload 4 ulen) plen2))
-      (if (== role RBAC_NONE) (return (wire_build_err rep req_id 401)))
-      (store64 conn_authed role)
-      (return (wire_build_ok rep req_id (load64 SRV_EPOCH) role 0 role))
     )
   )
   (if (== op OP_TX_BEGIN)
@@ -6391,7 +6398,7 @@
   )
   ; 0 while no accept SQE could be queued (SQ full); retried every iteration
   (let accept_queued (uring_prep_accept u lfd (<< UTAG_ACCEPT 32)))
-  ; With auth, a 1 s ring timeout drives the unauthenticated idle check
+  ; With auth, a 1 s ring timeout drives the unauthenticated deadline check
   (let sweeping (&& (!= (load64 SRV_AUTH_SECRET) 0) (> (load64 SRV_UNAUTH_TIMEOUT_S) 0)))
   (let tick (array 16 u8))
   (store64 tick 1)

@@ -710,26 +710,41 @@
 )
 
 (const RBAC_KDF_ITERS 1000)
+; A stored user name is at most 32 bytes (RbacUser.name).
+(const RBAC_MAX_NAME_LEN 32)
+; Longest password accepted by --user and USER_AUTH. Long enough for any passphrase,
+; short enough that an unauthenticated login can't buy much CPU with a huge one.
+(const RBAC_MAX_PASSWORD_LEN 1024)
+
+; 1 if a name/password pair is within the lengths a stored user can have.
+(fn rbac_credentials_fit (nlen plen)
+  (return (&& (>= nlen 0) (<= nlen RBAC_MAX_NAME_LEN) (>= plen 0) (<= plen RBAC_MAX_PASSWORD_LEN)))
+)
 
 ; Password verifier = PBKDF2-HMAC-SHA256(password, salt=user name, c=1000, dkLen=32):
-; salted per user and stretched with iterated HMAC-SHA256.
+; salted per user and stretched with iterated HMAC-SHA256. The password is the HMAC
+; key, so its pad state is prepared once rather than once per round.
 (fn rbac_password_hash (name nlen pass plen out)
   (let salt (array 36 u8))
   (let slen nlen)
   (if (< slen 0) (set slen 0))
   (if (> slen 32) (set slen 32))
   (if (> slen 0) (mem_copy salt name slen))
+  ; PBKDF2 block index 1, big-endian: dkLen 32 needs only the first block
   (store8 (+ salt slen) 0)
   (store8 (+ salt slen 1) 0)
   (store8 (+ salt slen 2) 0)
   (store8 (+ salt slen 3) 1)
+  (let inner_key (struct Sha256Ctx))
+  (let outer_key (struct Sha256Ctx))
+  (hmac_sha256_prepare_key pass plen inner_key outer_key)
   (let u (array 32 u8))
   (let next_u (array 32 u8))
-  (hmac_sha256 pass plen salt (+ slen 4) u)
+  (hmac_sha256_prepared inner_key outer_key salt (+ slen 4) u)
   (mem_copy out u 32)
   (let iter 1)
   (while (< iter RBAC_KDF_ITERS)
-    (hmac_sha256 pass plen u 32 next_u)
+    (hmac_sha256_prepared inner_key outer_key u 32 next_u)
     (let j 0)
     (while (< j 32)
       (store8 (+ out j) (^ (load8 (+ out j)) (load8 (+ next_u j))))
@@ -741,6 +756,8 @@
   (mem_zero salt 36)
   (mem_zero u 32)
   (mem_zero next_u 32)
+  (mem_zero inner_key (sizeof Sha256Ctx))
+  (mem_zero outer_key (sizeof Sha256Ctx))
   (return 0)
 )
 
@@ -757,7 +774,7 @@
 )
 
 (fn rbac_add_user ((r RbacStore) name nlen pass plen role)
-  (if (|| (<= nlen 0) (> nlen 32) (< plen 0)) (return 0))
+  (if (|| (<= nlen 0) (== (rbac_credentials_fit nlen plen) 0)) (return 0))
   (if (|| (< role RBAC_READER) (> role RBAC_ADMIN)) (return 0))
   (if (!= (rbac_find_user r name nlen) 0) (return 0))
   (let i 0)
@@ -778,8 +795,10 @@
   (return 0)
 )
 
+; Read-only on r: the store is filled at startup, before any connection thread runs,
+; so logins need no lock. Hashes even for an unknown name so timing doesn't reveal it.
 (fn rbac_authenticate ((r RbacStore) name nlen pass plen)
-  (if (|| (< nlen 0) (< plen 0)) (return RBAC_NONE))
+  (if (== (rbac_credentials_fit nlen plen) 0) (return RBAC_NONE))
   (let found_u 0)
   (let found_role RBAC_NONE)
   (let i 0)

@@ -129,6 +129,48 @@
   (return 0)
 )
 
+; Fills n bytes at buf with byte b
+(fn fill_bytes (buf b n)
+  (let i 0)
+  (while (< i n)
+    (store8 (+ buf i) b)
+    (set i (+ i 1))
+  )
+  (return 0)
+)
+
+; The stored --user verifiers depend on rbac_password_hash staying exactly
+; PBKDF2-HMAC-SHA256(password, salt=name, 1000, 32). Expected values are from
+; Python's hashlib.pbkdf2_hmac('sha256', password, salt, 1000, 32).
+(fn test_rbac_password_hash ()
+  (let h (array 32 u8))
+  (rbac_password_hash "salt" 4 "password" 8 h)
+  (assert (== (bytes_match_hex h "632c2812e46d4604102ba7618e9d6d7d2f8128f6266b4a03264d2a0460b7dcb3" 32) 1))
+  (rbac_password_hash "alice" 5 "s3cr3t" 6 h)
+  (assert (== (bytes_match_hex h "f69f240543f58befaf3790349404db7751391db29276f04b681a17ba54bb9ca0" 32) 1))
+  ; Passwords longer than the 64-byte HMAC block are hashed down to the key first
+  (let pass (array 1025 u8))
+  (fill_bytes pass 65 100)
+  (rbac_password_hash "alice" 5 pass 100 h)
+  (assert (== (bytes_match_hex h "771d8327864f248819c585a6f292745461ff7dd4e01ae5b449276ffdb468c7cd" 32) 1))
+  ; The longest accepted password
+  (fill_bytes pass 90 RBAC_MAX_PASSWORD_LEN)
+  (rbac_password_hash "bob" 3 pass RBAC_MAX_PASSWORD_LEN h)
+  (assert (== (bytes_match_hex h "0ab84fb4d2eb4f7f02efe8d21c600a70279930e6c5ba8aea6f95effb2095d0ef" 32) 1))
+  ; Length caps: --user refuses an over-long password, and a login with one fails
+  (let r (struct RbacStore))
+  (rbac_init r)
+  (assert (== (rbac_add_user r "bob" 3 pass (+ RBAC_MAX_PASSWORD_LEN 1) RBAC_WRITER) 0))
+  (assert (== (rbac_add_user r "bob" 3 pass RBAC_MAX_PASSWORD_LEN RBAC_WRITER) 1))
+  (assert (== (rbac_authenticate r "bob" 3 pass RBAC_MAX_PASSWORD_LEN) RBAC_WRITER))
+  (assert (== (rbac_authenticate r "bob" 3 pass (+ RBAC_MAX_PASSWORD_LEN 1)) RBAC_NONE))
+  (assert (== (rbac_credentials_fit RBAC_MAX_NAME_LEN RBAC_MAX_PASSWORD_LEN) 1))
+  (assert (== (rbac_credentials_fit (+ RBAC_MAX_NAME_LEN 1) 0) 0))
+  (assert (== (rbac_credentials_fit 1 (+ RBAC_MAX_PASSWORD_LEN 1)) 0))
+  (printf "[PASS] RBAC PBKDF2-HMAC-SHA256 known-answer vectors (incl. >64-byte key); length caps\n" 0 0 0 0)
+  (return 0)
+)
+
 (fn test_raft_elections ()
   (let rn (struct RaftNode) (calloc 1 (sizeof RaftNode)))
   (let terms (calloc 64 8))
@@ -1222,6 +1264,7 @@
   (test_datetime_rejects_partial_times)
   (test_storage_and_hal_edge_cases)
   (test_crypto)
+  (test_rbac_password_hash)
   (test_raft_elections)
   (test_raft_follower_log)
   (test_raft_leader_and_compaction)

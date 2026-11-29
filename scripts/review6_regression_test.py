@@ -176,50 +176,63 @@ def explain(c, plan=b""):
 
 # --- USER_AUTH cost -----------------------------------------------------------------
 
-def timed_user_auth(port, password):
-    """Seconds one USER_AUTH of bob with password takes, on a new connection."""
+MAX_PASSWORD_LEN = 1024  # README: --user / USER_AUTH passwords are at most 1024 bytes
+ERR_BAD_PAYLOAD = 3
+
+
+def timed_user_auth(port, password, expected_err=None, user=b"bob"):
+    """Seconds one USER_AUTH of user with password takes, on a new connection.
+    expected_err None means the login must succeed."""
     c = Conn(port, timeout=30)
     try:
         started = time.monotonic()
-        op, pay = c.rpc(OP_USER_AUTH, user_auth_pay(b"bob", password))
+        op, pay = c.rpc(OP_USER_AUTH, user_auth_pay(user, password))
         elapsed = time.monotonic() - started
-        expected = OP_OK if password == b"pw" else OP_ERR
-        assert op == expected, (op, pay[:8])
+        if expected_err is None:
+            assert op == OP_OK, (op, pay[:8])
+        else:
+            assert op == OP_ERR and err_code(pay) == expected_err, (op, pay[:8])
         return elapsed
     finally:
         c.close()
 
 
 def test_long_password_auth_cost(port):
-    """A 65535-byte password must not cost much more than a short one: the server
-    hashes it before login, so anyone who can connect could otherwise burn its CPU."""
+    """The server hashes a password before login, so anyone who can connect could
+    burn its CPU with a huge one. An over-long password must be refused with 3
+    before hashing, and the longest allowed one must cost about a short login."""
     short = min(timed_user_auth(port, b"pw") for _ in range(3))
-    long_password = b"x" * 0xFFFF
-    long = min(timed_user_auth(port, long_password) for _ in range(2))
-    # A fixed server (length cap or key precomputed once) answers in about a short
-    # login's time; 50 ms / 20x leaves room for a loaded machine
+    longest = min(timed_user_auth(port, b"x" * MAX_PASSWORD_LEN, 401) for _ in range(3))
+    over_cap = min(timed_user_auth(port, b"x" * (MAX_PASSWORD_LEN + 1), ERR_BAD_PAYLOAD) for _ in range(2))
+    huge = min(timed_user_auth(port, b"x" * 0xFFFF, ERR_BAD_PAYLOAD) for _ in range(2))
+    over_name = timed_user_auth(port, b"pw", ERR_BAD_PAYLOAD, user=b"n" * 33)
+    # The HMAC key is prepared once per login, so the password length barely
+    # matters; 50 ms / 20x leaves room for a loaded machine
     bound = max(0.050, 20 * short)
-    if long > bound:
-        known_failure(f"USER_AUTH with a 65535-byte password takes {long * 1000:.0f} ms "
-                      f"vs {short * 1000:.1f} ms for a short one (PBKDF2 re-hashes the long key every round)")
-        return
-    print(f"  [PASS] long-password USER_AUTH costs {long * 1000:.1f} ms (short: {short * 1000:.1f} ms)")
+    for label, cost in (("1024-byte", longest), ("1025-byte", over_cap), ("65535-byte", huge),
+                        ("33-byte-name", over_name)):
+        assert cost <= bound, f"USER_AUTH with a {label} credential took {cost * 1000:.0f} ms " \
+                              f"(short login: {short * 1000:.1f} ms)"
+    print(f"  [PASS] USER_AUTH: 1024-byte password {longest * 1000:.1f} ms, over-cap password/name "
+          f"refused with 3 in {max(over_cap, huge, over_name) * 1000:.1f} ms (short: {short * 1000:.1f} ms)")
 
 
-def send_long_auths(port, count, errors):
+def send_slow_auths(port, count, errors):
+    """count failing logins with the longest allowed password: the most PBKDF2 work
+    an unauthenticated client can still ask for."""
     try:
         c = Conn(port, timeout=30)
         for _ in range(count):
-            op, _ = c.rpc(OP_USER_AUTH, user_auth_pay(b"bob", b"y" * 0xFFFF))
-            assert op == OP_ERR
+            op, pay = c.rpc(OP_USER_AUTH, user_auth_pay(b"bob", b"y" * MAX_PASSWORD_LEN))
+            assert op == OP_ERR and err_code(pay) == 401, (op, pay[:8])
         c.close()
     except Exception as e:  # reported by the main thread, not swallowed
         errors.append(e)
 
 
 def test_meta_ops_not_stalled_by_auth(port):
-    """While unauthenticated clients send expensive USER_AUTHs, a logged-in client's
-    TX_BEGIN (another META_MTX op) must not queue behind them."""
+    """While unauthenticated clients keep sending USER_AUTHs, a logged-in client's
+    TX_BEGIN (a META_MTX op) must not queue behind their password hashing."""
     victim = Conn(port, timeout=30)
     assert victim.rpc(OP_USER_AUTH, user_auth_pay(b"bob", b"pw"))[0] == OP_OK
     started = time.monotonic()
@@ -227,10 +240,10 @@ def test_meta_ops_not_stalled_by_auth(port):
     baseline = time.monotonic() - started
 
     errors = []
-    attackers = [threading.Thread(target=send_long_auths, args=(port, 2, errors)) for _ in range(3)]
+    attackers = [threading.Thread(target=send_slow_auths, args=(port, 100, errors)) for _ in range(4)]
     for t in attackers:
         t.start()
-    time.sleep(0.05)  # let the first USER_AUTHs reach the server
+    time.sleep(0.02)  # let the first USER_AUTHs reach the server
     worst = 0.0
     samples = 0
     while any(t.is_alive() for t in attackers):
@@ -240,7 +253,7 @@ def test_meta_ops_not_stalled_by_auth(port):
         samples += 1
         # Abort right away: one connection may hold only 8 open transactions
         assert victim.rpc(OP_TX_ABORT, struct.pack(">q", tx))[0] == OP_OK
-        time.sleep(0.01)
+        time.sleep(0.005)
     for t in attackers:
         t.join()
     victim.close()
@@ -249,11 +262,9 @@ def test_meta_ops_not_stalled_by_auth(port):
 
     # Without the stall TX_BEGIN takes about a millisecond; 250 ms is far above noise
     bound = 0.250
-    if worst > bound:
-        known_failure(f"TX_BEGIN waited {worst * 1000:.0f} ms (baseline {baseline * 1000:.1f} ms) behind "
-                      f"long-password USER_AUTHs holding META_MTX")
-        return
-    print(f"  [PASS] TX_BEGIN stays fast ({worst * 1000:.1f} ms worst of {samples}) during expensive USER_AUTHs")
+    assert worst <= bound, f"TX_BEGIN waited {worst * 1000:.0f} ms (baseline {baseline * 1000:.1f} ms) " \
+                           f"behind USER_AUTHs"
+    print(f"  [PASS] TX_BEGIN stays fast ({worst * 1000:.1f} ms worst of {samples}) during USER_AUTHs")
 
 
 # --- Subscriber switching database --------------------------------------------------

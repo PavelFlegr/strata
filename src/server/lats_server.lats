@@ -81,7 +81,7 @@
                     (do
                       (if (== (add_user_spec (idx argv (+ i 1))) 0)
                         (do
-                          (printf "[strata-lats] invalid --user spec (want name:password:reader|writer|admin, unique name)\n" 0 0 0 0)
+                          (printf "[strata-lats] invalid --user spec (want name:password:reader|writer|admin, unique name of 1-32 bytes, password of at most 1024 bytes)\n" 0 0 0 0)
                           (exit 2)
                         )
                       )
