@@ -159,8 +159,15 @@
 (const PUT_BATCH_MAX_ROWS 2500)
 ; TX_BATCH intent record: [magic][db_id][len][raw TX_BATCH payload][crc32 of db_id..payload]
 (const TXLOG_BATCH_MAGIC 0x4843544258415453)
-; .replbase: per shard [base_rec][pending_base][pending_first_crc][pending_flag]
-(const REPLBASE_REC 32)
+; .replbase: two slots per shard, written alternately so that a torn write leaves
+; the previous record: [base_rec][pending_base][pending_first_crc][pending_flag]
+; [generation][crc32 of the 40 bytes before it]
+(const REPLBASE_SLOT 48)
+(const REPLBASE_SHARD_BYTES 96)
+(const REPLBASE_FILE_BYTES 1536)
+; Older servers kept one unchecksummed 32-byte record per shard
+(const REPLBASE_LEGACY_REC 32)
+(const REPLBASE_LEGACY_MAX_BYTES 512)
 
 (struct LgIndexState
   (keys ptr)
@@ -197,6 +204,8 @@
   ; Tombstones in the index (upper bound: reused tombstones aren't subtracted).
   ; Counted toward the load factor so delete churn triggers a same-size rehash.
   (tombs i64)
+  ; Generation of the newest .replbase record known to be written
+  (replbase_gen i64)
 )
 
 (struct ShardTable
@@ -734,17 +743,95 @@
   (return 1)
 )
 
+(fn replbase_encode (slot base pending_base pending_crc pending_flag gen)
+  (store64 (+ slot 0) base)
+  (store64 (+ slot 8) pending_base)
+  (store64 (+ slot 16) pending_crc)
+  (store64 (+ slot 24) pending_flag)
+  (store64 (+ slot 32) gen)
+  (store64 (+ slot 40) (crc32_ieee slot 40))
+  (return 0)
+)
+
+(fn replbase_slot_valid (slot)
+  (return (== (load64 (+ slot 40)) (crc32_ieee slot 40)))
+)
+
+; Replaces shard sid's record. It goes into the slot not holding the last record
+; written successfully, and only success moves on, so a write that fails or is cut
+; short (or the retry after it) never touches that last good one.
 (fn replbase_write (sid base pending_base pending_crc pending_flag)
   (let fd (load64 SRV_REPLBASE_FD))
   (if (< fd 0) (return 1))
-  (let rec (array 32 u8))
-  (store64 (+ rec 0) base)
-  (store64 (+ rec 8) pending_base)
-  (store64 (+ rec 16) pending_crc)
-  (store64 (+ rec 24) pending_flag)
-  (if (== (pwrite_all fd rec REPLBASE_REC (* sid REPLBASE_REC)) 0) (return 0))
+  (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) sid))
+  (let gen (+ (arrow sh replbase_gen) 1))
+  (let slot (array 48 u8))
+  (replbase_encode slot base pending_base pending_crc pending_flag gen)
+  (let off (+ (* sid REPLBASE_SHARD_BYTES) (* (& gen 1) REPLBASE_SLOT)))
+  (if (== (pwrite_all fd slot REPLBASE_SLOT off) 0) (return 0))
   (if (&& (!= (load64 SRV_SYNC_IO) 0) (!= (fdatasync fd) 0)) (return 0))
+  (set (arrow sh replbase_gen) gen)
   (return 1)
+)
+
+; Startup: copies shard sid's newest intact record to rec. Returns 0 if none was
+; ever completed. Later writes continue from its generation.
+(fn replbase_read (sid rec)
+  (let fd (load64 SRV_REPLBASE_FD))
+  (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) sid))
+  (let pair (array 96 u8))
+  (if (!= (pread_or_die fd pair REPLBASE_SHARD_BYTES (* sid REPLBASE_SHARD_BYTES)) REPLBASE_SHARD_BYTES)
+    (fatal_exit "short .replbase")
+  )
+  (let found 0)
+  (let i 0)
+  (while (< i 2)
+    (let slot (+ pair (* i REPLBASE_SLOT)))
+    (if (&& (replbase_slot_valid slot) (|| (== found 0) (> (load64 (+ slot 32)) (load64 (+ rec 32)))))
+      (do
+        (memcpy rec slot REPLBASE_SLOT)
+        (set found 1)
+      )
+    )
+    (set i (+ i 1))
+  )
+  ; A shard's first write goes to slot 1. Torn, it leaves slot 0 still zero; any
+  ; other state without an intact record is damage.
+  (if (&& (== found 0) (!= (load64 (+ pair 40)) 0)) (fatal_exit "corrupt .replbase"))
+  (if (!= found 0) (set (arrow sh replbase_gen) (load64 (+ rec 32))))
+  (return found)
+)
+
+; Startup: opens .replbase, first creating it or converting it from the old format
+; (write, sync, rename, so a crash leaves the old or the new file).
+(fn replbase_open (path)
+  (let fd (open path O_RDWR_CREAT FILE_MODE))
+  (if (< fd 0) (fatal_exit "cannot open .replbase"))
+  (let size (lseek fd 0 2))
+  (if (== size REPLBASE_FILE_BYTES) (return fd))
+  (if (|| (< size 0) (> size REPLBASE_LEGACY_MAX_BYTES)) (fatal_exit "corrupt .replbase (unexpected size)"))
+  (let legacy (calloc 1 REPLBASE_LEGACY_MAX_BYTES))
+  (let image (calloc 1 REPLBASE_FILE_BYTES))
+  (if (|| (== legacy 0) (== image 0)) (fatal_exit "cannot convert .replbase"))
+  (pread_or_die fd legacy size 0)
+  (close fd)
+  (let s 0)
+  (while (&& (< s NUM_SHARDS) (<= (* (+ s 1) REPLBASE_LEGACY_REC) size))
+    (let rec (+ legacy (* s REPLBASE_LEGACY_REC)))
+    (replbase_encode (+ image (* s REPLBASE_SHARD_BYTES))
+                     (load64 rec) (load64 (+ rec 8)) (load64 (+ rec 16)) (load64 (+ rec 24)) 0)
+    (set s (+ s 1))
+  )
+  (let tmp (array 520 u8))
+  (snprintf tmp 520 "%s.new" path 0 0)
+  (let nfd (open tmp O_RDWR_CREAT_TRUNC FILE_MODE))
+  (if (|| (< nfd 0) (== (pwrite_all nfd image REPLBASE_FILE_BYTES 0) 0) (!= (fsync nfd) 0)
+          (!= (rename tmp path) 0) (== (fsync_data_dir) 0))
+    (fatal_exit "cannot create .replbase")
+  )
+  (free legacy)
+  (free image)
+  (return nfd)
 )
 
 ; Loads shard sid's replication base before WAL replay. Returns 0 when no rotation
@@ -754,11 +841,9 @@
 ; the caller finalizes the record with replbase_write after handling the WAL.
 (fn replbase_recover (sid wal_buf wal_bytes)
   (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) sid))
-  (let fd (load64 SRV_REPLBASE_FD))
   (set (arrow sh wal_base_rec) 0)
-  (if (< fd 0) (return 0))
-  (let rec (array 32 u8))
-  (if (!= (pread_or_die fd rec REPLBASE_REC (* sid REPLBASE_REC)) REPLBASE_REC) (return 0))
+  (let rec (array 48 u8))
+  (if (== (replbase_read sid rec) 0) (return 0))
   (set (arrow sh wal_base_rec) (load64 (+ rec 0)))
   (if (== (load64 (+ rec 24)) 0) (return 0))
   (let pending_base (load64 (+ rec 8)))
@@ -5614,8 +5699,7 @@
   (sync_recovered_state data_path)
   (let rbpath (array 512 u8))
   (snprintf rbpath 512 "%s.replbase" data_path 0 0)
-  (store64 SRV_REPLBASE_FD (open rbpath O_RDWR_CREAT FILE_MODE))
-  (if (< (load64 SRV_REPLBASE_FD) 0) (fatal_exit "cannot open .replbase"))
+  (store64 SRV_REPLBASE_FD (replbase_open rbpath))
   (let total_replayed 0)
   (let s 0)
   (while (< s NUM_SHARDS)

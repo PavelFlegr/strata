@@ -20,7 +20,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from review_regression_test import (  # noqa: E402
     BLOB_MAGIC, COUPLED_DELETE, COUPLED_UPSERT, OP_CHECKPOINT, OP_ERR, OP_GET, OP_MUTATE, OP_OK, OP_PING, OP_PUT_BATCH,
-    OP_SET_TTL, OP_TX_BATCH, OP_TX_COMMIT, OP_TX_WRITE, SRV_BIN, TTL_MAGIC, Conn, err_code, frame,
+    OP_REPL_PULL, OP_SET_TTL, OP_TX_BATCH, OP_TX_COMMIT, OP_TX_WRITE, SRV_BIN, TTL_MAGIC, Conn, err_code, frame,
     fts, get_row, kill, meta_record, mutate_pay, read_frame, server_modes, tx_begin)
 
 SHIM_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "faultinject", "faultfs.c")
@@ -613,6 +613,56 @@ def test_set_ttl_waits_for_durable_row(td):
     print("  [PASS] SET_TTL is acked only once the row it was set on is durable")
 
 
+def replbase_slots(raw, shard):
+    """Shard's records in .replbase as (generation, offset, base, valid)."""
+    slots = []
+    for offset in (shard * 96, shard * 96 + 48):
+        fields = struct.unpack_from("<qqqqqq", raw, offset)
+        slots.append((fields[4], offset, fields[0], zlib.crc32(raw[offset:offset + 40]) == fields[5]))
+    return slots
+
+
+def test_replbase_records(td):
+    data = fresh(td, "replbase")
+    s = Server(17536, data).start()
+    c = Conn(17536)
+    put(c, 0, 1, b"one")
+    put(c, 0, 2)
+    ok(c, OP_CHECKPOINT, b"")  # shard 0's base moves to 2
+    put(c, 0, 3, b"after")
+    c.close()
+    s.stop()
+    good = log_bytes(data, ".replbase")
+    newest = max(slot for slot in replbase_slots(good, 0) if slot[3])
+    assert len(good) == 1536 and newest[2] == 2, (len(good), newest)
+
+    def check(c):
+        assert get_row(c, 0) == (3, 0, b"after"), get_row(c, 0)
+        op, pay = c.rpc(OP_REPL_PULL, struct.pack(">qI", 2, 0))
+        assert op != OP_ERR and len(pay) == 32, "replication position moved"
+
+    def restart_with(raw):
+        with open(data + ".replbase", "wb") as f:
+            f.write(raw)
+        restart_and(data, 17536, check)
+
+    # The newest record half written: the one before it still gives the right base
+    torn = bytearray(good)
+    torn[newest[1] + 24:newest[1] + 48] = bytes(24)
+    restart_with(bytes(torn))
+    # The old format, one unchecksummed record per shard, is converted
+    restart_with(struct.pack("<qqqq", 2, 0, 0, 0))
+    assert len(log_bytes(data, ".replbase")) == 1536
+    restart_and(data, 17536, check)
+    damaged = bytearray(log_bytes(data, ".replbase"))
+    for offset in (0, 48):
+        damaged[offset + 1] ^= 1
+    with open(data + ".replbase", "wb") as f:
+        f.write(damaged)
+    Server(17536, data).refuses_to_start("corrupt .replbase")
+    print("  [PASS] .replbase survives a torn record, converts the old format and refuses damage")
+
+
 def main():
     global SHIM
     with tempfile.TemporaryDirectory(prefix="strata_storage_") as td:
@@ -633,6 +683,7 @@ def main():
         test_batches_are_not_seen_half_applied(td)
         test_failed_rotation_archives_once(td)
         test_set_ttl_waits_for_durable_row(td)
+        test_replbase_records(td)
     print("ALL STORAGE REGRESSION TESTS PASSED!")
 
 

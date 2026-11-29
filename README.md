@@ -41,6 +41,7 @@ A fast, multi-database key-value & relational storage server written in [Lattice
   - Blob/TTL entries left without a row are purged at startup, and the FTS index is rebuilt from the stored blobs.
   - Every blob/TTL record carries a CRC. A zero-filled or torn tail is truncated; a damaged record followed by intact ones stops startup. Room freed by a delete or replacement is not reused until that row write is durable, so everything a crash can leave behind fits again at startup; if a replayed blob or TTL ever doesn't fit, the server refuses to start instead of dropping it.
   - Blob/TTL logs from older versions are migrated automatically on first start (older servers cannot read the new format).
+  - `<data>.replbase` (each shard's WAL position) keeps two checksummed records per shard, written alternately, so a torn write leaves the previous one. The old format is converted on first start (older servers cannot read the new one).
   - State files and the data directory are fsynced at startup, so nothing recovered from the page cache is served before it is on disk.
 - **Data directory lock:** a server holds an exclusive `flock` on `<data>.lock` for its whole life; a second server on the same `--data` exits immediately.
 - **Log compaction:** `<data>.blobs` and `<data>.ttls` are rewritten from the live entries (new file, fsync, atomic rename) once a log is larger than 8 MiB (blobs) / 1 MiB (TTLs) and more than twice its live size, at startup or after a request. Writes wait while it runs; reads don't.
