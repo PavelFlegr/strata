@@ -689,8 +689,15 @@
       (let sok 1)
       (if (&& (!= wok 0) (!= (load64 SRV_SYNC_IO) 0) (!= (fdatasync pfd) 0)) (set sok 0))
       (close pfd)
-      (if (|| (== wok 0) (== sok 0)) (return 0))
-      (if (== (fsync_data_dir) 0) (return 0))
+      (if (|| (== wok 0) (== sok 0) (== (fsync_data_dir) 0))
+        (do
+          ; The next attempt archives these records again, into a new segment
+          (unlink ppath)
+          (return 0)
+        )
+      )
+      ; If the rotation fails from here on, a retry archives only newer records
+      (set (arrow sh pitr_archived) wlen)
     )
   )
   (if (== (shard_write_checkpoint sh) 0) (return 0))

@@ -4,6 +4,7 @@ TX_BATCH intent replay on a full blob store, room freed by a not-yet-durable del
 zero-filled and damaged blob/TTL log tails, upgrade of logs without CRCs, startup
 fsync, PUT_BATCH and MUTATE over a key expiring while they wait, and blob/TTL log compaction.
 Cases that need disk faults use scripts/faultinject/faultfs.c (needs gcc)."""
+import glob
 import os
 import select
 import shutil
@@ -18,7 +19,7 @@ import zlib
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from review_regression_test import (  # noqa: E402
-    BLOB_MAGIC, COUPLED_DELETE, COUPLED_UPSERT, OP_ERR, OP_GET, OP_MUTATE, OP_OK, OP_PING, OP_PUT_BATCH,
+    BLOB_MAGIC, COUPLED_DELETE, COUPLED_UPSERT, OP_CHECKPOINT, OP_ERR, OP_GET, OP_MUTATE, OP_OK, OP_PING, OP_PUT_BATCH,
     OP_SET_TTL, OP_TX_BATCH, OP_TX_COMMIT, OP_TX_WRITE, SRV_BIN, TTL_MAGIC, Conn, err_code, frame,
     fts, get_row, kill, meta_record, mutate_pay, read_frame, server_modes, tx_begin)
 
@@ -567,6 +568,35 @@ def test_batches_are_not_seen_half_applied(td):
     print("  [PASS] Lock-free GETs never see a PUT_BATCH or TX_BATCH half applied")
 
 
+def test_failed_rotation_archives_once(td):
+    data = fresh(td, "pitr")
+    s = Server(17534, data).start()
+    c = Conn(17534)
+
+    def archived_keys():
+        segments = sorted(glob.glob(data + ".pitr.*.seg"), key=lambda p: int(p.split(".")[-2]))
+        keys = []
+        for path in segments:
+            with open(path, "rb") as f:
+                raw = f.read()
+            keys.append([struct.unpack_from("<q", raw, i + 8)[0] for i in range(0, len(raw), 32)])
+        return keys
+
+    put(c, 0, 1)
+    # Nothing can be written as shard 0's new checkpoint, so its rotation fails
+    os.mkdir(data + ".s0.idx.new")
+    for _ in range(3):
+        assert c.rpc(OP_CHECKPOINT)[0] == OP_ERR
+    put(c, 16, 1)
+    assert c.rpc(OP_CHECKPOINT)[0] == OP_ERR
+    os.rmdir(data + ".s0.idx.new")
+    ok(c, OP_CHECKPOINT, b"")
+    assert archived_keys() == [[0], [16]], archived_keys()
+    c.close()
+    s.stop()
+    print("  [PASS] A failed rotation does not archive the same WAL records again")
+
+
 def main():
     global SHIM
     with tempfile.TemporaryDirectory(prefix="strata_storage_") as td:
@@ -585,6 +615,7 @@ def main():
         test_log_compaction(td)
         test_compaction_is_crash_atomic(td)
         test_batches_are_not_seen_half_applied(td)
+        test_failed_rotation_archives_once(td)
     print("ALL STORAGE REGRESSION TESTS PASSED!")
 
 
