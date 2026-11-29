@@ -1019,9 +1019,6 @@ KNOWN_FAILING = [
      ".replbase records have no checksum: a half-written one loads as a wrong replication base, and acked "
      "blob/TTL changes are undone or rows lost. Needs a format change; a real disk does not tear a 32-byte "
      "record inside one sector"),
-    (r"^cluster/pwrite:d\.img\.raftapply:\d+:(shortfail|torn)/",
-     ".raftapply is one checksummed record rewritten in place: half-written, the node refuses to start "
-     "('corrupt .raftapply'). Needs two slots or write+rename; same sector-atomicity assumption"),
 ]
 
 

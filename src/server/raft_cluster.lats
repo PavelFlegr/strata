@@ -82,6 +82,8 @@
 (const RLOG_REC_HDR 32)
 (const RLOG_HDR_CRC_BYTES 24)
 (const RAFT_APPLY_REC 40)
+; .raftapply holds two records, far enough apart that one write can't damage both
+(const RAFT_APPLY_SLOT_STRIDE 512)
 
 (const SNAP_FILE_COUNT 38)
 ; Manifest: [length i64][crc32 i64] of each snapshot file. A snapshot's info is
@@ -136,6 +138,8 @@
 (global SRV_RLOG_SYNCED 8)
 (global SRV_RLOG_GEN 8)
 (global SRV_RAFT_APPLY_FD 8)
+; The .raftapply slot (0 or 1) the next record goes into
+(global SRV_RAFT_APPLY_SLOT 8)
 (global SRV_RAFT_DEADLINE_US 8)
 (global SRV_RAFT_RNG 8)
 (global SRV_RAFT_LEADER_SINCE_US 8)
@@ -750,7 +754,13 @@
 )
 
 ; --- Applied index (<data>.raftapply) ----------------------------------------
+; Two slots, at offsets 0 and RAFT_APPLY_SLOT_STRIDE, each holding
 ; [last_applied][reserve_index][reserve_offset][reserve_before][crc32 of the first 32]
+; Records are written to the slots in turn, so a write cut off halfway leaves the
+; previous record intact: its entry is then re-applied, as after a crash just before
+; the write. The newer of two valid slots has the larger (last_applied,
+; reserve_index), which never decrease. Older versions wrote one record at offset 0,
+; which reads as a file whose second slot is empty.
 ;
 ; Exactly-once apply without making last_applied atomic with every state file: the
 ; record is fsynced after each entry's handler returned, and every handler has made
@@ -772,8 +782,50 @@
   (store64 (+ rec 24) rbefore)
   (store64 (+ rec 32) (crc32_ieee rec 32))
   (let fd (load64 SRV_RAFT_APPLY_FD))
-  (if (== (pwrite_all fd rec RAFT_APPLY_REC 0) 0) (fatal_exit "cannot write .raftapply"))
+  (let slot (load64 SRV_RAFT_APPLY_SLOT))
+  (if (== (pwrite_all fd rec RAFT_APPLY_REC (* slot RAFT_APPLY_SLOT_STRIDE)) 0) (fatal_exit "cannot write .raftapply"))
   (if (&& (!= (load64 SRV_SYNC_IO) 0) (!= (fdatasync fd) 0)) (fatal_exit "fdatasync of .raftapply failed"))
+  (store64 SRV_RAFT_APPLY_SLOT (- 1 slot))
+  (return 1)
+)
+
+; 1 if slot holds a complete record, which is then in rec.
+(fn raft_apply_slot_read (slot rec)
+  (let off (* slot RAFT_APPLY_SLOT_STRIDE))
+  (if (!= (pread_or_die (load64 SRV_RAFT_APPLY_FD) rec RAFT_APPLY_REC off) RAFT_APPLY_REC) (return 0))
+  (return (== (load64 (+ rec 32)) (crc32_ieee rec 32)))
+)
+
+; Copies the newest record into rec and aims the next write at the other slot.
+; Returns 0 if nothing was recorded yet.
+(fn raft_apply_state_newest (rec)
+  (let first (array 40 u8))
+  (let second (array 40 u8))
+  (let has_first (raft_apply_slot_read 0 first))
+  (let has_second (raft_apply_slot_read 1 second))
+  (if (&& (! has_first) (! has_second))
+    (do
+      ; Shorter than one record: new, or the very first write was cut off
+      (if (>= (lseek (load64 SRV_RAFT_APPLY_FD) 0 2) RAFT_APPLY_REC) (fatal_exit "corrupt .raftapply"))
+      (store64 SRV_RAFT_APPLY_SLOT 0)
+      (return 0)
+    )
+  )
+  (let use_second has_second)
+  (if (&& has_first has_second)
+    (set use_second (|| (> (load64 second) (load64 first))
+                        (&& (== (load64 second) (load64 first)) (> (load64 (+ second 8)) (load64 (+ first 8))))))
+  )
+  (if use_second
+    (do
+      (memcpy rec second RAFT_APPLY_REC)
+      (store64 SRV_RAFT_APPLY_SLOT 0)
+    )
+    (do
+      (memcpy rec first RAFT_APPLY_REC)
+      (store64 SRV_RAFT_APPLY_SLOT 1)
+    )
+  )
   (return 1)
 )
 
@@ -785,14 +837,13 @@
   (if (< fd 0) (fatal_exit "cannot open .raftapply"))
   (store64 SRV_RAFT_APPLY_FD fd)
   (let rec (array 40 u8))
-  (let r (pread fd rec RAFT_APPLY_REC 0))
-  (if (== r 0)
+  (if (== (raft_apply_state_newest rec) 0)
     (do
+      ; The file may be new: make its directory entry durable before relying on it
       (raft_fsync_dir_or_die)
       (return 0)
     )
   )
-  (if (|| (!= r RAFT_APPLY_REC) (!= (load64 (+ rec 32)) (crc32_ieee rec 32))) (fatal_exit "corrupt .raftapply"))
   (let applied (load64 rec))
   (let rindex (load64 (+ rec 8)))
   (let roff (load64 (+ rec 16)))
@@ -1351,13 +1402,10 @@
   (let index (load64 SRV_INSTALLED_INDEX))
   (if (== index 0) (return 0))
   (rlog_rewrite index (load64 SRV_INSTALLED_TERM))
-  (let path (array 512 u8))
-  (raft_file_path path "raftapply")
-  (let fd (open path O_RDWR_CREAT FILE_MODE))
-  (if (< fd 0) (fatal_exit "cannot open .raftapply"))
-  (store64 SRV_RAFT_APPLY_FD fd)
+  ; Loading first picks the slot that the write below may overwrite
+  (raft_apply_state_load)
   (raft_apply_state_write index 0 0 0)
-  (close fd)
+  (close (load64 SRV_RAFT_APPLY_FD))
   (let marker (array 512 u8))
   (unlink (raft_file_path marker "snapin.meta"))
   (raft_fsync_dir_or_die)
