@@ -180,6 +180,15 @@
   (return (eval_expr_node p (arrow p root) k0 k1 k2))
 )
 
+(fn all_zero_from (b from blen)
+  (let i from)
+  (while (< i blen)
+    (if (!= (load8 (+ b i)) 0) (return 0))
+    (set i (+ i 1))
+  )
+  (return 1)
+)
+
 ; Decodes a binary stage-list plan into `out`. Multiple FILTER stages compose via AND.
 ; Returns 1 on success, 0 on malformed payload.
 (fn plan_decode (b blen (out CompiledPlan))
@@ -256,6 +265,8 @@
   )
   ; Trailing bytes mean this is not a stage-list plan (the legacy cursor frame starts
   ; like one), so the caller must not run the decoded prefix
+  ; Clients may pad the empty plan (no stages) with zeros, meaning "every row"
+  (if (== stage_count 0) (return (all_zero_from b 1 blen)))
   (if (!= (load64 pos_buf) blen) (return 0))
   (return 1)
 )
