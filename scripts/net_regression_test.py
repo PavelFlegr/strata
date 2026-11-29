@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 
+import strata_proc
 from review_regression_test import (OP_CREATE_DB, OP_DELTA, OP_ERR, OP_GET, OP_MUTATE, OP_OK, OP_PING,
                                     OP_PUT_BATCH, OP_ROW_DATA, OP_SUBSCRIBE, OP_TX_BATCH, OP_TX_BEGIN, OP_TX_COMMIT,
                                     OP_TX_ID, OP_TX_WRITE, OP_USE_DB, SRV_BIN, Conn,
@@ -488,21 +489,15 @@ def test_healthz_reports_shutdown(td):
     trigger = os.path.join(td, "slow")
     port, metrics_port = next(FRESH_PORTS), next(FRESH_PORTS)
     # Syncing to disk, so that a write can be held in its fsync while the server drains
-    p = subprocess.Popen([SRV_BIN, "--port", str(port), "--metrics-port", str(metrics_port),
-                          "--data", os.path.join(td, "drain.img")],
-                         env=dict(os.environ, LD_PRELOAD=so, SLOW_TRIGGER=trigger, SLOW_PATTERN=".wal",
-                                  SLOW_MS="2000"),
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    data = os.path.join(td, "drain.img")
+    p = strata_proc.start_server([SRV_BIN, "--port", str(port), "--metrics-port", str(metrics_port), "--data", data],
+                                 port, data + ".server.log",
+                                 env=dict(os.environ, LD_PRELOAD=so, SLOW_TRIGGER=trigger, SLOW_PATTERN=".wal",
+                                          SLOW_MS="2000"))
     writer = None
     stopper = None
     try:
-        for _ in range(100):
-            try:
-                writer = Conn(port)
-                break
-            except ConnectionRefusedError:
-                time.sleep(0.05)
-        assert writer is not None, "server did not accept connection"
+        writer = Conn(port)
         stopper = Conn(port)
         assert healthz(metrics_port)[0] == b"HTTP/1.1 200 OK"
         open(trigger, "w").close()

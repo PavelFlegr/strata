@@ -19,9 +19,10 @@ import zlib
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from review_regression_test import (  # noqa: E402
-    BLOB_MAGIC, COUPLED_DELETE, COUPLED_UPSERT, OP_CHECKPOINT, OP_ERR, OP_GET, OP_MUTATE, OP_OK, OP_PING, OP_PUT_BATCH,
+    BLOB_MAGIC, COUPLED_DELETE, COUPLED_UPSERT, OP_CHECKPOINT, OP_ERR, OP_GET, OP_MUTATE, OP_OK, OP_PUT_BATCH,
     OP_REPL_PULL, OP_SET_TTL, OP_TX_BATCH, OP_TX_COMMIT, OP_TX_WRITE, SRV_BIN, TTL_MAGIC, Conn, err_code, frame,
     fts, get_row, kill, meta_record, mutate_pay, read_frame, server_modes, tx_begin)
+import strata_proc  # noqa: E402
 
 SHIM_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "faultinject", "faultfs.c")
 OLD_BLOB_MAGIC = 0x3330424F4C425453
@@ -35,7 +36,8 @@ SHIM = None
 class Server:
     """A server with fsync on, optionally under the fault shim."""
 
-    def __init__(self, port, data, extra=(), rules=None, arm=False):
+    def __init__(self, port, data, extra=(), rules=None, arm=False, check_port=True):
+        """check_port=False lets a test start a server that must fail on a busy port."""
         self.port, self.data = port, data
         directory = os.path.dirname(data)
         self.log = data + ".log"
@@ -51,23 +53,19 @@ class Server:
                 env["FAULTFS_RULES"] = rules
             if arm:
                 env["FAULTFS_ARM"] = self.arm_file
+        if check_port:
+            strata_proc.wait_port_free(port)
         with open(self.log, "wb") as out:
             self.proc = subprocess.Popen([SRV_BIN, "--port", str(port), "--data", data, *extra],
                                          stdout=out, stderr=out, env=env)
 
     def start(self):
-        for _ in range(600):
-            assert self.proc.poll() is None, f"server exited: {self.output()}"
-            if "listening on" in self.output():
-                try:
-                    c = Conn(self.port)
-                    c.rpc(OP_PING)
-                    c.close()
-                    return self
-                except OSError:
-                    pass
-            time.sleep(0.025)
-        raise AssertionError("server did not start: " + self.output())
+        try:
+            strata_proc.wait_listening(self.proc, self.log, port=self.port, timeout=15)
+        except RuntimeError:
+            kill(self.proc)
+            raise
+        return self
 
     def refuses_to_start(self, why):
         try:
@@ -136,7 +134,7 @@ def test_data_dir_lock(td):
         put(c, 1, 1, b"mine")
         # Same port (SO_REUSEPORT would accept it with --uring) and another one
         for port in (17520, 17521):
-            Server(port, data, mode).refuses_to_start("data directory is locked")
+            Server(port, data, mode, check_port=False).refuses_to_start("data directory is locked")
         put(c, 2, 2)
         c.close()
         a.stop()

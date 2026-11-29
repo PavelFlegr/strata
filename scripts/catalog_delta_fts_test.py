@@ -5,15 +5,14 @@ import os
 import struct
 import sys
 import tempfile
-import threading
 import time
 from collections import Counter
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from review_regression_test import (  # noqa: E402
     OP_CREATE_DB, OP_DELTA, OP_ERR, OP_GET, OP_MUTATE, OP_OK, OP_PING, OP_PUT_BATCH, OP_SET_TTL,
-    OP_SUBSCRIBE, OP_TX_COMMIT, OP_TX_WRITE, OP_USE_DB, Conn, err_code, frame, fts, kill, mutate_pay,
-    name_pay, read_frame, start_srv, tx_begin,
+    OP_SUBSCRIBE, OP_TX_COMMIT, OP_TX_WRITE, OP_USE_DB, CheckedThread, Conn, err_code, frame, fts, kill,
+    mutate_pay, name_pay, read_frame, start_srv, tx_begin,
 )
 
 OP_RESERVE_IDS = 0x13
@@ -210,7 +209,7 @@ def test_delta_order_under_concurrency(port):
             assert w.rpc(OP_MUTATE, mutate_pay(key, base + i))[0] == OP_OK
         w.close()
 
-    threads = [threading.Thread(target=writer, args=(b,)) for b in (10000, 20000)]
+    threads = [CheckedThread(target=writer, args=(b,)) for b in (10000, 20000)]
     for th in threads:
         th.start()
     for th in threads:

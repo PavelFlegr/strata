@@ -8,12 +8,13 @@ import threading
 import time
 
 from model_test import (
-    LIVE, OP_ADD_CONSTRAINT, OP_MUTATE, OP_OK, OP_PUT_BATCH, OP_SET_TTL, OP_TX_BATCH,
+    OP_ADD_CONSTRAINT, OP_MUTATE, OP_OK, OP_PUT_BATCH, OP_SET_TTL, OP_TX_BATCH,
     OP_TX_BEGIN, OP_TX_COMMIT, OP_TX_ID, OP_TX_WRITE, PATCH_SET, SRV_BIN, Server,
     batch_pay, code, get, mutate_pay, patch_pay, put_batch_pay,
 )
+from review_regression_test import CheckedThread
 
-PORT = 17810
+PORT = 18300
 CHECK, UNIQUE, FK = 3, 1, 2
 RESTRICT, CASCADE = 0, 1
 
@@ -100,7 +101,7 @@ def concurrent_writers_cannot_both_win(srv):
             start.wait()
             results.append(upsert(conns[i], 1000 + attempt * 10 + i, attempt))
 
-        threads = [threading.Thread(target=write, args=(i,)) for i in range(len(conns))]
+        threads = [CheckedThread(target=write, args=(i,)) for i in range(len(conns))]
         for t in threads:
             t.start()
         for t in threads:
@@ -228,13 +229,7 @@ def rules_survive_restart(srv):
         byte = f.read(1)
         f.seek(20)
         f.write(bytes([byte[0] ^ 1]))
-    try:
-        srv.start()
-    except AssertionError:
-        LIVE.discard(srv.p)
-        srv.p = None
-        return
-    raise AssertionError("server started with a damaged .cons")
+    assert srv.refuses_to_start(), "server started with a damaged .cons"
 
 
 def empty_cons_stops_startup(srv):
@@ -244,13 +239,7 @@ def empty_cons_stops_startup(srv):
     srv.start()
     srv.kill()
     os.truncate(srv.data + ".cons", 0)
-    try:
-        srv.start()
-    except AssertionError:
-        LIVE.discard(srv.p)
-        srv.p = None
-        return
-    raise AssertionError("server started with an empty .cons")
+    assert srv.refuses_to_start(), "server started with an empty .cons"
 
 
 def main():

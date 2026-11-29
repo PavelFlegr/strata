@@ -5,10 +5,11 @@ import os
 import signal
 import socket
 import struct
-import subprocess
 import sys
 import tempfile
 import time
+
+import strata_proc
 
 MAGIC = 0x5354
 VER = 1
@@ -58,28 +59,28 @@ def encode_mutate_upsert(tid, row_id, k1, k2, blob=b""):
     return p
 
 
-def connect_wait(port, timeout=3.0):
-    t0 = time.monotonic()
-    while time.monotonic() - t0 < timeout:
-        try:
-            s = socket.create_connection(("127.0.0.1", port), timeout=1.0)
-            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            return s
-        except OSError:
-            time.sleep(0.02)
-    raise RuntimeError(f"failed to connect to :{port}")
+def start_server(args, port, log_path):
+    """Start a server (args include --port port) with its output in log_path. Returns
+    the process and a connection to it, once the server itself reports listening."""
+    proc = strata_proc.start_server(args, port, log_path)
+    try:
+        s = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+    except OSError:
+        proc.kill()
+        proc.wait()
+        raise
+    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    return proc, s
 
 
 def run_functional_and_crash_tests(srv_bin):
     with tempfile.TemporaryDirectory(prefix="strata_lat_test_") as td:
         db = os.path.join(td, "test.img")
         port = 17433
-        proc = subprocess.Popen(
-            [srv_bin, "--port", str(port), "--data", db, "--no-fsync"],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-        )
+        args = [srv_bin, "--port", str(port), "--data", db, "--no-fsync"]
+        log_path = db + ".server.log"
+        proc, s = start_server(args, port, log_path)
         try:
-            s = connect_wait(port)
             # 1. PING
             op, pay = rpc(s, OP_PING, 1)
             assert op == OP_OK, f"expected OK, got {op:#x}"
@@ -120,11 +121,7 @@ def run_functional_and_crash_tests(srv_bin):
             proc.wait(timeout=3)
 
             # 7. Restart & verify 100% WAL + TOAST recovery
-            proc = subprocess.Popen(
-                [srv_bin, "--port", str(port), "--data", db, "--no-fsync"],
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-            )
-            s = connect_wait(port)
+            proc, s = start_server(args, port, log_path)
             op, pay = rpc(s, OP_STATS, 7)
             assert op == OP_STATS_DATA
             epoch, posts = struct.unpack(">qq", pay[:16])
@@ -151,10 +148,9 @@ def run_functional_and_crash_tests(srv_bin):
                 proc.kill()
 
 
-def bench_server(label, cmd, port, n_rows=20000, n_gets=10000):
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+def bench_server(label, cmd, port, log_path, n_rows=20000, n_gets=10000):
+    proc, s = start_server(cmd, port, log_path)
     try:
-        s = connect_wait(port)
         # 1. Bulk PUT_BATCH (20,000 rows in batches of 500)
         t0 = time.perf_counter()
         rid = 1
@@ -208,6 +204,7 @@ if __name__ == "__main__":
     lat_bin = os.path.join(repo, "build", "strata-lats-server")
     run_functional_and_crash_tests(lat_bin)
     if not os.environ.get("STRATA_BENCH"):
+        print("[SKIP] e2e benchmark: opt-in, set STRATA_BENCH=1")
         sys.exit(0)
 
     print("\n[Benchmark: --no-fsync, single TCP client, 20k PUT_BATCH + 10k GET + 1k MUTATE]")
@@ -216,4 +213,5 @@ if __name__ == "__main__":
             "strata-lattice",
             [lat_bin, "--port", "17434", "--data", os.path.join(td, "lat.img"), "--no-fsync"],
             17434,
+            os.path.join(td, "lat.img.server.log"),
         )

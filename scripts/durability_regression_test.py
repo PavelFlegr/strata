@@ -3,6 +3,7 @@
 never written in place, WAL flush before rotation, atomic PUT_BATCH via the .txlog
 intent record, PUT_BATCH TTL clears with duplicate keys, TX_BATCH 400/409 codes,
 and blob-log corruption handling. Reuses the helpers of review_regression_test."""
+import glob
 import os
 import struct
 import subprocess
@@ -17,6 +18,9 @@ from review_regression_test import (  # noqa: E402
     OP_TX_BATCH, Conn, err_code, get_row, kill, mutate_pay, repl_keys, repl_pull, start_srv)
 
 TXLOG_MAGIC = 0x474F4C5841525453
+# A shard index checkpoint (.sN.idx) holds 4 i64 columns per slot; a new shard has 16,384
+INDEX_BYTES_PER_SLOT = 32
+INITIAL_SHARD_SLOTS = 16384
 
 
 def put_batch(c, rows):
@@ -68,6 +72,11 @@ def test_grow_and_rotation_recover(td):
         assert put_batch(c, [((base + j + 1) * 16, base + j, 7) for j in range(2000)])[0] == OP_OK
     c.close()
     kill(p)
+    # A rotation archives the old WAL as a PITR segment and writes the index, at its
+    # in-memory size, as the new checkpoint
+    assert glob.glob(data + ".pitr.*.seg"), "the WAL never rotated"
+    idx_slots = os.path.getsize(data + ".s0.idx") // INDEX_BYTES_PER_SLOT
+    assert idx_slots > INITIAL_SHARD_SLOTS, f"the checkpointed index did not grow ({idx_slots} slots)"
     p = start_srv(port, data)
     c = Conn(port)
     for k in (1, 17000, 33000, 40000):

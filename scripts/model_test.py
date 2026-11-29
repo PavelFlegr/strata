@@ -30,6 +30,8 @@ import tempfile
 import threading
 import time
 from collections import Counter
+
+import strata_proc
 from uring_support import uring_available
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
@@ -219,36 +221,32 @@ class Server:
         self.p = None
         self.start()
 
-    def start(self):
-        # After SIGKILL io_uring listeners linger until the kernel tears the rings down
-        busy_until = time.time() + 5
-        while True:
-            try:
-                socket.create_connection(("127.0.0.1", self.port), timeout=0.2).close()
-            except ConnectionRefusedError:
-                break
-            except OSError:
-                pass
-            assert time.time() < busy_until, f"port {self.port} is already in use"
-            time.sleep(0.05)
-        if os.path.exists(self.sock):
-            os.unlink(self.sock)
+    def args(self):
         args = [SRV_BIN, "--port", str(self.port), "--data", self.data, "--unix", self.sock, *self.extra]
         if self.mode == "uring":
             args.append("--uring")
-        with open(self.log, "ab") as log:
-            self.p = subprocess.Popen(args, stdout=log, stderr=log)
+        return args
+
+    def start(self):
+        if os.path.exists(self.sock):
+            os.unlink(self.sock)
+        # Generous: protocol_fuzz_test starts this under valgrind. The Unix socket is
+        # listening before the server reports the TCP port.
+        self.p = strata_proc.start_server(self.args(), self.port, self.log, timeout=60)
         LIVE.add(self.p)
-        deadline = time.time() + 60
-        while time.time() < deadline:
-            assert self.p.poll() is None, f"server exited {self.p.returncode} at startup; see {self.log}"
-            try:
-                Conn(self.port, timeout=5).close()
-                Conn(self.sock, timeout=5).close()
-                return
-            except OSError:
-                time.sleep(0.02)
-        raise RuntimeError("server did not start")
+
+    def refuses_to_start(self, timeout=30):
+        """Start the server expecting it to exit with an error by itself (e.g. on
+        damaged data). The port must be free, so a stale server can't pass for this one."""
+        strata_proc.wait_port_free(self.port)
+        with open(self.log, "ab") as log:
+            p = subprocess.Popen(self.args(), stdout=log, stderr=subprocess.STDOUT)
+        try:
+            return p.wait(timeout=timeout) != 0
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+            return False
 
     def addr(self):
         """Address ordinary clients use in this mode."""
