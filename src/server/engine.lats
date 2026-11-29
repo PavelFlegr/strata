@@ -335,6 +335,8 @@
 (global SRV_TTL_COMPACT_AT 8)
 ; Holds the exclusive flock on <data>.lock for the life of the process
 (global SRV_LOCK_FD 8)
+; 1 while SRV_LOCK_FD holds it (any fd number, 0 included, can be the lock fd)
+(global SRV_LOCK_HELD 8)
 
 ; State one connection carries from request to request, moved whole when the
 ; connection changes threads
@@ -499,12 +501,30 @@
 ; left open by raft_reexec: the lock is held until the exec itself, and the new image
 ; takes it again.
 (fn lock_data_dir (data_path)
+  (let rc (try_lock_data_dir data_path))
+  (if (== rc -1) (fatal_exit "cannot open the data directory lock file"))
+  (if (== rc -2) (fatal_exit "data directory is locked: another server is using it"))
+  (return 0)
+)
+
+; lock_data_dir without exiting, for the embedded library, which must report a missing
+; or locked directory to its caller. A no-op if this process already holds the lock
+; (the library takes it before strata_engine_init does). Returns 0, -1 if the lock
+; file can't be opened (missing directory, permissions) or -2 if it is locked.
+(fn try_lock_data_dir (data_path)
+  (if (!= (load64 SRV_LOCK_HELD) 0) (return 0))
   (let path (array 512 u8))
   (snprintf path 512 "%s.lock" data_path 0 0)
   (let fd (open path O_RDWR_CREAT_CLOEXEC FILE_MODE))
-  (if (< fd 0) (fatal_exit "cannot open the data directory lock file"))
-  (if (!= (flock fd LOCK_EX_NB) 0) (fatal_exit "data directory is locked: another server is using it"))
+  (if (< fd 0) (return -1))
+  (if (!= (flock fd LOCK_EX_NB) 0)
+    (do
+      (close fd)
+      (return -2)
+    )
+  )
   (store64 SRV_LOCK_FD fd)
+  (store64 SRV_LOCK_HELD 1)
   (return 0)
 )
 
@@ -6605,6 +6625,7 @@
   (if (>= (load64 SRV_SEQ_FD) 0) (do (close (load64 SRV_SEQ_FD)) (store64 SRV_SEQ_FD -1)))
   (if (>= (load64 SRV_PITR_FD) 0) (do (close (load64 SRV_PITR_FD)) (store64 SRV_PITR_FD -1)))
   (if (>= (load64 SRV_LOCK_FD) 0) (do (close (load64 SRV_LOCK_FD)) (store64 SRV_LOCK_FD -1)))
+  (store64 SRV_LOCK_HELD 0)
   (if (!= (arrow BLOBS_IDX keys) 0) (do (free (arrow BLOBS_IDX keys)) (set (arrow BLOBS_IDX keys) 0)))
   (if (!= (arrow BLOBS_IDX vals) 0) (do (free (arrow BLOBS_IDX vals)) (set (arrow BLOBS_IDX vals) 0)))
   (if (!= (arrow BLOBS_IDX aux) 0) (do (free (arrow BLOBS_IDX aux)) (set (arrow BLOBS_IDX aux) 0)))

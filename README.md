@@ -124,7 +124,7 @@ Strata can be embedded directly in-process (like SQLite) with zero sockets or ne
 
 ```bash
 make lib          # builds build/libstrata.a (header: include/strata.h)
-make lib-test     # builds and runs examples/embedded_c_test.c (~25 Mops/s single-threaded GET)
+make lib-test     # builds and runs the embedded tests in examples/ (also part of make check)
 ```
 
 ```c
@@ -140,7 +140,14 @@ strata_get(db, 1, &k1, &k2, buf, sizeof(buf), &blen);
 strata_close();
 ```
 
-Link your C/C++/FFI binary with `build/libstrata.a -lpthread`. Full C API (multi-DB, `strata_patch_add`, `strata_set_ttl`, `strata_fts_search`, SSI MVCC `strata_tx_*`, `strata_checkpoint`) is declared in [`include/strata.h`](include/strata.h).
+Link your C/C++/FFI binary with `build/libstrata.a -lpthread`. Full C API (multi-DB, `strata_patch_add`, `strata_set_ttl`, `strata_fts_search`, SSI MVCC `strata_tx_*`, `strata_checkpoint`) is declared in [`include/strata.h`](include/strata.h). The archive exports only these `strata_*` functions; the engine's internal symbols are local, so they can't clash with the host program's.
+
+Behaviour worth knowing (details in `strata.h`):
+
+- Calls that have a server counterpart (PUT_BATCH, SET_TTL, TX_READ, ...) run the server's code and return its status codes. A `db_id` that was never created is refused (404).
+- `strata_put_batch` is all-or-nothing per chunk of 2,500 rows (the size of one `.txlog` intent record), with UNIQUE/FOREIGN KEY rules judged on the chunk's end state. A larger batch is **not** atomic as a whole: if a later chunk fails or the process dies, earlier chunks stay applied.
+- Open failures (missing directory, database locked by another process, path longer than 479 bytes) are returned as negative codes. I/O failures the server treats as fatal (WAL, `.txlog` or blob/TTL log write or fdatasync failing, corrupt data files at open) terminate the process with `exit(1)`, as they do the server; the next open recovers.
+- `strata_close` waits for calls already in progress; calls started after it return 503.
 
 From **Lattice (`.lats`)**, you don't even need `libstrata.a` — just import [`src/lib/libstrata.lats`](src/lib/libstrata.lats) directly (see [`examples/embedded_lats_test.lats`](examples/embedded_lats_test.lats)):
 
@@ -163,7 +170,7 @@ make dst                            # only the deterministic simulation tester
 make regress                        # only the scripts/*_test.py suites
 ```
 
-`make check` runs `core_test`, DST and then every `scripts/*_test.py` (including short smoke runs of the benchmark programs, for their asserts), so a new script with that suffix needs no registration. The scripts listen on fixed ports, so they run one at a time, and two runs on one host (e.g. from two worktrees) will collide. It prints a pass/fail summary and exits non-zero if anything fails; each test is killed after `STRATA_TEST_TIMEOUT` seconds (default 600).
+`make check` runs the embedded library tests (`make lib-test`), then `core_test`, DST and every `scripts/*_test.py` (including short smoke runs of the benchmark programs, for their asserts), so a new script with that suffix needs no registration. The scripts listen on fixed ports, so they run one at a time, and two runs on one host (e.g. from two worktrees) will collide. It prints a pass/fail summary and exits non-zero if anything fails; each test is killed after `STRATA_TEST_TIMEOUT` seconds (default 600).
 
 What is not run is listed in the summary as `[SKIP]`:
 

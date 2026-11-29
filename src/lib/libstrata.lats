@@ -3,20 +3,100 @@
 ; Compiles to build/libstrata.o -> build/libstrata.a via `make lib`.
 ; Zero sockets, zero network serialization, direct in-process access to the full
 ; 16-shard engine, CRC-32 WAL, v4 blobs/TTLs, FTS, SSI MVCC, and auto-indexes.
+;
+; Where a call has a server counterpart it runs the server's code for it (e.g.
+; put_batch_apply, set_key_ttl, tx_read_key), so both give the same answers and the
+; same crash guarantees.
 
 (import "../server/engine.lats")
 
+; --- Open/close gate -----------------------------------------------------------
+; EMBED_OPEN is 1 while a database is open. Every other API call counts itself in
+; EMBED_INFLIGHT before it checks EMBED_OPEN and out when it returns; strata_close
+; clears EMBED_OPEN first and then waits for the count to reach 0 before it frees
+; the engine. So a call racing close either sees the database closed (503) or
+; finishes before anything is freed. EMBED_MTX serializes open and close.
 (global EMBED_OPEN 8)
+(global EMBED_INFLIGHT 8)
+(global EMBED_MTX 64)
 (global EMBED_PATH 512)
+
+; The engine builds each file name as path + suffix in a 512-byte buffer. The longest
+; suffix is ".pitr.<i64 seq>.seg" (up to 29 bytes), so longer paths would be cut off
+; and two files could end up with the same name. 479 = 511 - 32.
+(const EMBED_PATH_MAX 479)
+; A blob's length is a u16 on the wire (MUTATE, GET), so the server can't store or
+; return a longer one; the library keeps to the same limit so files stay interchangeable.
+(const EMBED_MAX_BLOB 65535)
+(const EMBED_CLOSE_POLL_US 100)
+
+; 1 if the call may proceed (it then must end with embed_leave), 0 if not open.
+(fn embed_enter ()
+  (atomic_add64 EMBED_INFLIGHT 1)
+  (if (!= (load64 EMBED_OPEN) 0) (return 1))
+  (atomic_add64 EMBED_INFLIGHT -1)
+  (return 0)
+)
+
+(fn embed_leave (rc)
+  (atomic_add64 EMBED_INFLIGHT -1)
+  (return rc)
+)
+
+; Ends a call that may have written (reads can too: they delete expired rows). The
+; blob/TTL logs are compacted when due, as the server does after every request,
+; once the call has released every lock.
+(fn embed_leave_write (rc)
+  (meta_maybe_compact)
+  (return (embed_leave rc))
+)
+
+; 0 if db_id names a created database, else 400 (out of range) or 404 (never created:
+; rows written under a free id would appear in whichever DB is created with it later).
+; The used flag is only ever set, by strata_create_db, so it can be read without a lock.
+(fn embed_check_db (db_id)
+  (if (|| (< db_id 0) (>= db_id MAX_DBS)) (return 400))
+  (if (== (arrow (idx (arrow SRV_DBS dbs) db_id) used) 0) (return 404))
+  (return 0)
+)
+
+; embed_check_db plus the key's domain check, the start of every row call.
+(fn embed_check_key (db_id key)
+  (let db_err (embed_check_db db_id))
+  (if (!= db_err 0) (return db_err))
+  (if (== (key_valid_for_db db_id key) 0) (return 400))
+  (return 0)
+)
+
+; --- Open / close / databases --------------------------------------------------
 
 ; Opens (or creates) a Strata database at `path` (e.g. "/var/lib/app/data.img").
 ; `sync_io`: 1 = durable fdatasync on every write, 0 = async page-cache writes.
-; Returns 0 on success, -1 if already open or invalid path.
+; Returns 0 on success, -1 if already open or the path is empty/too long, -2 if the
+; data files can't be created (e.g. missing directory), -3 if another process has
+; the database open.
 (fn strata_open (path sync_io)
-  (if (|| (!= (load64 EMBED_OPEN) 0) (== path 0)) (return -1))
+  (if (== path 0) (return -1))
   (let plen (strlen path))
-  (if (|| (<= plen 0) (>= plen 512)) (return -1))
+  (if (|| (<= plen 0) (> plen EMBED_PATH_MAX)) (return -1))
+  (pthread_mutex_lock EMBED_MTX)
+  (if (!= (load64 EMBED_OPEN) 0)
+    (do
+      (pthread_mutex_unlock EMBED_MTX)
+      (return -1)
+    )
+  )
   (memcpy EMBED_PATH path (+ plen 1))
+  ; Taken here so a missing or locked directory is an error code; the engine exits
+  ; the process on those (strata_engine_init then finds the lock already held)
+  (let lock_rc (try_lock_data_dir EMBED_PATH))
+  (if (!= lock_rc 0)
+    (do
+      (pthread_mutex_unlock EMBED_MTX)
+      (if (== lock_rc -2) (return -3))
+      (return -2)
+    )
+  )
   (store64 SRV_SYNC_IO (!= sync_io 0))
   (store64 SRV_AUTH_SECRET 0)
   (store64 SRV_SHUTDOWN 0)
@@ -24,39 +104,55 @@
   (rbac_init SRV_RBAC)
   (strata_engine_init EMBED_PATH 0)
   (store64 EMBED_OPEN 1)
+  (pthread_mutex_unlock EMBED_MTX)
   (return 0)
 )
 
-; Flushes all WALs and metadata logs, releases the data-dir lock, and closes all fds.
+; Waits for in-flight calls, then flushes all WALs and metadata logs, releases the
+; data-dir lock, and closes all fds.
 (fn strata_close ()
-  (if (== (load64 EMBED_OPEN) 0) (return 0))
-  (strata_engine_close)
-  (store64 EMBED_OPEN 0)
+  (pthread_mutex_lock EMBED_MTX)
+  (if (!= (load64 EMBED_OPEN) 0)
+    (do
+      (store64 EMBED_OPEN 0)
+      ; Orders the store before the load below (see "Open/close gate")
+      (mfence)
+      (while (> (load64 EMBED_INFLIGHT) 0) (usleep EMBED_CLOSE_POLL_US))
+      (strata_engine_close)
+    )
+  )
+  (pthread_mutex_unlock EMBED_MTX)
   (return 0)
+)
+
+(fn embed_db_name_ok (name)
+  (if (== name 0) (return 0))
+  (let nlen (strlen name))
+  (return (&& (> nlen 0) (<= nlen 32)))
 )
 
 ; Creates a named database (idempotent: returns existing db_id if already created).
 ; Returns db_id >= 0 on success, -1 on error.
 (fn strata_create_db (name)
-  (if (|| (== (load64 EMBED_OPEN) 0) (== name 0)) (return -1))
-  (let nlen (strlen name))
-  (if (|| (<= nlen 0) (> nlen 32)) (return -1))
+  (if (== (embed_db_name_ok name) 0) (return -1))
+  (if (== (embed_enter) 0) (return -1))
   (pthread_mutex_lock META_MTX)
-  (let id (db_reg_create name nlen))
+  (let id (db_reg_create name (strlen name)))
   (pthread_mutex_unlock META_MTX)
-  (return id)
+  (return (embed_leave id))
 )
 
 ; Looks up an existing database by name. Returns db_id >= 0, or -1 if not found.
 (fn strata_use_db (name)
-  (if (|| (== (load64 EMBED_OPEN) 0) (== name 0)) (return -1))
-  (let nlen (strlen name))
-  (if (|| (<= nlen 0) (> nlen 32)) (return -1))
+  (if (== (embed_db_name_ok name) 0) (return -1))
+  (if (== (embed_enter) 0) (return -1))
   (pthread_mutex_lock META_MTX)
-  (let id (db_reg_find name nlen))
+  (let id (db_reg_find name (strlen name)))
   (pthread_mutex_unlock META_MTX)
-  (return id)
+  (return (embed_leave id))
 )
+
+; --- Rows ------------------------------------------------------------------------
 
 (fn embed_apply_mutate ((m MutateReq) db_id)
   (while (== 1 1)
@@ -68,12 +164,10 @@
   (return 500)
 )
 
-; Upserts (key, k1, k2) with optional blob (pass blob=0, blen=0 for no blob).
-; Returns 0 on success, or HTTP-style error code (400/409/500/507).
-(fn strata_put (db_id key k1 k2 blob blen)
-  (if (== (load64 EMBED_OPEN) 0) (return 503))
-  (if (|| (< db_id 0) (>= db_id MAX_DBS) (== (key_valid_for_db db_id key) 0)) (return 400))
-  (if (|| (< blen 0) (> blen META_MAX_DATA)) (return 400))
+(fn embed_put (db_id key k1 k2 blob blen)
+  (let key_err (embed_check_key db_id key))
+  (if (!= key_err 0) (return key_err))
+  (if (|| (< blen 0) (> blen EMBED_MAX_BLOB) (&& (> blen 0) (== blob 0))) (return 400))
   (if (== (row_values_allowed db_id key k1 k2) 0) (return 409))
   (let m (struct MutateReq))
   (memset m 0 (sizeof MutateReq))
@@ -87,15 +181,21 @@
   (return (embed_apply_mutate m db_id))
 )
 
-; Batch-upserts `count` host-order rows (24 bytes each: i64 key, i64 k1, i64 k2).
+; Upserts (key, k1, k2) with optional blob (pass blob=0, blen=0 for no blob).
+; Returns 0 on success, or HTTP-style error code (400/404/409/500/507).
+(fn strata_put (db_id key k1 k2 blob blen)
+  (if (== (embed_enter) 0) (return 503))
+  (return (embed_leave_write (embed_put db_id key k1 k2 blob blen)))
+)
+
 ; Runs the server's PUT_BATCH (put_batch_apply) on chunks of PUT_BATCH_MAX_ROWS
 ; rows, the most one .txlog intent record holds. Each chunk is all-or-nothing, with
 ; UNIQUE/FOREIGN KEY rules judged on its end state; a batch of several chunks is not:
 ; chunks before a failing one stay applied (see strata.h).
-; Returns 0 on success, or error code (400/409/413/500/503).
-(fn strata_put_batch (db_id rows count)
-  (if (== (load64 EMBED_OPEN) 0) (return 503))
-  (if (|| (< db_id 0) (>= db_id MAX_DBS) (== rows 0) (< count 0)) (return 400))
+(fn embed_put_batch (db_id rows count)
+  (let db_err (embed_check_db db_id))
+  (if (!= db_err 0) (return db_err))
+  (if (|| (== rows 0) (< count 0)) (return 400))
   (if (== count 0) (return 0))
   (let chunk_cap PUT_BATCH_MAX_ROWS)
   (if (< count chunk_cap) (set chunk_cap count))
@@ -121,11 +221,16 @@
   (return rc)
 )
 
-; Atomically adds `delta` to column `col` (1 or 2) of an existing row.
-; Returns 0 on success, 404 if missing/expired, 409 on overflow/constraint, 400 on bad args.
-(fn strata_patch_add (db_id key col delta)
-  (if (== (load64 EMBED_OPEN) 0) (return 503))
-  (if (|| (< db_id 0) (>= db_id MAX_DBS) (== (key_valid_for_db db_id key) 0)) (return 400))
+; Batch-upserts `count` host-order rows (24 bytes each: i64 key, i64 k1, i64 k2).
+; Returns 0 on success, or error code (400/404/409/413/500/503).
+(fn strata_put_batch (db_id rows count)
+  (if (== (embed_enter) 0) (return 503))
+  (return (embed_leave_write (embed_put_batch db_id rows count)))
+)
+
+(fn embed_patch_add (db_id key col delta)
+  (let key_err (embed_check_key db_id key))
+  (if (!= key_err 0) (return key_err))
   (if (&& (!= col 1) (!= col 2)) (return 400))
   (let cols (array 16 u8))
   (wire_put_u16 cols 0 col)
@@ -141,65 +246,66 @@
   (return (embed_apply_mutate m db_id))
 )
 
-; Reads a row by key into out_k1/out_k2 and optional out_blob[0..blob_cap) + out_blen.
-; Any output pointer may be NULL (0) if not needed.
-; Returns 0 if found, 404 if missing/expired, 400 on bad key.
-(fn strata_get (db_id key out_k1 out_k2 out_blob blob_cap out_blen)
-  (if (== (load64 EMBED_OPEN) 0) (return 503))
-  (if (|| (< db_id 0) (>= db_id MAX_DBS) (== (key_valid_for_db db_id key) 0)) (return 400))
-  (let id (scope_key db_id key))
-  (if (> (arrow TTL_IDX len) 0)
-    (do
-      (pthread_rwlock_rdlock META_RWLOCK)
-      (let exp (ttl_hash_lookup TTL_IDX id))
-      (pthread_rwlock_unlock META_RWLOCK)
-      (if (&& (> exp 0) (>= (now_ms) exp))
-        (do
-          (let exp_rc (expire_key id))
-          (if (!= exp_rc 0) (return exp_rc))
-        )
-      )
-    )
-  )
-  (let sid (shard_for_key id))
-  (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) sid))
+; Atomically adds `delta` to column `col` (1 or 2) of an existing row.
+; Returns 0 on success, 404 if missing/expired, 409 on overflow/constraint, 400 on bad args.
+(fn strata_patch_add (db_id key col delta)
+  (if (== (embed_enter) 0) (return 503))
+  (return (embed_leave_write (embed_patch_add db_id key col delta)))
+)
+
+; The row of scoped key id, read the way the server's GET reads it (see the comments
+; there). Stores k1, k2 and the blob's full length; copies at most blob_cap bytes of
+; the blob. Returns 0, or 404 with nothing stored if the row is absent.
+(fn embed_read_row (id out_k1 out_k2 out_blob blob_cap out_blen)
+  (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) (shard_for_key id)))
   (let k1 -1)
   (let k2 0)
   (let blen 0)
-  (if (== (load64 SRV_BLOB_SEEN) 0)
+  (let read_locked (!= (load64 SRV_BLOB_SEEN) 0))
+  (if (! read_locked)
     (do
-      ; Lock-free Seqlock fast path when no blobs exist on the server
+      ; No blob ever existed: the row alone is read lock-free under the shard seqlock
       (let local_idx (struct LgIndexState))
       (while (== 1 1)
         (let seq1 (load64 (arrow sh seq)))
-        (if (!= (& seq1 1) 0) (continue))
-        (mfence)
-        (memcpy local_idx (arrow sh idx) (sizeof LgIndexState))
+        (if (!= (& seq1 1) 0)
+          (do
+            (pause)
+            (continue)
+          )
+        )
+        ; Snapshot the table and validate it BEFORE probing, so a concurrent
+        ; shard_maybe_grow can't make the probe run out of bounds
+        (set (arrow local_idx keys) (arrow (arrow sh idx) keys))
+        (set (arrow local_idx vals) (arrow (arrow sh idx) vals))
+        (set (arrow local_idx aux) (arrow (arrow sh idx) aux))
+        (set (arrow local_idx capacity) (arrow (arrow sh idx) capacity))
+        (set (arrow local_idx mask) (arrow (arrow sh idx) mask))
+        (if (!= (load64 (arrow sh seq)) seq1) (continue))
         (set k1 (posts_hash_lookup local_idx id))
         (if (!= k1 -1) (set k2 (posts_hash_lookup_aux local_idx id)))
-        (mfence)
-        (if (== seq1 (load64 (arrow sh seq))) (break))
+        (if (== (load64 (arrow sh seq)) seq1) (break))
       )
-      (if (== k1 -1) (return 404))
-      (if (!= out_k1 0) (store64 out_k1 k1))
-      (if (!= out_k2 0) (store64 out_k2 k2))
-      (if (!= out_blen 0) (store64 out_blen 0))
-      (return 0)
+      ; The row may come from a write whose blob (the first ever) landed after the
+      ; check above; the flag is set before the row, so it is visible now.
+      (set read_locked (!= (load64 SRV_BLOB_SEEN) 0))
     )
   )
-  (pthread_rwlock_rdlock (arrow sh rwlock))
-  (set k1 (posts_hash_lookup (arrow sh idx) id))
-  (if (!= k1 -1)
+  (if read_locked
     (do
-      (set k2 (posts_hash_lookup_aux (arrow sh idx) id))
-      (if (> (arrow BLOBS_IDX len) 0)
+      ; Lock order: shard -> META_RWLOCK
+      (pthread_rwlock_rdlock (arrow sh rwlock))
+      (set k1 (posts_hash_lookup (arrow sh idx) id))
+      (set blen 0)
+      (if (!= k1 -1)
         (do
+          (set k2 (posts_hash_lookup_aux (arrow sh idx) id))
+          (pthread_rwlock_rdlock META_RWLOCK)
           (let lb (array 8 u8))
           (store64 lb 0)
-          (pthread_rwlock_rdlock META_RWLOCK)
           (let bp (blobs_hash_lookup_blob BLOBS_IDX id lb))
-          (set blen (load64 lb))
-          (if (&& (!= bp 0) (> blen 0) (!= out_blob 0) (> blob_cap 0))
+          (if (!= bp 0) (set blen (load64 lb)))
+          (if (&& (> blen 0) (!= out_blob 0) (> blob_cap 0))
             (do
               (let cpy blen)
               (if (> cpy blob_cap) (set cpy blob_cap))
@@ -209,9 +315,9 @@
           (pthread_rwlock_unlock META_RWLOCK)
         )
       )
+      (pthread_rwlock_unlock (arrow sh rwlock))
     )
   )
-  (pthread_rwlock_unlock (arrow sh rwlock))
   (if (== k1 -1) (return 404))
   (if (!= out_k1 0) (store64 out_k1 k1))
   (if (!= out_k2 0) (store64 out_k2 k2))
@@ -219,11 +325,35 @@
   (return 0)
 )
 
-; Deletes a row (and its blob/TTL/FTS postings; honors FOREIGN KEY RESTRICT/CASCADE).
-; Returns 0 on success, 409 if blocked by FK RESTRICT, 400 on bad key.
-(fn strata_delete (db_id key)
-  (if (== (load64 EMBED_OPEN) 0) (return 503))
-  (if (|| (< db_id 0) (>= db_id MAX_DBS) (== (key_valid_for_db db_id key) 0)) (return 400))
+(fn embed_get (db_id key out_k1 out_k2 out_blob blob_cap out_blen)
+  (let key_err (embed_check_key db_id key))
+  (if (!= key_err 0) (return key_err))
+  (if (< blob_cap 0) (return 400))
+  (let id (scope_key db_id key))
+  ; The length check skips reading the clock when no key has a TTL
+  (if (&& (> (arrow TTL_IDX len) 0) (key_ttl_expired id (now_ms)))
+    (do
+      (let exp_rc (expire_key id))
+      (if (!= exp_rc 0) (return exp_rc))
+    )
+  )
+  (return (embed_read_row id out_k1 out_k2 out_blob blob_cap out_blen))
+)
+
+; Reads a row by key into out_k1/out_k2 and optional out_blob[0..blob_cap) + out_blen.
+; Any output pointer may be NULL (0) if not needed.
+; Returns 0 if found, 404 if missing/expired, 400 on bad key.
+(fn strata_get (db_id key out_k1 out_k2 out_blob blob_cap out_blen)
+  (if (== (embed_enter) 0) (return 503))
+  (let rc (embed_get db_id key out_k1 out_k2 out_blob blob_cap out_blen))
+  ; Only a miss can have written (the delete of an expired row)
+  (if (== rc 0) (return (embed_leave rc)))
+  (return (embed_leave_write rc))
+)
+
+(fn embed_delete (db_id key)
+  (let key_err (embed_check_key db_id key))
+  (if (!= key_err 0) (return key_err))
   (let m (struct MutateReq))
   (memset m 0 (sizeof MutateReq))
   (set (arrow m kind) MUT_DELETE)
@@ -232,22 +362,35 @@
   (return (embed_apply_mutate m db_id))
 )
 
-; Sets (ttl_ms > 0) or clears (ttl_ms <= 0) TTL on an existing row, exactly as the
-; server's SET_TTL (set_key_ttl).
-; Returns 0 on success, 404 if missing/expired, 409 if FK-referenced, 400 on bad key.
-(fn strata_set_ttl (db_id key ttl_ms)
-  (if (== (load64 EMBED_OPEN) 0) (return 503))
-  (if (|| (< db_id 0) (>= db_id MAX_DBS) (== (key_valid_for_db db_id key) 0)) (return 400))
+; Deletes a row (and its blob/TTL/FTS postings; honors FOREIGN KEY RESTRICT/CASCADE).
+; Returns 0 on success, 409 if blocked by FK RESTRICT, 400 on bad key.
+(fn strata_delete (db_id key)
+  (if (== (embed_enter) 0) (return 503))
+  (return (embed_leave_write (embed_delete db_id key)))
+)
+
+(fn embed_set_ttl (db_id key ttl_ms)
+  (let key_err (embed_check_key db_id key))
+  (if (!= key_err 0) (return key_err))
   (pthread_mutex_lock META_MTX)
   (let rc (set_key_ttl db_id key ttl_ms))
   (pthread_mutex_unlock META_MTX)
   (return rc)
 )
 
+; Sets (ttl_ms > 0) or clears (ttl_ms <= 0) TTL on an existing row, exactly as the
+; server's SET_TTL (set_key_ttl).
+; Returns 0 on success, 404 if missing/expired, 409 if FK-referenced, 400 on bad key.
+(fn strata_set_ttl (db_id key ttl_ms)
+  (if (== (embed_enter) 0) (return 503))
+  (return (embed_leave_write (embed_set_ttl db_id key ttl_ms)))
+)
+
 ; --- SSI MVCC Transactions ---------------------------------------------------
 
+; Returns the new TX id (> 0), or 0 if the database is closed or the TX table is full.
 (fn strata_tx_begin ()
-  (if (== (load64 EMBED_OPEN) 0) (return 0))
+  (if (== (embed_enter) 0) (return 0))
   (pthread_mutex_lock META_MTX)
   (let now (now_ms))
   (mvcc_reap_idle SRV_MVCC (- now TX_IDLE_TIMEOUT_MS))
@@ -255,12 +398,12 @@
   (let tid (mvcc_begin_owned SRV_MVCC 0))
   (if (!= tid 0) (mvcc_touch SRV_MVCC tid now))
   (pthread_mutex_unlock META_MTX)
-  (return tid)
+  (return (embed_leave tid))
 )
 
-(fn strata_tx_read (tx_id db_id key out_k1 out_k2)
-  (if (== (load64 EMBED_OPEN) 0) (return 503))
-  (if (|| (< db_id 0) (>= db_id MAX_DBS) (== (key_valid_for_db db_id key) 0)) (return 400))
+(fn embed_tx_read (tx_id db_id key out_k1 out_k2)
+  (let key_err (embed_check_key db_id key))
+  (if (!= key_err 0) (return key_err))
   (let row (struct Row))
   (pthread_mutex_lock META_MTX)
   (mvcc_touch SRV_MVCC tx_id (now_ms))
@@ -272,9 +415,16 @@
   (return 0)
 )
 
-(fn strata_tx_write (tx_id db_id key k1 k2)
-  (if (== (load64 EMBED_OPEN) 0) (return 503))
-  (if (|| (< db_id 0) (>= db_id MAX_DBS) (== (key_valid_for_db db_id key) 0)) (return 400))
+; Reads a row inside TX tx_id (the TX's own write if any). Returns 0, 404, 409, 400.
+(fn strata_tx_read (tx_id db_id key out_k1 out_k2)
+  (if (== (embed_enter) 0) (return 503))
+  ; May delete an expired row, as the server's TX_READ does
+  (return (embed_leave_write (embed_tx_read tx_id db_id key out_k1 out_k2)))
+)
+
+(fn embed_tx_write (tx_id db_id key k1 k2)
+  (let key_err (embed_check_key db_id key))
+  (if (!= key_err 0) (return key_err))
   (if (== (row_values_allowed db_id key k1 k2) 0) (return 409))
   (let sk (scope_key db_id key))
   (pthread_mutex_lock META_MTX)
@@ -287,28 +437,32 @@
   (return 0)
 )
 
+(fn strata_tx_write (tx_id db_id key k1 k2)
+  (if (== (embed_enter) 0) (return 503))
+  (return (embed_leave (embed_tx_write tx_id db_id key k1 k2)))
+)
+
 (fn strata_tx_commit (tx_id)
-  (if (== (load64 EMBED_OPEN) 0) (return 503))
+  (if (== (embed_enter) 0) (return 503))
   (pthread_mutex_lock META_MTX)
   (let rc (tx_commit_persist tx_id))
   (pthread_mutex_unlock META_MTX)
-  (return rc)
+  (return (embed_leave_write rc))
 )
 
 (fn strata_tx_abort (tx_id)
-  (if (== (load64 EMBED_OPEN) 0) (return 0))
+  (if (== (embed_enter) 0) (return 0))
   (pthread_mutex_lock META_MTX)
   (mvcc_abort SRV_MVCC tx_id)
   (pthread_mutex_unlock META_MTX)
-  (return 0)
+  (return (embed_leave 0))
 )
 
 ; --- FTS, Checkpoint, Stats --------------------------------------------------
 
-; Full-text multi-word search across blobs in `db_id`. Writes matching keys into out_keys[0..max_out).
-; Returns number of matching keys (>= 0).
-(fn strata_fts_search (db_id query qlen out_keys max_out)
-  (if (|| (== (load64 EMBED_OPEN) 0) (== query 0) (<= qlen 0) (<= max_out 0)) (return 0))
+(fn embed_fts_search (db_id query qlen out_keys max_out)
+  (if (!= (embed_check_db db_id) 0) (return 0))
+  (if (|| (== query 0) (<= qlen 0) (> qlen FTS_MAX_QUERY_BYTES) (== out_keys 0) (<= max_out 0)) (return 0))
   (let got (array 8 u8))
   (let rows (fts_live_hits db_id query qlen -1 got))
   (if (== rows 0) (return 0))
@@ -323,9 +477,14 @@
   (return n)
 )
 
-; Rotates and checkpoints all 16 shard WALs into .idx checkpoints. Returns 0 on success.
-(fn strata_checkpoint ()
-  (if (== (load64 EMBED_OPEN) 0) (return 503))
+; Full-text multi-word search across blobs in `db_id`. Writes matching keys into out_keys[0..max_out).
+; Returns number of matching keys (>= 0).
+(fn strata_fts_search (db_id query qlen out_keys max_out)
+  (if (== (embed_enter) 0) (return 0))
+  (return (embed_leave (embed_fts_search db_id query qlen out_keys max_out)))
+)
+
+(fn embed_checkpoint ()
   (let s 0)
   (while (< s NUM_SHARDS)
     (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) s))
@@ -338,12 +497,18 @@
   (return 0)
 )
 
+; Rotates and checkpoints all 16 shard WALs into .idx checkpoints. Returns 0 on success.
+(fn strata_checkpoint ()
+  (if (== (embed_enter) 0) (return 503))
+  (return (embed_leave (embed_checkpoint)))
+)
+
 (fn strata_count ()
-  (if (== (load64 EMBED_OPEN) 0) (return 0))
-  (return (total_post_count))
+  (if (== (embed_enter) 0) (return 0))
+  (return (embed_leave (total_post_count)))
 )
 
 (fn strata_epoch ()
-  (if (== (load64 EMBED_OPEN) 0) (return 0))
-  (return (load64 SRV_EPOCH))
+  (if (== (embed_enter) 0) (return 0))
+  (return (embed_leave (load64 SRV_EPOCH)))
 )
