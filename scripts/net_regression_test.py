@@ -162,7 +162,9 @@ def test_command_line_is_validated(td):
     data = os.path.join(td, "args.img")
     bad = [["--auth-secert", "s"], ["--auth-secret"], ["--auth-secret", ""], ["--auth-secret", "--uring"],
            ["--auth-secret=s"], ["stray"], ["--data"], ["--max-connections", "0"],
-           ["--max-connections", "many"], ["--unauth-timeout", "-1"]]
+           ["--max-connections", "many"], ["--unauth-timeout", "-1"],
+           *[[flag, value] for flag in ("--port", "--metrics-port")
+             for value in ("abc", "", "0", "65536", "7430x", "-1")]]
     for extra in bad:
         r = subprocess.run([SRV_BIN, "--port", str(PORT), "--data", data, *extra],
                            capture_output=True, text=True, timeout=5)

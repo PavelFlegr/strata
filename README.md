@@ -110,7 +110,7 @@ On Ubuntu and other toolchains that enable `_FORTIFY_SOURCE` by default, the com
 ./build/strata-lats-server --unix /run/strata.sock --data /var/lib/strata-shared/data.img
 ```
 
-The command line is strict: an unknown argument, a flag without its value, an invalid limit or an empty `--auth-secret` makes the server exit with status 2 instead of starting (possibly without authentication).
+The command line is strict: an unknown argument, a flag without its value, an invalid limit or port (`1`..`65535`) or an empty `--auth-secret` makes the server exit with status 2 instead of starting (possibly without authentication).
 
 Connections:
 

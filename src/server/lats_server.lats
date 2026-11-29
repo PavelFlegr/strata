@@ -5477,6 +5477,12 @@
   (return n)
 )
 
+(fn parse_port_flag (flag v)
+  (let port (parse_port v (strlen v)))
+  (if (< port 0) (usage_error "[strata-lats] invalid value for %s\n" flag))
+  (return port)
+)
+
 (fn parse_limit_args (argc argv)
   (store64 SRV_MAX_CONNS DEFAULT_MAX_CONNECTIONS)
   (store64 SRV_UNAUTH_TIMEOUT_S DEFAULT_UNAUTH_TIMEOUT_S)
@@ -5594,12 +5600,12 @@
     (let a (idx argv i))
     (if (&& (== (strcmp a "--port") 0) (< (+ i 1) argc))
       (do
-        (set port (atoi (idx argv (+ i 1))))
+        (set port (parse_port_flag a (idx argv (+ i 1))))
         (set i (+ i 2))
       )
       (if (&& (== (strcmp a "--metrics-port") 0) (< (+ i 1) argc))
         (do
-          (set mport (atoi (idx argv (+ i 1))))
+          (set mport (parse_port_flag a (idx argv (+ i 1))))
           (set i (+ i 2))
         )
         (if (&& (== (strcmp a "--unix") 0) (< (+ i 1) argc))
