@@ -951,8 +951,8 @@ class Seq:
         self.clients = [Client(self.srv) for _ in range(4)]
         if old_tid:
             assert code(self.clients[0].c.rpc(OP_TX_COMMIT, old_tid)) == 403
-        # Views, constraints and transactions live in memory only (README)
-        self.views, self.cons, self.txs = {}, [], []
+        # Views and transactions live in memory only; constraint rules persist (README)
+        self.views, self.txs = {}, []
         self.commit_seq, self.key_commit = 0, {}
         self.verify_all()
         self.subscribe()
