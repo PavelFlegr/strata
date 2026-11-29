@@ -176,14 +176,32 @@
   (return 0)
 )
 
-; Only CHECK rules on table 0 with a known comparison op are enforceable; anything
-; else is rejected instead of being accepted and silently never checked.
+; Supports CHECK (kind 3), UNIQUE (kind 1), and FOREIGN KEY (kind 2, op_ref=0)
+; on table 0. Unsupported rules are rejected instead of silently ignored.
 (fn constraints_rule_supported (kind tid col op_ref)
-  (if (!= kind RULE_CHECK) (return 0))
   (if (!= tid 0) (return 0))
-  (if (|| (< col 0) (> col 2)) (return 0))
-  (if (|| (< op_ref FLT_EQ) (> op_ref FLT_LE)) (return 0))
-  (return 1)
+  (if (== kind RULE_CHECK)
+    (return (&& (>= col 0) (<= col 2) (>= op_ref FLT_EQ) (<= op_ref FLT_LE)))
+  )
+  (if (== kind RULE_UNIQUE)
+    (return (&& (>= col 1) (<= col 2)))
+  )
+  (if (== kind RULE_FK)
+    (return (&& (>= col 1) (<= col 2) (== op_ref 0)))
+  )
+  (return 0)
+)
+
+(fn constraints_has_kind ((cs ConstraintSet) db_id kind)
+  (let i 0)
+  (while (< i (arrow cs count))
+    (let r (struct ConstraintRule) (idx (arrow cs rules) i))
+    (if (&& (!= (arrow r used) 0) (== (arrow r db_id) db_id) (== (arrow r kind) kind))
+      (return 1)
+    )
+    (set i (+ i 1))
+  )
+  (return 0)
 )
 
 ; Returns 1 on success, 0 when full, -1 when the rule is unsupported.
@@ -209,7 +227,7 @@
   (let i 0)
   (while (< i (arrow cs count))
     (let r (struct ConstraintRule) (idx (arrow cs rules) i))
-    (if (&& (!= (arrow r used) 0) (== (arrow r db_id) db_id) (== (arrow r table_id) tid))
+    (if (&& (!= (arrow r used) 0) (== (arrow r kind) RULE_CHECK) (== (arrow r db_id) db_id) (== (arrow r table_id) tid))
       (if (== (view_eval_filter k0 k1 k2 (arrow r col) (arrow r op_ref) (arrow r val)) 0)
         (return 0)
       )

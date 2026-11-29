@@ -660,7 +660,7 @@ class Seq:
         # Mild predicates, so most writes still succeed
         col, op, val = self.rng.choice([(1, 2, 99), (2, 2, I64_MIN), (0, 2, 16), (1, 4, 0), (2, 6, I64_MAX)])
         bad_kind = self.rng.random() < 0.2
-        r = cl.c.rpc(OP_ADD_CONSTRAINT, struct.pack(">BIBIq", 1 if bad_kind else 3, 0, col, op, val))
+        r = cl.c.rpc(OP_ADD_CONSTRAINT, struct.pack(">BIBIq", 99 if bad_kind else 3, 0, col, op, val))
         err = 400 if bad_kind else 4 if len(self.cons) >= 32 else None
         assert code(r) == err, ("ADD_CONSTRAINT", code(r), err)
         if err is None:

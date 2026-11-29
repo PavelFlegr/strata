@@ -8,3 +8,7 @@
 (import "mvcc.lats")
 (import "raft.lats")
 (import "query_engine.lats")
+(import "plan_ir.lats")
+(import "query_ops.lats")
+(import "datetime.lats")
+(import "auto_index.lats")

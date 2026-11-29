@@ -189,8 +189,8 @@ def test_tenant_isolation(c, port):
     assert a.rpc(OP_PUT_BATCH, struct.pack(">IIqqq", 0, 1, 6, 500, 0))[0] == OP_ERR, "PUT_BATCH bypassed constraint"
     t = tx_begin(a)
     assert a.rpc(OP_TX_WRITE, struct.pack(">qqqq", t, 7, 500, 0))[0] == OP_ERR, "TX bypassed constraint"
-    op, pay = a.rpc(OP_ADD_CONSTRAINT, struct.pack(">BIBIq", 1, 0, 1, 5, 0))
-    assert op == OP_ERR and err_code(pay) == 400, "unenforceable UNIQUE rule was accepted"
+    op, pay = a.rpc(OP_ADD_CONSTRAINT, struct.pack(">BIBIq", 99, 0, 1, 5, 0))
+    assert op == OP_ERR and err_code(pay) == 400, "unsupported constraint rule was accepted"
 
     assert a.rpc(OP_DEFINE_VIEW, name_pay(b"MyView") + struct.pack(">BBq", 1, 3, 0))[0] == OP_OK
     op, pay = c.rpc(OP_DROP_VIEW, name_pay(b"MyView"))

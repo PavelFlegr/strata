@@ -951,12 +951,16 @@ def scenario_term_before_log(td):
         # Keep the victim from campaigning or voting: only appends must teach it the term
         cluster.net.reset_ops = {(i, victim.nid): VOTES for i in (lead.nid, other.nid)}
         cluster.net.reset_ops.update({(victim.nid, i): ALL_OPS for i in (lead.nid, other.nid)})
-        # Break on raft_sync_if_changed (raft_persist_hard_state may be inlined into it)
+        # Break on both raft_persist_hard_state and raft_sync_if_changed so the test
+        # works regardless of which one the compiler inlines.
         r = subprocess.run(
-            ["gdb", "--batch", "--nx", "-iex", "set debuginfod enabled off", "-ex", "break raft_sync_if_changed",
+            ["gdb", "--batch", "--nx", "-iex", "set debuginfod enabled off",
+             "-ex", "break raft_persist_hard_state", "-ex", "break raft_sync_if_changed",
              "-ex", "run", "-ex", "bt", "-ex", "kill", "--args", *victim.args],
             capture_output=True, text=True, timeout=30, preexec_fn=die_with_parent)
-        assert "Breakpoint 1" in r.stdout and "raft_sync_if_changed" in r.stdout, r.stdout[-2000:] + r.stderr[-500:]
+        assert "Breakpoint " in r.stdout and (
+            "raft_persist_hard_state" in r.stdout or "raft_sync_if_changed" in r.stdout
+        ), r.stdout[-2000:] + r.stderr[-500:]
         if "raft_handle_append" not in r.stdout and "raft_handle_rpc" not in r.stdout:
             print("  [SKIP] term-before-log: the victim persisted a term outside an append (timing)")
             return

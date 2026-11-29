@@ -1,0 +1,273 @@
+; Composable Plan-as-Data Binary Query IR (Stage List + Expression Tree).
+; 100% freestanding, zero heap allocations.
+;
+; Wire format (prefix / Polish notation, big-endian):
+;   Plan  := [stage_count: u8] Stage*
+;   Stage :=
+;     0x01 SCAN     [table_id: u32]
+;     0x02 FILTER   [Expr]
+;     0x03 TRAVERSE [left_col: u16][right_col: u16]
+;     0x04 LIMIT    [limit: u32]
+;     0x05 GROUP_BY [group_col: u16][sum_col: u16]
+;     0x06 ORDER_BY [order_col: u16][desc: u8]
+;     0x07 DISTINCT
+;   Expr  :=
+;     0x01 TRUE
+;     0x02 CMP      [col: u16][cmp_op: u8][val: i64]
+;     0x03 AND      [lhs: Expr][rhs: Expr]
+;     0x04 OR       [lhs: Expr][rhs: Expr]
+;     0x05 NOT      [inner: Expr]
+
+(import "hal.lats")
+(import "wire.lats")
+
+(const MAX_EXPR_NODES 64)
+
+(const EXPR_TRUE 1)
+(const EXPR_CMP 2)
+(const EXPR_AND 3)
+(const EXPR_OR 4)
+(const EXPR_NOT 5)
+
+(const CMP_EQ 1)
+(const CMP_NE 2)
+(const CMP_GT 3)
+(const CMP_GE 4)
+(const CMP_LT 5)
+(const CMP_LE 6)
+
+(const STAGE_SCAN 1)
+(const STAGE_FILTER 2)
+(const STAGE_TRAVERSE 3)
+(const STAGE_LIMIT 4)
+(const STAGE_GROUP_BY 5)
+(const STAGE_ORDER_BY 6)
+(const STAGE_DISTINCT 7)
+
+(struct ExprNode
+  (kind i64)
+  (col i64)
+  (cmp_op i64)
+  (lhs i64)
+  (rhs i64)
+  (val i64)
+)
+
+(struct ExprProgram
+  (nodes (array MAX_EXPR_NODES ExprNode))
+  (count i64)
+  (root i64)
+)
+
+(struct CompiledPlan
+  (source_table i64)
+  (has_traverse i64)
+  (left_col i64)
+  (right_col i64)
+  (has_group i64)
+  (group_col i64)
+  (sum_col i64)
+  (has_order i64)
+  (order_col i64)
+  (order_desc i64)
+  (has_distinct i64)
+  (limit i64)
+  (filter_expr ExprProgram)
+)
+
+(fn plan_row_col (k0 k1 k2 col)
+  (if (== col 1) (return k1))
+  (if (== col 2) (return k2))
+  (return k0)
+)
+
+(fn expr_init_true ((p ExprProgram))
+  (set (arrow p count) 0)
+  (set (arrow p root) -1)
+  (return 0)
+)
+
+(fn expr_push ((p ExprProgram) kind col cmp_op lhs rhs val)
+  (let cnt (arrow p count))
+  (if (>= cnt MAX_EXPR_NODES) (return -1))
+  (let n (struct ExprNode) (idx (arrow p nodes) cnt))
+  (set (arrow n kind) kind)
+  (set (arrow n col) col)
+  (set (arrow n cmp_op) cmp_op)
+  (set (arrow n lhs) lhs)
+  (set (arrow n rhs) rhs)
+  (set (arrow n val) val)
+  (set (arrow p count) (+ cnt 1))
+  (return cnt)
+)
+
+; Decodes one prefix-encoded Expr tree from b[*pos_ptr..blen) into p.
+; Returns node index >= 0, or -1 on error.
+(fn expr_decode ((p ExprProgram) b blen pos_ptr depth)
+  (let pos (load64 pos_ptr))
+  (if (|| (> depth 16) (>= pos blen)) (return -1))
+  (let tag (load8 (+ b pos)))
+  (store64 pos_ptr (+ pos 1))
+  (if (== tag EXPR_TRUE)
+    (return (expr_push p EXPR_TRUE 0 0 -1 -1 0))
+  )
+  (if (== tag EXPR_CMP)
+    (do
+      (let p2 (+ pos 1))
+      (if (> (+ p2 11) blen) (return -1))
+      (let col (wire_read_u16 b p2))
+      (let op (load8 (+ b p2 2)))
+      (let val (wire_read_i64 b (+ p2 3)))
+      (if (|| (> col 2) (< op CMP_EQ) (> op CMP_LE)) (return -1))
+      (store64 pos_ptr (+ p2 11))
+      (return (expr_push p EXPR_CMP col op -1 -1 val))
+    )
+  )
+  (if (|| (== tag EXPR_AND) (== tag EXPR_OR))
+    (do
+      (let lhs (expr_decode p b blen pos_ptr (+ depth 1)))
+      (if (< lhs 0) (return -1))
+      (let rhs (expr_decode p b blen pos_ptr (+ depth 1)))
+      (if (< rhs 0) (return -1))
+      (return (expr_push p tag 0 0 lhs rhs 0))
+    )
+  )
+  (if (== tag EXPR_NOT)
+    (do
+      (let inner (expr_decode p b blen pos_ptr (+ depth 1)))
+      (if (< inner 0) (return -1))
+      (return (expr_push p EXPR_NOT 0 0 inner -1 0))
+    )
+  )
+  (return -1)
+)
+
+(fn eval_expr_node ((p ExprProgram) node_idx k0 k1 k2)
+  (if (|| (< node_idx 0) (>= node_idx (arrow p count))) (return 1))
+  (let n (struct ExprNode) (idx (arrow p nodes) node_idx))
+  (let kind (arrow n kind))
+  (if (== kind EXPR_TRUE) (return 1))
+  (if (== kind EXPR_CMP)
+    (do
+      (let v (plan_row_col k0 k1 k2 (arrow n col)))
+      (let op (arrow n cmp_op))
+      (let val (arrow n val))
+      (if (== op CMP_EQ) (return (== v val)))
+      (if (== op CMP_NE) (return (!= v val)))
+      (if (== op CMP_GT) (return (> v val)))
+      (if (== op CMP_GE) (return (>= v val)))
+      (if (== op CMP_LT) (return (< v val)))
+      (if (== op CMP_LE) (return (<= v val)))
+      (return 0)
+    )
+  )
+  (if (== kind EXPR_AND)
+    (do
+      (if (== (eval_expr_node p (arrow n lhs) k0 k1 k2) 0) (return 0))
+      (return (eval_expr_node p (arrow n rhs) k0 k1 k2))
+    )
+  )
+  (if (== kind EXPR_OR)
+    (do
+      (if (!= (eval_expr_node p (arrow n lhs) k0 k1 k2) 0) (return 1))
+      (return (eval_expr_node p (arrow n rhs) k0 k1 k2))
+    )
+  )
+  (if (== kind EXPR_NOT)
+    (return (== (eval_expr_node p (arrow n lhs) k0 k1 k2) 0))
+  )
+  (return 0)
+)
+
+(fn eval_expr ((p ExprProgram) k0 k1 k2)
+  (if (< (arrow p root) 0) (return 1))
+  (return (eval_expr_node p (arrow p root) k0 k1 k2))
+)
+
+; Decodes a binary stage-list plan into `out`. Multiple FILTER stages compose via AND.
+; Returns 1 on success, 0 on malformed payload.
+(fn plan_decode (b blen (out CompiledPlan))
+  (if (< blen 1) (return 0))
+  (mem_zero out (sizeof CompiledPlan))
+  (set (arrow out left_col) 1)
+  (set (arrow out right_col) 0)
+  (expr_init_true (arrow out filter_expr))
+  (let stage_count (load8 b))
+  (let pos_buf (array 8 u8))
+  (store64 pos_buf 1)
+  (let si 0)
+  (while (< si stage_count)
+    (let pos (load64 pos_buf))
+    (if (>= pos blen) (return 0))
+    (let tag (load8 (+ b pos)))
+    (set pos (+ pos 1))
+    (store64 pos_buf pos)
+    (if (== tag STAGE_SCAN)
+      (do
+        (if (> (+ pos 4) blen) (return 0))
+        (set (arrow out source_table) (wire_read_u32 b pos))
+        (store64 pos_buf (+ pos 4))
+      )
+      (if (== tag STAGE_FILTER)
+        (do
+          (let nidx (expr_decode (arrow out filter_expr) b blen pos_buf 0))
+          (if (< nidx 0) (return 0))
+          (let cur_root (arrow (arrow out filter_expr) root))
+          (if (< cur_root 0)
+            (set (arrow (arrow out filter_expr) root) nidx)
+            (do
+              (let comb (expr_push (arrow out filter_expr) EXPR_AND 0 0 cur_root nidx 0))
+              (if (< comb 0) (return 0))
+              (set (arrow (arrow out filter_expr) root) comb)
+            )
+          )
+        )
+        (if (== tag STAGE_TRAVERSE)
+          (do
+            (if (> (+ pos 4) blen) (return 0))
+            (set (arrow out has_traverse) 1)
+            (set (arrow out left_col) (wire_read_u16 b pos))
+            (set (arrow out right_col) (wire_read_u16 b (+ pos 2)))
+            (store64 pos_buf (+ pos 4))
+          )
+          (if (== tag STAGE_LIMIT)
+            (do
+              (if (> (+ pos 4) blen) (return 0))
+              (set (arrow out limit) (wire_read_u32 b pos))
+              (store64 pos_buf (+ pos 4))
+            )
+            (if (== tag STAGE_GROUP_BY)
+              (do
+                (if (> (+ pos 4) blen) (return 0))
+                (let gc (wire_read_u16 b pos))
+                (let sc (wire_read_u16 b (+ pos 2)))
+                (if (|| (> gc 2) (> sc 2)) (return 0))
+                (set (arrow out has_group) 1)
+                (set (arrow out group_col) gc)
+                (set (arrow out sum_col) sc)
+                (store64 pos_buf (+ pos 4))
+              )
+              (if (== tag STAGE_ORDER_BY)
+                (do
+                  (if (> (+ pos 3) blen) (return 0))
+                  (let oc (wire_read_u16 b pos))
+                  (if (> oc 2) (return 0))
+                  (set (arrow out has_order) 1)
+                  (set (arrow out order_col) oc)
+                  (set (arrow out order_desc) (!= (load8 (+ b pos 2)) 0))
+                  (store64 pos_buf (+ pos 3))
+                )
+                (if (== tag STAGE_DISTINCT)
+                  (set (arrow out has_distinct) 1)
+                  (return 0)
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+    (set si (+ si 1))
+  )
+  (return 1)
+)
