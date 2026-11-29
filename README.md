@@ -5,7 +5,7 @@ A fast, multi-database key-value & relational storage server written in [Lattice
 ## Architecture
 
 - **Pure `.lats` Source:** Every database module — storage indexes, CRC-32 WAL, blob arena, `io_uring` reactor, multi-DB server, CLI, and DST fuzzer — is written directly in `.lats` and compiled with `lattice` (user-space binaries link against glibc; the optional Ring-0 self-test ELF links against `boot.S`/`linker.ld`).
-- **Native Storage Core (`src/core/storage.lats`):** Open-addressed hash index with CRC-32 WAL (covering op + key + val + aux) + crash recovery, variable-length blob arena (`32 MiB`), TTL index, and sorted binary-search range scan.
+- **Native Storage Core (`src/core/storage.lats`):** Open-addressed hash index with CRC-32 WAL (covering op + key + val + aux) + crash recovery, variable-length blob arena (`32 MiB`), and TTL index. The module also has a sorted binary-search range scan that the server does not use (only the self-test, kernel and microbenchmark do); server queries scan the shards and sort the matching rows.
 - **16-Shard `mmap` + Seqlock Engine (`src/server/lats_server.lats`):**
   - 16 independent in-memory shards with transparent 2× dynamic auto-grow, automatic WAL checkpoint/rotation, and 1 MiB `<data>.sN.wal` logs (sparse files: disk blocks are allocated as records are written, so a full disk can fail a WAL write, which stops the server like any write error). `<data>.s0.idx`..`s15.idx` are checkpoints, written only at WAL rotation (to a temp file, synced, then atomically renamed) and never modified in place, so after a crash recovery is always checkpoint + durable WAL.
   - Lock-free x86-TSO Seqlock `OP_GET` read path with local `LgIndexState` snapshot validation. It applies until the server has seen its first blob; from then on (until restart) `GET` reads row and blob under the shard read lock.
@@ -23,7 +23,7 @@ A fast, multi-database key-value & relational storage server written in [Lattice
 - **Queries:**
   - `EVAL_PLAN` and `READ_VIEW` return a snapshot: all shard read locks are held together while the rows are copied (writers wait meanwhile). Rows are ordered by key. `EVAL_PLAN` returns at most 4096 rows per page.
   - `DEFINE_VIEW` takes `[name][col u8][op u8][value i64]`, the filter part being optional; a column above 2, an unknown op or a partial filter gives `400`.
-  - `FTS_SEARCH` returns rows whose blob contains every word of the query (words are alphanumeric runs of 2+ characters; queries over 1024 bytes get `400`), at most 64 per reply, ordered by key; expired rows don't count towards the cap.
+  - `FTS_SEARCH` returns rows whose blob contains every word of the query (words are alphanumeric runs of 2+ characters; queries over 1024 bytes get `400`), at most 64 per reply, ordered by key; expired rows don't count towards the cap. Every stored blob is searchable: the in-memory index is sized for a full blob store, and uses memory in proportion to what is stored (it reserves about 430 MiB of address space).
   - Truncation: a `READ_VIEW` (1000 rows) or `FTS_SEARCH` (64 hits) reply that left results out ends with one extra byte `1` after the `count` entries; complete replies carry no extra byte. To fetch the next page, append `[last key i64]` to the request. Pages are separate requests, so they are not one snapshot.
   - `VERIFY` replies `checked` = WAL records whose CRC was verified (rows already checkpointed have none) and `corrupted`; `strata-lats-cli verify` exits non-zero if `corrupted` > 0.
 - **Transactions:**
@@ -59,7 +59,7 @@ Measured on the same Linux x86-64 host (localhost, 30,000-row table; PostgreSQL 
 | Unpipelined `GET` (`AF_INET` TCP, 16 clients) | **274,507 ops/s** *(Go client)* | 109,969 ops/s *(Go pgx prepared)* | **2.5×** |
 | Single-client async `MUTATE` (`--no-fsync` vs `sync_commit=off`) | **25,610 ops/s** *(Go client)* | 13,798 ops/s *(Go pgx prepared)* | **1.9×** |
 
-*Caveats: PostgreSQL is a full SQL RDBMS while Strata is a specialized binary-protocol point-lookup/KV engine. The pipelined rows compare a native `.lats` client against Go `pgx` (decoding full rows). They were recorded when `fast_client` checked only each reply's opcode byte; it now verifies every field of every reply, and the figures have not been re-measured since. They also measure only the server's inline `GET` fast path, which requires no `--auth-secret`, no cluster mode, and no TTL or blob anywhere on the server; otherwise `GET`s take the general handler, for which no figure is given. The 25,610 `MUTATE` figure has no producing program among the three cited above, so it cannot be reproduced from them. `--no-fsync` skips fsync while PostgreSQL's `synchronous_commit=off` still flushes WAL periodically. The unpipelined (2.5×) and single-client write (1.9×) figures are more representative of typical application workloads. Upgrading from pre-`8325f96` data directories (which used the old WAL layout or unrestricted default-DB keys) requires `.stbk` export/import.*
+*Caveats: PostgreSQL is a full SQL RDBMS while Strata is a specialized binary-protocol point-lookup/KV engine. The pipelined rows compare a native `.lats` client against Go `pgx` (decoding full rows). They were recorded when `fast_client` checked only each reply's opcode byte; it now verifies every field of every reply, and the figures have not been re-measured since. They also measure only the server's inline `GET` fast path, which requires no `--auth-secret`, no cluster mode, and no TTL or blob anywhere on the server; otherwise `GET`s take the general handler, for which no figure is given. The 25,610 `MUTATE` figure has no producing program among the three cited above, so it cannot be reproduced from them. `--no-fsync` skips fsync while PostgreSQL's `synchronous_commit=off` still flushes WAL periodically. The unpipelined (2.5×) and single-client write (1.9×) figures are more representative of typical application workloads. Upgrading from pre-`8325f96` data directories (which used the old WAL layout or unrestricted default-DB keys) requires exporting from the old server and importing into the new one through `.stbk` files with `strata-cli export`/`import` from the separate Odin `strata` repo: `strata-lats-cli` has neither command, and no test here covers the import.*
 
 ## Building
 
@@ -93,7 +93,7 @@ What is not run is listed in the summary as `[SKIP]`:
 - Benchmarks in `e2e_test.py` and `full_lats_test.py` are opt-in: `STRATA_BENCH=1`.
 - Interop and comparison with the Odin implementation need its binaries (`STRATA_ODIN_CLI`, `STRATA_ODIN_BIN`; default `../strata/build/` relative to this checkout).
 - `--uring` cases are skipped where the kernel refuses io_uring (e.g. most containers).
-- The Ring-0 ELF is linked only if `STRATA_KERNEL_DIR` has `boot.S`. No test boots it, so QEMU is not needed.
+- The Ring-0 ELF is linked only if `STRATA_KERNEL_DIR` has `boot.S`. `kernel_boot_test.py` boots it when it was linked and `qemu-system-x86_64` is installed.
 
 GitHub Actions (`.github/workflows/test.yml`) runs `make check` on every push and pull request, building the current `main` of the Lattice compiler.
 
@@ -204,7 +204,7 @@ Error codes (in the `OP_ERR` payload's first u32, as for every error):
 
 ## Project Layout
 
-- `src/core/storage.lats` — Native hash index, CRC-32 WAL + recovery, blob arena, TTL, and ordered range scan.
+- `src/core/storage.lats` — Native hash index, CRC-32 WAL + recovery, blob arena, TTL, and an ordered range scan (not used by the server).
 - `src/core/` — Freestanding core modules (`lats_core`, `hal`, `wire`, `catalog`, `crypto`, `mvcc`, `raft` (freestanding consensus rules), `query_engine`).
 - `src/server/lats_server.lats` — Multi-DB server (16-shard `mmap`, Seqlock, WAL, blobs, MVCC, Auth, HTTP `/healthz`).
 - `src/server/raft_cluster.lats` — Cluster mode: Raft log file, peer replication threads, elections, apply, snapshots, read-index.

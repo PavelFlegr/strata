@@ -36,35 +36,40 @@
   (return x)
 )
 
-; FTS bookkeeping at capacity: duplicate postings are found even when full, a doc
+(const FTS_TEST_CAP 16384)
+
+; FTS bookkeeping at capacity: repeated words need no room, a doc
 ; that doesn't fit is rolled back entirely, and removing a doc frees exactly its
 ; postings for reuse. Fill docs are 1000 + i/4 with 4 postings each.
 (fn run_fts_capacity_test ((fts FtsIndex))
   (let hits (array 32 u8))
   (fts_init fts)
+  (set (arrow fts posting_cap) FTS_TEST_CAP)
   (assert (== (fts_index_doc fts 1 "aa bb cc dd aa" 14) 1))
   (assert (== (arrow fts live) 4))
   (let i 0)
-  (while (< (arrow fts live) FTS_MAX_POSTINGS)
+  (while (< (arrow fts live) FTS_TEST_CAP)
     (assert (== (fts_add_posting fts (+ 5000 i) (+ 1000 (udiv i 4))) 1))
     (set i (+ i 1))
   )
   (assert (== (fts_add_posting fts 1 77) 0))
-  (assert (== (fts_add_posting fts (fts_hash_token "bb" 2) 1) 1))
-  (assert (== (arrow fts live) FTS_MAX_POSTINGS))
+  (assert (== (arrow fts live) FTS_TEST_CAP))
   ; Frees 4 slots; a 6-token doc then fails and must leave nothing behind
   (assert (== (fts_remove_doc fts 1000) 4))
+  (assert (== (fts_index_doc fts 2 "t1 t2 t3 t4 t1 t4" 17) 1))
+  (assert (== (arrow fts live) FTS_TEST_CAP))
+  (assert (== (fts_remove_doc fts 2) 4))
   (assert (== (fts_index_doc fts 2 "t1 t2 t3 t4 t5 t6" 17) 0))
-  (assert (== (arrow fts live) (- FTS_MAX_POSTINGS 4)))
+  (assert (== (arrow fts live) (- FTS_TEST_CAP 4)))
   (assert (== (fts_search_term fts "t1" 2 hits 4) 0))
   ; Removing doc 1 drops the live counter by exactly its 4 postings
   (assert (== (fts_remove_doc fts 1) 4))
-  (assert (== (arrow fts live) (- FTS_MAX_POSTINGS 8)))
+  (assert (== (arrow fts live) (- FTS_TEST_CAP 8)))
   (assert (== (fts_search_term fts "bb" 2 hits 4) 0))
   (assert (== (fts_remove_doc fts 1) 0))
   ; The freed slots take new postings again
   (assert (== (fts_index_doc fts 3 "x1 x2 x3 x4 x5 x6 x7 x8" 23) 1))
-  (assert (== (arrow fts live) FTS_MAX_POSTINGS))
+  (assert (== (arrow fts live) FTS_TEST_CAP))
   (assert (== (fts_search_term fts "x8" 2 hits 4) 1))
   (assert (== (load64 hits) 3))
   ; Doc-table churn: every remaining fill doc is still found and fully removed
@@ -271,7 +276,8 @@
   (assert (== (bytes_match_hex ct "6e2e359a2568f98041ba0728dd0d6981e97e7aec1d4360c20a27afccfd9fae0bf91b65c5524733ab8f593dabcd62b3571639d624e65152ab8f530c359f0861d807ca0dbf500d6a6156a38e088a22b65e52bc514d16ccf806818ce91ab77937365af90bbf74a35be6b40b8eedf2785e42874d" 114) 1))
   (assert (== (chacha20_xor key 1 nonce ct dec 114) 0))
   (assert (== (bytes_equal pt dec 114) 1))
-  (let fts (struct FtsIndex))
+  ; Hundreds of MiB of (untouched) address space: too big for the stack
+  (let fts (struct FtsIndex) (calloc 1 (sizeof FtsIndex)))
   (fts_init fts)
   (fts_index_doc fts 101 "Lattice synthesizes freestanding x86 database kernels" 53)
   (let hits (array 32 u8))

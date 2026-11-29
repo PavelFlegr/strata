@@ -232,33 +232,47 @@ def doc(prefix, n):
     return b" ".join(b"%s%05d" % (prefix, i) for i in range(n))
 
 
-def test_fts_overflow_matches_after_restart(td):
-    """FTS_MAX_POSTINGS is 16384. a and b (6000 postings each) fit, c doesn't and must
-    not be partially indexed; deleting a makes room for d. A restart must rebuild
-    exactly that index (c still left out), not whatever fits in hash order."""
+def test_fts_never_fills(td):
+    """The index once held 16384 postings for the whole server, so one database could
+    leave every other database's new blobs unsearchable. Every blob must stay
+    searchable however much the others hold, through rewrites, deletes and restarts."""
     data = os.path.join(td, "fts.img")
     p = start_srv(PORT, data)
-    try:
+
+    def connect(db):
         c = Conn(PORT)
+        c.rpc(OP_CREATE_DB, name_pay(db))  # already there after the restart
+        assert c.rpc(OP_USE_DB, name_pay(db))[0] == OP_OK
+        return c
+
+    def check(noisy, victim):
+        hits = [fts(noisy, t) for t in (b"a00000", b"b05999", b"c05999", b"d02999")]
+        assert hits == [[], [41], [42], [43]], f"noisy database: {hits}"
+        assert fts(victim, b"alpha gamma") == [1], "another database's blob is not searchable"
+        assert fts(victim, b"a00000") == [], "search crossed databases"
+
+    try:
+        noisy, victim = connect(b"fts_noisy"), connect(b"fts_victim")
         for key, prefix in ((40, b"a"), (41, b"b"), (42, b"c")):
-            assert c.rpc(OP_MUTATE, mutate_pay(key, 1, blob=doc(prefix, 6000)))[0] == OP_OK
-        assert fts(c, b"c00000") == [], "doc that overflowed the index is partially searchable"
-        assert c.rpc(OP_MUTATE, mutate_pay(40, 0, kind=3))[0] == OP_OK
-        assert c.rpc(OP_MUTATE, mutate_pay(43, 1, blob=doc(b"d", 3000)))[0] == OP_OK
-        live = [fts(c, t) for t in (b"a00000", b"b05999", b"c00000", b"d02999")]
-        assert live == [[], [41], [], [43]], live
-        c.close()
+            assert noisy.rpc(OP_MUTATE, mutate_pay(key, 1, blob=doc(prefix, 6000)))[0] == OP_OK
+        assert victim.rpc(OP_MUTATE, mutate_pay(1, 1, blob=b"alpha beta gamma"))[0] == OP_OK
+        assert fts(noisy, b"c00000") == [42]
+        assert noisy.rpc(OP_MUTATE, mutate_pay(40, 0, kind=3))[0] == OP_OK
+        assert noisy.rpc(OP_MUTATE, mutate_pay(43, 1, blob=doc(b"d", 3000)))[0] == OP_OK
+        check(noisy, victim)
+        noisy.close()
+        victim.close()
     finally:
         kill(p)
     p = start_srv(PORT, data)
     try:
-        c = Conn(PORT)
-        after = [fts(c, t) for t in (b"a00000", b"b05999", b"c00000", b"c05999", b"d02999")]
-        assert after == [[], [41], [], [], [43]], f"FTS index differs after restart: {after}"
-        c.close()
+        noisy, victim = connect(b"fts_noisy"), connect(b"fts_victim")
+        check(noisy, victim)
+        noisy.close()
+        victim.close()
     finally:
         kill(p)
-    print("  [PASS] FTS overflow: no partial docs; restart rebuilds the identical index")
+    print("  [PASS] FTS index never fills: other databases stay searchable, also after a restart")
 
 
 def main():
@@ -271,7 +285,7 @@ def main():
             test_delta_order_under_concurrency(PORT)
         finally:
             kill(p)
-        test_fts_overflow_matches_after_restart(td)
+        test_fts_never_fills(td)
     print("ALL CATALOG/DELTA/FTS TESTS PASSED!")
 
 
