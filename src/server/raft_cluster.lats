@@ -2561,8 +2561,8 @@
         (continue)
       )
     )
-    (raft_maybe_snapshot)
-    ; Counted in-flight like a request, so shutdown waits for a running entry
+    ; Counted in-flight like a request, so shutdown waits for a running entry or
+    ; snapshot instead of exiting with its files half-written
     (atomic_add64 SRV_INFLIGHT 1)
     (if (!= (load64 SRV_SHUTDOWN) 0)
       (do
@@ -2570,6 +2570,7 @@
         (break)
       )
     )
+    (raft_maybe_snapshot)
     (pthread_mutex_lock RAFT_MTX)
     (let next (+ (arrow SRV_RAFT last_applied) 1))
     ; A quorum without us can commit an entry before our own copy is durable, and
