@@ -13,11 +13,18 @@ malformed input:
   - a torn log entry holding record-shaped client data doesn't stop startup;
   - a standalone data directory can't be turned into a cluster member, and a
     member's can't be run standalone;
-  - with --uring, blocked client writes don't delay a peer's RPCs.
+  - with --uring, blocked client writes don't delay a peer's RPCs;
+  - a member list naming one server twice (or this node in another slot, i.e. a
+    wrong --raft-id) is refused at startup;
+  - a reply naming another member than the one dialled, and an RPC claiming our
+    own id, count for nothing, so a misconfigured node can't elect itself;
+  - .raft term/vote survives a torn write of its newest record, and a file in the
+    older single-record format is read.
 
-Ports 18100-18190; data under a temp dir. The slow-disk cases need gcc."""
+Ports 18100-18199; data under a temp dir. The slow-disk cases need gcc."""
 import os
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -29,11 +36,14 @@ import zlib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from raft_cluster_test import (  # noqa: E402
     OP_RAFT_VOTE, OP_RAFT_VOTE_RESP, Node, get_row, peers_arg, put, wait_caught_up, wait_for, wait_for_leader)
-from review_regression_test import OP_ERR, OP_MUTATE, OP_OK, Conn, err_code, mutate_pay  # noqa: E402
+from review_regression_test import (  # noqa: E402
+    OP_ERR, OP_MUTATE, OP_OK, Conn, err_code, frame, mutate_pay, read_frame)
 from uring_support import uring_available  # noqa: E402
 
 OP_RAFT_APPEND = 0x31
 OP_RAFT_APPEND_RESP = 0x8E
+OP_RAFT_SNAPSHOT = 0x32
+OP_RAFT_SNAPSHOT_RESP = 0x92
 SCRIPTS = os.path.dirname(os.path.abspath(__file__))
 KEYS = range(1, 101)
 
@@ -473,6 +483,156 @@ def test_uring_peer_not_blocked_by_client_writes(td):
     print("  [PASS] --uring: a peer connection is served while client writes block the rings")
 
 
+def test_misconfigured_members_refused(td):
+    ports = [18190, 18191, 18192]
+    cases = [
+        # localhost is 127.0.0.1, so these name one server twice
+        (0, f"127.0.0.1:{ports[0]},localhost:{ports[1]},127.0.0.1:{ports[1]}", "are the same address"),
+        (0, f"127.0.0.1:{ports[0]},127.0.0.1:{ports[1]},127.0.0.2:{ports[1]}", "are the same address"),
+        # The node started on member 0's port with the id of member 1: it would dial
+        # itself as member 0 and count its own vote twice
+        (1, peers_arg(ports), "is this node's own --port"),
+    ]
+    for nid, peers, message in cases:
+        node = Node(td, nid, ports[0], 18195, peers, name="misconf")
+        r = subprocess.run(node.args, capture_output=True, text=True, timeout=10)
+        assert r.returncode == 2 and message in r.stdout, (peers, nid, r.returncode, r.stdout)
+    print("  [PASS] A member list naming one server twice, or this node under another id, is refused")
+
+
+class FakeMember:
+    """A server on a member's address that grants every vote and append, but whose
+    replies name member `claims` as the responder."""
+
+    def __init__(self, port, claims):
+        self.claims = claims
+        self.sock = socket.socket()
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", port))
+        self.sock.listen(16)
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+
+    def _serve(self, conn):
+        try:
+            while True:
+                op, rid, pay = read_frame(conn)
+                term = struct.unpack(">q", pay[:8])[0]
+                if op == OP_RAFT_VOTE:
+                    conn.sendall(frame(OP_RAFT_VOTE_RESP, rid, struct.pack(">qIB", term, self.claims, 1)))
+                elif op == OP_RAFT_APPEND:
+                    reply = struct.pack(">qIqBqq", term, self.claims, 0, 1, 0, 0)
+                    conn.sendall(frame(OP_RAFT_APPEND_RESP, rid, reply))
+                else:
+                    break
+        except (OSError, ConnectionError, struct.error):
+            pass
+        conn.close()
+
+    def close(self):
+        self.sock.shutdown(socket.SHUT_RDWR)  # wakes the accept thread
+        self.sock.close()
+
+
+def never_leader(node, seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        h = node.health()
+        assert h["role"] != "leader", f"node {node.nid} elected itself: {h}"
+        time.sleep(0.05)
+
+
+def test_replies_from_wrong_member_ignored(td):
+    """Member 0's peers answer as each other: crediting each reply to the slot that
+    was dialled would hand it a quorum of votes no real member gave."""
+    ports = [18193, 18194, 18196]
+    fakes = [FakeMember(ports[1], 2), FakeMember(ports[2], 1)]
+    node = Node(td, 0, ports[0], 18198, peers_arg(ports), name="wrongpeer")
+    try:
+        node.start()
+        never_leader(node, 2.0)
+        assert node.health()["term"] > 1, "no election was attempted"
+        assert "answers as member" in node.log_text(), node.log_text()
+    finally:
+        node.kill()
+        for f in fakes:
+            f.close()
+    print("  [PASS] A reply naming another member than the one dialled is ignored")
+
+
+def test_rpcs_from_own_id_ignored(td):
+    ports = [18190, 18191, 18192]  # the other two members never start
+    node = Node(td, 0, ports[0], 18199, peers_arg(ports), name="ownid")
+    try:
+        node.start()
+        time.sleep(0.5)
+        term = node.health()["term"]
+        c = node.conn()
+        _, voter, granted = vote_rpc(c, term + 100, 0, 1000, 1000)
+        assert (voter, granted) == (0, 0), (voter, granted)
+        op, reply = c.rpc(OP_RAFT_APPEND, append_with_entry(term + 100, 0, struct.pack("<qq", 0, 0)))
+        assert op == OP_RAFT_APPEND_RESP and reply[20] == 0, (op, reply)
+        snap = struct.pack(">qIqqIqB", term + 100, 0, 5, 1, 0, 0, 0)
+        op, reply = c.rpc(OP_RAFT_SNAPSHOT, snap)
+        assert op == OP_RAFT_SNAPSHOT_RESP and reply[12] == 0, (op, reply)
+        c.close()
+        h = node.health()
+        assert h["term"] < term + 100 and h["leader"] != 0, f"adopted an RPC from its own id: {h}"
+        assert "claim to come from our own id" in node.log_text()
+    finally:
+        node.kill()
+    print("  [PASS] Raft RPCs claiming our own id change nothing")
+
+
+def hard_state_slot(term, vote, seq):
+    rec = struct.pack("<qqq", term, vote, seq)
+    return rec + struct.pack("<Q", zlib.crc32(rec) | (0x32545352 << 32))
+
+
+def test_hard_state_survives_torn_write(td):
+    node = Node(td, 0, 18197, 18198, peers_arg([18197]), name="hardstate")
+    try:
+        node.start()
+        wait_for(lambda: node.health()["role"] == "leader", "single node to lead")
+        put_all(node, [1])
+        term = node.health()["term"]
+        node.kill()
+        # A term bump to term + 50 was cut off mid-write: the previous record holds
+        with open(node.data + ".raft", "wb") as f:
+            f.write(hard_state_slot(term + 5, 0, 7).ljust(512, b"\0"))
+            f.write(hard_state_slot(term + 50, 0, 8)[:20] + b"\xff" * 12)
+        node.start()
+        wait_for(lambda: node.health()["role"] == "leader", "node with a torn .raft to lead")
+        assert node.health()["term"] == term + 6, node.health()
+        node.kill()
+        # An older version's single record, written in place
+        legacy = struct.pack("<qq", term + 20, 0)
+        with open(node.data + ".raft", "wb") as f:
+            f.write(legacy + struct.pack("<q", zlib.crc32(legacy)))
+        node.start()
+        wait_for(lambda: node.health()["role"] == "leader", "node with an old-format .raft to lead")
+        assert node.health()["term"] == term + 21, node.health()
+        node.kill()
+        with open(node.data + ".raft", "rb") as f:
+            buf = f.read()
+        assert buf[:16] == legacy, "the old record was overwritten before a new one was durable"
+        assert buf[512:544] == hard_state_slot(term + 21, 0, 1), buf[512:544]
+        node.start()
+        wait_for(lambda: node.health()["role"] == "leader", "migrated node to lead")
+        assert node.health()["term"] == term + 22
+        assert_has_all(node, [1])
+    finally:
+        node.kill()
+    print("  [PASS] .raft keeps the previous term/vote when its newest record is torn, and reads the old format")
+
+
 def main():
     td = tempfile.mkdtemp(prefix="strata-raft-hard-")
     try:
@@ -491,6 +651,10 @@ def main():
         else:
             print("  [SKIP] slow-disk cases: gcc not found")
         test_uring_peer_not_blocked_by_client_writes(td)
+        test_misconfigured_members_refused(td)
+        test_replies_from_wrong_member_ignored(td)
+        test_rpcs_from_own_id_ignored(td)
+        test_hard_state_survives_torn_write(td)
     finally:
         shutil.rmtree(td, ignore_errors=True)
     print("ALL RAFT HARDENING TESTS PASSED!")

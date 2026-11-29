@@ -64,6 +64,10 @@
 (const RAFT_APPEND_HDR 40)
 (const RAFT_APPEND_ENTRY_HDR 12)
 (const RAFT_APPEND_RESP_LEN 37)
+(const RAFT_VOTE_RESP_LEN 13)
+(const RAFT_SNAPSHOT_RESP_LEN 14)
+; Every Raft reply payload has the responder's id here (after the 12-byte header + term)
+(const RAFT_RESP_ID_OFF 20)
 (const RAFT_APPEND_BUDGET 65536)
 (const RAFT_INITIAL_LOG_CAP 1024)
 (const RAFT_DEFAULT_SNAPSHOT_EVERY 10000)
@@ -178,6 +182,10 @@
 ; Set by the apply thread once it will touch no more state before the restart
 (global SRV_RAFT_APPLY_IDLE 8)
 (global SRV_ARGV 8)
+; Misconfiguration warnings, each printed once: per peer slot, a reply from some
+; other member; and an RPC claiming to come from our own id
+(global SRV_RAFT_WRONG_PEER_WARNED 40)
+(global SRV_RAFT_SELF_RPC_WARNED 8)
 
 (fn mono_us ()
   (let ts (array 16 u8))
@@ -216,10 +224,13 @@
 
 ; --- Command line ------------------------------------------------------------
 
+; 127.0.0.1 as parse_ipv4 returns it
+(const IPV4_LOOPBACK 0x0100007F)
+
 ; "a.b.c.d" (n chars at s) as the 4 address bytes of a sockaddr_in (first octet in the
 ; low byte), or -1. "localhost" is 127.0.0.1; host names are not resolved.
 (fn parse_ipv4 (s n)
-  (if (&& (== n 9) (== (bytes_equal s "localhost" 9) 1)) (return 0x0100007F))
+  (if (&& (== n 9) (== (bytes_equal s "localhost" 9) 1)) (return IPV4_LOOPBACK))
   (let addr 0)
   (let octet 0)
   (let digits 0)
@@ -309,15 +320,57 @@
   (return count)
 )
 
+; The host an address reaches, for telling members apart: every 127.x.x.x address
+; and 0.0.0.0 reach this machine, so they count as the same host.
+(fn raft_host_key (ip)
+  (if (|| (== ip 0) (== (& ip 0xFF) 127)) (return IPV4_LOOPBACK))
+  (return ip)
+)
+
+; Exits unless every member has its own address. Two slots that reach the same
+; server would make every RPC to one of them land on the other, and a candidate
+; dialling a slot that is really itself counts its own vote twice. We listen on
+; own_port on every interface, so another slot naming this machine with that port
+; is this node too: usually a wrong --raft-id.
+(fn raft_check_member_addresses (count id own_port)
+  (let i 0)
+  (while (< i count)
+    (let host (raft_host_key (load64 (+ SRV_RAFT_PEER_IP (* i 8)))))
+    (let port (load64 (+ SRV_RAFT_PEER_PORT (* i 8))))
+    (if (&& (!= i id) (== host IPV4_LOOPBACK) (== port own_port))
+      (do
+        (printf "[strata-lats] --raft-peers member %lld (%s) is this node's own --port, but --raft-id is %lld: is --raft-id right?\n" i (+ SRV_RAFT_PEER_ADDR (* i 64)) id 0)
+        (exit 2)
+      )
+    )
+    (let j (+ i 1))
+    (while (< j count)
+      (if (&& (== host (raft_host_key (load64 (+ SRV_RAFT_PEER_IP (* j 8)))))
+              (== port (load64 (+ SRV_RAFT_PEER_PORT (* j 8)))))
+        (do
+          (printf "[strata-lats] --raft-peers members %lld (%s) and %lld (%s) are the same address\n" i (+ SRV_RAFT_PEER_ADDR (* i 64)) j (+ SRV_RAFT_PEER_ADDR (* j 64)))
+          (exit 2)
+        )
+      )
+      (set j (+ j 1))
+    )
+    (set i (+ i 1))
+  )
+  (return 1)
+)
+
 ; Reads --raft-id/--raft-peers/--raft-snapshot-every (main skips them as unknown
 ; flags). Returns 1 for cluster mode, 0 for standalone; exits on invalid flags.
 (fn raft_parse_args (argc argv)
   (let id_arg 0)
   (let peers_arg 0)
+  ; main's default; main has already validated any --port given
+  (let own_port 7430)
   (store64 SRV_RAFT_SNAP_EVERY RAFT_DEFAULT_SNAPSHOT_EVERY)
   (let i 1)
   (while (< (+ i 1) argc)
     (let a (idx argv i))
+    (if (== (strcmp a "--port") 0) (set own_port (atoi (idx argv (+ i 1)))))
     (if (== (strcmp a "--raft-id") 0) (set id_arg (idx argv (+ i 1))))
     (if (== (strcmp a "--raft-peers") 0) (set peers_arg (idx argv (+ i 1))))
     (if (== (strcmp a "--raft-snapshot-every") 0) (store64 SRV_RAFT_SNAP_EVERY (atoi (idx argv (+ i 1)))))
@@ -344,6 +397,7 @@
       (exit 2)
     )
   )
+  (raft_check_member_addresses count id own_port)
   (store64 SRV_RAFT_ID_ARG id)
   (store64 SRV_RAFT_PEER_COUNT count)
   (return 1)
@@ -351,20 +405,45 @@
 
 ; --- Hard state (<data>.raft) -------------------------------------------------
 ; Raft term/vote must survive restarts: a node that forgets it voted in term T can
-; vote again for a different candidate in T, electing two leaders. The record is
-; [current_term i64][voted_for i64][crc32 of those 16 bytes, as i64] at offset 0.
-(const RAFT_STATE_BYTES 24)
+; vote again for a different candidate in T, electing two leaders. Like .raftapply
+; the file has two slots, at offsets 0 and RAFT_STATE_SLOT_STRIDE, written in turn,
+; so a write cut off by power loss leaves the previous record intact (and it is the
+; current one: the cut-off change was never replied to). Each slot holds
+; [current_term i64][voted_for i64][seq i64][crc32 of those 24 bytes | magic << 32];
+; the valid slot with the larger seq is current.
+;
+; Older versions wrote one record in place at offset 0: [term i64][vote i64][crc32 of
+; those 16 bytes, as i64], 24 bytes. Such a file is read as seq 0, and the first new
+; record goes to slot 1, leaving it intact until slot 1 holds a valid record.
+(const RAFT_STATE_REC 32)
+(const RAFT_STATE_SLOT_STRIDE 512)
+(const RAFT_STATE_MAGIC 0x32545352)
+(const RAFT_STATE_LEGACY_BYTES 24)
+
+; The slot (0 or 1) the next record goes into, and the seq of the current record
+(global SRV_RAFT_STATE_SLOT 8)
+(global SRV_RAFT_STATE_SEQ 8)
+
+(fn raft_state_check_word (rec)
+  (return (| (crc32_ieee rec 24) (<< RAFT_STATE_MAGIC 32)))
+)
 
 ; Writes current_term/voted_for to <data>.raft and fsyncs (unless --no-fsync).
-; Must complete before replying to the request that changed them.
+; Must complete before replying to the request that changed them. Callers hold
+; RAFT_MTX (or run before the Raft threads start).
 (fn raft_persist_hard_state ()
-  (let rec (array 24 u8))
+  (let rec (array 32 u8))
+  (let seq (+ (load64 SRV_RAFT_STATE_SEQ) 1))
   (store64 rec (arrow SRV_RAFT current_term))
   (store64 (+ rec 8) (arrow SRV_RAFT voted_for))
-  (store64 (+ rec 16) (crc32_ieee rec 16))
+  (store64 (+ rec 16) seq)
+  (store64 (+ rec 24) (raft_state_check_word rec))
   (let fd (load64 SRV_RAFT_FD))
-  (if (== (pwrite_all fd rec RAFT_STATE_BYTES 0) 0) (return 0))
+  (let slot (load64 SRV_RAFT_STATE_SLOT))
+  (if (== (pwrite_all fd rec RAFT_STATE_REC (* slot RAFT_STATE_SLOT_STRIDE)) 0) (return 0))
   (if (&& (!= (load64 SRV_SYNC_IO) 0) (!= (fsync fd) 0)) (return 0))
+  (store64 SRV_RAFT_STATE_SEQ seq)
+  (store64 SRV_RAFT_STATE_SLOT (- 1 slot))
   (return 1)
 )
 
@@ -379,6 +458,61 @@
   (return 1)
 )
 
+; 1 if slot holds a complete record, which is then in rec (32 bytes).
+(fn raft_state_slot_read (fd slot rec)
+  (if (!= (pread_or_die fd rec RAFT_STATE_REC (* slot RAFT_STATE_SLOT_STRIDE)) RAFT_STATE_REC) (return 0))
+  (return (== (load64 (+ rec 24)) (raft_state_check_word rec)))
+)
+
+; 1 if the file starts with a valid record of the older single-record format.
+(fn raft_state_legacy_read (fd rec)
+  (if (!= (pread_or_die fd rec RAFT_STATE_LEGACY_BYTES 0) RAFT_STATE_LEGACY_BYTES) (return 0))
+  (return (== (load64 (+ rec 16)) (crc32_ieee rec 16)))
+)
+
+; Copies the current [term][vote] into rec and aims the next write at the other
+; slot. Returns 0 if nothing was recorded yet.
+(fn raft_state_newest (fd rec)
+  (let first (array 32 u8))
+  (let second (array 32 u8))
+  (let has_first (raft_state_slot_read fd 0 first))
+  (let has_second (raft_state_slot_read fd 1 second))
+  (let use_second has_second)
+  (if (&& has_first has_second) (set use_second (> (load64 (+ second 16)) (load64 (+ first 16)))))
+  (if use_second
+    (do
+      (memcpy rec second RAFT_STATE_REC)
+      (store64 SRV_RAFT_STATE_SLOT 0)
+      (store64 SRV_RAFT_STATE_SEQ (load64 (+ second 16)))
+      (return 1)
+    )
+  )
+  (if has_first
+    (do
+      (memcpy rec first RAFT_STATE_REC)
+      (store64 SRV_RAFT_STATE_SLOT 1)
+      (store64 SRV_RAFT_STATE_SEQ (load64 (+ first 16)))
+      (return 1)
+    )
+  )
+  ; Written by an older version (possibly with the first new record cut off)
+  (if (raft_state_legacy_read fd rec)
+    (do
+      (store64 SRV_RAFT_STATE_SLOT 1)
+      (store64 SRV_RAFT_STATE_SEQ 0)
+      (return 1)
+    )
+  )
+  ; Shorter than one record: the very first write was cut off, so nothing it held
+  ; was replied to. Except at the old format's size: an older version's in-place
+  ; overwrite cut off, which may have dropped a vote we gave.
+  (let size (lseek fd 0 2))
+  (if (|| (>= size RAFT_STATE_REC) (== size RAFT_STATE_LEGACY_BYTES)) (fatal_exit "corrupt .raft term/vote record"))
+  (store64 SRV_RAFT_STATE_SLOT 0)
+  (store64 SRV_RAFT_STATE_SEQ 0)
+  (return 0)
+)
+
 ; Loads the persisted term/vote (if any) into SRV_RAFT after raft_init.
 (fn raft_load_hard_state (data_path)
   (let path (array 512 u8))
@@ -386,18 +520,14 @@
   (let fd (open path O_RDWR_CREAT FILE_MODE))
   (if (< fd 0) (fatal_exit "cannot open .raft"))
   (store64 SRV_RAFT_FD fd)
-  (let size (lseek fd 0 2))
-  (if (== size 0)
+  (let rec (array 32 u8))
+  (if (== (raft_state_newest fd rec) 0)
     (do
-      ; New file: make its directory entry durable before any vote is persisted in it
+      ; The file may be new: make its directory entry durable before any vote is
+      ; persisted in it
       (raft_fsync_dir_or_die)
       (return 0)
     )
-  )
-  (let rec (array 24 u8))
-  (if (|| (!= size RAFT_STATE_BYTES) (!= (pread fd rec RAFT_STATE_BYTES 0) RAFT_STATE_BYTES)
-          (!= (load64 (+ rec 16)) (crc32_ieee rec 16)))
-    (fatal_exit "corrupt .raft term/vote record")
   )
   (let term (load64 rec))
   (let vote (load64 (+ rec 8)))
@@ -580,40 +710,45 @@
   (return 1)
 )
 
-; Replaces .raftlog with one whose log starts after base_idx (term base_term): log
-; compaction after a snapshot, or installing a leader's snapshot. Entries after
-; base_idx are kept if the log holds base_idx with that term (raft_compact_log).
-; The new file is synced, then renamed over the old one. Caller holds RAFT_SYNC_MTX
-; and RAFT_MTX, so no fdatasync can run on the old fd once it is closed.
-(fn rlog_rewrite (base_idx base_term)
-  (let keep (== (raft_entry_term SRV_RAFT base_idx) base_term))
-  (let src_off (load64 SRV_RLOG_END))
-  (if (&& keep (< base_idx (arrow SRV_RAFT last_index))) (set src_off (rlog_entry_offset (+ base_idx 1))))
-  (let tail_bytes (- (load64 SRV_RLOG_END) src_off))
-  (let path (array 512 u8))
-  (let tmp (array 520 u8))
-  (raft_file_path path "raftlog")
-  (snprintf tmp 520 "%s.new" path 0 0)
-  (let nfd (open tmp O_RDWR_CREAT_TRUNC FILE_MODE))
-  (if (< nfd 0) (fatal_exit "cannot create the compacted Raft log"))
-  (rlog_write_header nfd base_idx base_term)
-  (let old_fd (load64 SRV_RLOG_FD))
-  (let chunk (calloc 1 65536))
-  (if (== chunk 0) (fatal_exit "out of memory compacting the Raft log"))
-  (let copied 0)
-  (while (< copied tail_bytes)
-    (let want (- tail_bytes copied))
-    (if (> want 65536) (set want 65536))
-    (if (!= (pread old_fd chunk want (+ src_off copied)) want) (fatal_exit "cannot read the Raft log"))
-    (if (== (pwrite_all nfd chunk want (+ RLOG_HDR copied)) 0) (fatal_exit "cannot write the compacted Raft log"))
-    (set copied (+ copied want))
+; Log compaction copies the kept tail (up to --raft-snapshot-every entries of up to
+; 128 KiB) to a new file. Doing that under RAFT_MTX would stall heartbeats, acks and
+; writes for long enough to cause elections, so the bulk is copied and synced
+; without it, in rounds that catch up with entries appended meanwhile, and RAFT_MTX
+; is only held to copy the last few (at most this many bytes) and swap the files.
+(const RLOG_COMPACT_LOCKED_BYTES 1048576)
+(const RLOG_COMPACT_MAX_ROUNDS 8)
+; Attempts before giving up on one compaction (each is undone by a truncation)
+(const RLOG_COMPACT_ATTEMPTS 3)
+(const RLOG_COPY_CHUNK 65536)
+
+; Copies bytes [from, to) of the log in src to dst, moved back by shift bytes.
+; Returns 0 if src could not be read in full: a truncation may have cut it.
+(fn rlog_copy_range (src dst from to shift chunk)
+  (let off from)
+  (while (< off to)
+    (let want (- to off))
+    (if (> want RLOG_COPY_CHUNK) (set want RLOG_COPY_CHUNK))
+    (if (!= (pread src chunk want off) want) (return 0))
+    (if (== (pwrite_all dst chunk want (- off shift)) 0) (fatal_exit "cannot write the compacted Raft log"))
+    (set off (+ off want))
   )
-  (free chunk)
-  (if (&& (!= (load64 SRV_SYNC_IO) 0) (!= (fdatasync nfd) 0)) (fatal_exit "cannot sync the compacted Raft log"))
+  (return 1)
+)
+
+(fn rlog_sync_new_file (fd)
+  (if (&& (!= (load64 SRV_SYNC_IO) 0) (!= (fdatasync fd) 0)) (fatal_exit "cannot sync the compacted Raft log"))
+  (return 1)
+)
+
+; Caller holds RAFT_SYNC_MTX and RAFT_MTX, and nfd holds the whole kept tail
+; (starting at old offset src_off), synced: it replaces .raftlog.
+(fn rlog_swap_in (nfd tmp path keep base_idx base_term src_off)
   (if (!= (rename tmp path) 0) (fatal_exit "cannot replace the Raft log"))
+  ; Before anything else syncs (and acks) entries in the new file
   (raft_fsync_dir_or_die)
-  (close old_fd)
+  (close (load64 SRV_RLOG_FD))
   (store64 SRV_RLOG_FD nfd)
+  (let tail_bytes (- (load64 SRV_RLOG_END) src_off))
   (if keep
     (do
       ; Kept entries move to the front of the offset array and of the file
@@ -627,6 +762,7 @@
         (set k (+ k 1))
       )
     )
+    (set tail_bytes 0)
   )
   (raft_compact_log SRV_RAFT base_idx base_term)
   (store64 SRV_RLOG_END (+ RLOG_HDR tail_bytes))
@@ -635,7 +771,103 @@
   (store64 SRV_RLOG_SYNCED (arrow SRV_RAFT last_index))
   (atomic_add64 SRV_RLOG_GEN 1)
   (raft_self_ack)
-  (return keep)
+  (return 1)
+)
+
+; One try of rlog_rewrite. Returns 1 when done, or 0 if a follower truncated its log
+; meanwhile (a conflicting suffix, Raft §5.3): the bytes copied so far may then be
+; of entries that no longer exist.
+;
+; Copying without RAFT_MTX is safe because a record, once written, only changes by
+; truncation (which bumps SRV_RLOG_GEN, checked after every unlocked copy) or by
+; this function, which runs on one thread at a time (the apply thread, or startup).
+; The old file stays .raftlog until the rename, holding every synced entry, and the
+; new one holds them all, synced, before the rename: a crash at any point leaves a
+; complete log under that name.
+(fn rlog_rewrite_attempt (base_idx base_term)
+  (pthread_mutex_lock RAFT_MTX)
+  (let keep (== (raft_entry_term SRV_RAFT base_idx) base_term))
+  (let src_off (load64 SRV_RLOG_END))
+  (if (&& keep (< base_idx (arrow SRV_RAFT last_index))) (set src_off (rlog_entry_offset (+ base_idx 1))))
+  (let gen (load64 SRV_RLOG_GEN))
+  (let old_fd (load64 SRV_RLOG_FD))
+  (pthread_mutex_unlock RAFT_MTX)
+  (let shift (- src_off RLOG_HDR))
+  (let path (array 512 u8))
+  (let tmp (array 520 u8))
+  (raft_file_path path "raftlog")
+  (snprintf tmp 520 "%s.new" path 0 0)
+  (let nfd (open tmp O_RDWR_CREAT_TRUNC FILE_MODE))
+  (if (< nfd 0) (fatal_exit "cannot create the compacted Raft log"))
+  (rlog_write_header nfd base_idx base_term)
+  (let chunk (calloc 1 RLOG_COPY_CHUNK))
+  (if (== chunk 0) (fatal_exit "out of memory compacting the Raft log"))
+  (let copied src_off)
+  (let unsynced 1)
+  (let read_failed 0)
+  (let round 0)
+  ; A log emptied (not keep) gets nothing copied, also of later appends
+  (while (&& keep (< round RLOG_COMPACT_MAX_ROUNDS))
+    (pthread_mutex_lock RAFT_MTX)
+    (let end (load64 SRV_RLOG_END))
+    (let same_gen (== (load64 SRV_RLOG_GEN) gen))
+    (pthread_mutex_unlock RAFT_MTX)
+    (if (|| (! same_gen) (<= (- end copied) RLOG_COMPACT_LOCKED_BYTES)) (break))
+    (if (== (rlog_copy_range old_fd nfd copied end shift chunk) 0)
+      (do
+        (set read_failed 1)
+        (break)
+      )
+    )
+    (rlog_sync_new_file nfd)
+    (set unsynced 0)
+    (set copied end)
+    (set round (+ round 1))
+  )
+  ; RAFT_SYNC_MTX: no group commit may still be syncing the old fd once it is closed
+  (pthread_mutex_lock RAFT_SYNC_MTX)
+  (pthread_mutex_lock RAFT_MTX)
+  (let done (== (load64 SRV_RLOG_GEN) gen))
+  (if done
+    (do
+      ; Nothing truncated the log, so the read itself failed
+      (if read_failed (fatal_exit "cannot read the Raft log"))
+      (let end (load64 SRV_RLOG_END))
+      (if (&& keep (> end copied))
+        (do
+          (if (== (rlog_copy_range old_fd nfd copied end shift chunk) 0) (fatal_exit "cannot read the Raft log"))
+          (set unsynced 1)
+        )
+      )
+      (if unsynced (rlog_sync_new_file nfd))
+      (rlog_swap_in nfd tmp path keep base_idx base_term src_off)
+    )
+  )
+  (pthread_mutex_unlock RAFT_MTX)
+  (pthread_mutex_unlock RAFT_SYNC_MTX)
+  (free chunk)
+  (if (! done)
+    (do
+      (close nfd)
+      (unlink tmp)
+    )
+  )
+  (return done)
+)
+
+; Replaces .raftlog with one whose log starts after base_idx (term base_term): log
+; compaction after a snapshot, or installing a leader's snapshot at startup. Entries
+; after base_idx are kept if the log holds base_idx with that term (raft_compact_log).
+; Takes RAFT_SYNC_MTX and RAFT_MTX itself, only briefly (see rlog_rewrite_attempt).
+; Returns 1, or 0 if truncations kept getting in the way and the log stays as it is
+; (the next snapshot compacts it).
+(fn rlog_rewrite (base_idx base_term)
+  (let attempt 0)
+  (while (< attempt RLOG_COMPACT_ATTEMPTS)
+    (if (rlog_rewrite_attempt base_idx base_term) (return 1))
+    (set attempt (+ attempt 1))
+  )
+  (return 0)
 )
 
 ; Total length of a valid record at buf (avail bytes) with any index, else 0.
@@ -917,7 +1149,9 @@
   (let fd (open path O_RDWR_CREAT FILE_MODE))
   (if (< fd 0) (fatal_exit "cannot open .raftredo"))
   (store64 SRV_RAFT_REDO_FD fd)
-  (fsync_data_dir)
+  ; The file may be new: its directory entry must be durable before a record in it
+  ; is relied on, as for the other Raft files
+  (raft_fsync_dir_or_die)
   (return 0)
 )
 
@@ -1204,12 +1438,19 @@
   (raft_unlock_state)
   ; Like a failed WAL fsync: the disk can no longer be trusted
   (if (== ok 0) (fatal_exit "cannot write the Raft snapshot"))
-  (pthread_mutex_lock RAFT_SYNC_MTX)
   (pthread_mutex_lock RAFT_MTX)
   (let base (raft_compaction_base index))
-  (if (> base (arrow SRV_RAFT snap_index)) (rlog_rewrite base (raft_entry_term SRV_RAFT base)))
+  (let log_base (arrow SRV_RAFT snap_index))
+  ; base is applied, so committed: its term can't change once we unlock
+  (let base_term (raft_entry_term SRV_RAFT base))
   (pthread_mutex_unlock RAFT_MTX)
-  (pthread_mutex_unlock RAFT_SYNC_MTX)
+  (if (&& (> base log_base) (== (rlog_rewrite base base_term) 0))
+    (do
+      (printf "[strata-lats] raft: snapshot at index %lld (term %lld); log not compacted (truncated meanwhile)\n" index term 0 0)
+      (fflush 0)
+      (return 1)
+    )
+  )
   (printf "[strata-lats] raft: snapshot at index %lld (term %lld); log compacted through %lld\n" index term base 0)
   (fflush 0)
   (return 1)
@@ -1458,6 +1699,22 @@
   (return 0)
 )
 
+; 1 if an RPC names our own id as its candidate/leader: we dialled ourselves, or
+; another member was started with our --raft-id. Either way it must change nothing
+; here: granting it would be our own vote counted a second time. Caller holds
+; RAFT_MTX.
+(fn raft_rpc_from_own_id (sender)
+  (if (!= sender (arrow SRV_RAFT id)) (return 0))
+  (if (== (load64 SRV_RAFT_SELF_RPC_WARNED) 0)
+    (do
+      (store64 SRV_RAFT_SELF_RPC_WARNED 1)
+      (printf "[strata-lats] raft: ignoring Raft RPCs that claim to come from our own id %lld (another member has the same --raft-id, or a --raft-peers entry leads back here)\n" sender 0 0 0)
+      (fflush 0)
+    )
+  )
+  (return 1)
+)
+
 (fn raft_handle_vote (req_id payload plen rep)
   (if (< plen 28) (return (wire_build_err rep req_id 3)))
   (let vreq (struct RaftVoteReq))
@@ -1469,14 +1726,21 @@
   (pthread_mutex_lock RAFT_MTX)
   (let old_term (arrow SRV_RAFT current_term))
   (let old_vote (arrow SRV_RAFT voted_for))
-  (if (== (raft_handle_vote_req SRV_RAFT vreq vresp) 1) (raft_reset_election_deadline))
+  (if (raft_rpc_from_own_id (arrow vreq candidate_id))
+    (do
+      (set (arrow vresp term) old_term)
+      (set (arrow vresp voter_id) (arrow SRV_RAFT id))
+      (set (arrow vresp vote_granted) 0)
+    )
+    (if (== (raft_handle_vote_req SRV_RAFT vreq vresp) 1) (raft_reset_election_deadline))
+  )
   (raft_sync_if_changed old_term old_vote)
   (pthread_mutex_unlock RAFT_MTX)
-  (wire_write_header rep OP_RAFT_VOTE_RESP req_id 13)
+  (wire_write_header rep OP_RAFT_VOTE_RESP req_id RAFT_VOTE_RESP_LEN)
   (wire_put_i64 rep 12 (arrow vresp term))
   (wire_put_u32 rep 20 (arrow vresp voter_id))
   (store8 (+ rep 24) (arrow vresp vote_granted))
-  (return 25)
+  (return (+ WIRE_HDR_SIZE RAFT_VOTE_RESP_LEN))
 )
 
 ; 1 if an entry is a leader's no-op, or holds a replicated request whose frame
@@ -1518,14 +1782,17 @@
   (let old_term (arrow SRV_RAFT current_term))
   (let old_vote (arrow SRV_RAFT voted_for))
   (let ok 0)
-  (if (== (load64 SRV_RAFT_INSTALLING) 0) (set ok (raft_follower_begin_append SRV_RAFT term leader prev_idx prev_term)))
+  ; One from our own id is rejected without adopting its term or leader (the reply
+  ; below is dropped by its sender, as it doesn't come from the member it dialled)
+  (let usable (&& (== (load64 SRV_RAFT_INSTALLING) 0) (! (raft_rpc_from_own_id leader))))
+  (if usable (set ok (raft_follower_begin_append SRV_RAFT term leader prev_idx prev_term)))
   ; A new term must be durable before any entry of it reaches the log: after a crash
   ; in between, we could lead an older term with newer entries in our log
   (raft_sync_if_changed old_term old_vote)
   ; Any append of the current term shows its leader is alive, also one we reject:
   ; finding where a divergent log matches can take longer than an election timeout,
   ; and campaigning meanwhile would depose the leader that is repairing us
-  (if (&& (== (load64 SRV_RAFT_INSTALLING) 0) (== term (arrow SRV_RAFT current_term)))
+  (if (&& usable (== term (arrow SRV_RAFT current_term)))
     (raft_reset_election_deadline)
   )
   (let verified prev_idx)
@@ -1594,39 +1861,42 @@
   (let old_vote (arrow SRV_RAFT voted_for))
   (let ok 0)
   (let installed 0)
-  (if (== (load64 SRV_RAFT_INSTALLING) 0)
-    ; prev_idx 0 always matches: this only checks the term and adopts the leader
-    (if (== (raft_follower_begin_append SRV_RAFT term leader 0 0) 1)
-      (do
-        (if (<= snap_index (arrow SRV_RAFT commit_index))
-          (do
-            ; We already hold everything the snapshot covers
-            (rlog_sync_locked)
-            (set ok 1)
-            (set installed 1)
+  ; One from our own id is refused, changing nothing (see raft_handle_append)
+  (if (! (raft_rpc_from_own_id leader))
+    (if (== (load64 SRV_RAFT_INSTALLING) 0)
+      ; prev_idx 0 always matches: this only checks the term and adopts the leader
+      (if (== (raft_follower_begin_append SRV_RAFT term leader 0 0) 1)
+        (do
+          (if (<= snap_index (arrow SRV_RAFT commit_index))
+            (do
+              ; We already hold everything the snapshot covers
+              (rlog_sync_locked)
+              (set ok 1)
+              (set installed 1)
+            )
+            (set ok (snapin_accept_chunk snap_index snap_term file_no off flags (+ payload SNAP_REQ_HDR) (- plen SNAP_REQ_HDR)))
           )
-          (set ok (snapin_accept_chunk snap_index snap_term file_no off flags (+ payload SNAP_REQ_HDR) (- plen SNAP_REQ_HDR)))
+          ; Afterwards: the time spent on the message is not time without a leader
+          (raft_reset_election_deadline)
         )
-        ; Afterwards: the time spent on the message is not time without a leader
-        (raft_reset_election_deadline)
       )
-    )
-    ; About to restart to load a snapshot: tell its sender how far that got
-    (if (&& (== term (arrow SRV_RAFT current_term)) (snapin_matches snap_index snap_term))
-      (do
-        (set ok 1)
-        (set installed (== (load64 SRV_SNAPIN_PHASE) SNAPIN_INSTALLED))
+      ; About to restart to load a snapshot: tell its sender how far that got
+      (if (&& (== term (arrow SRV_RAFT current_term)) (snapin_matches snap_index snap_term))
+        (do
+          (set ok 1)
+          (set installed (== (load64 SRV_SNAPIN_PHASE) SNAPIN_INSTALLED))
+        )
       )
     )
   )
   (raft_sync_if_changed old_term old_vote)
-  (wire_write_header rep OP_RAFT_SNAPSHOT_RESP req_id 14)
+  (wire_write_header rep OP_RAFT_SNAPSHOT_RESP req_id RAFT_SNAPSHOT_RESP_LEN)
   (wire_put_i64 rep 12 (arrow SRV_RAFT current_term))
   (wire_put_u32 rep 20 (arrow SRV_RAFT id))
   (store8 (+ rep 24) ok)
   (store8 (+ rep 25) installed)
   (pthread_mutex_unlock RAFT_MTX)
-  (return 26)
+  (return (+ WIRE_HDR_SIZE RAFT_SNAPSHOT_RESP_LEN))
 )
 
 (fn raft_handle_rpc (op req_id payload plen rep)
@@ -1659,6 +1929,29 @@
   (if (> rlen cap) (return -1))
   (if (&& (> rlen 0) (== (recv_all fd (+ resp WIRE_HDR_SIZE) rlen) 0)) (return -1))
   (return (load8 (+ resp 3)))
+)
+
+; 1 if peer_rpc returned (as rop) a reply with op, of the payload length we expect
+; (a shorter reply, e.g. from a member running another version, would leave stale
+; bytes of an earlier reply in the fields we read), from the member in slot p.
+; Another responder id means p's address reaches some other member, or us:
+; crediting its vote or ack to p would count one member twice. Called by p's peer
+; thread only.
+(fn raft_reply_valid (p rop resp op len)
+  (if (|| (!= rop op) (!= (wire_read_u32 resp 8) len)) (return 0))
+  (let from (wire_read_u32 resp RAFT_RESP_ID_OFF))
+  (if (== from p) (return 1))
+  (let warned (+ SRV_RAFT_WRONG_PEER_WARNED (* p 8)))
+  (if (== (load64 warned) 0)
+    (do
+      (store64 warned 1)
+      (printf "[strata-lats] raft: member %lld (%s) answers as member %lld; ignoring its replies (check --raft-peers and --raft-id; our id is %lld)\n" p (+ SRV_RAFT_PEER_ADDR (* p 64)) from (arrow SRV_RAFT id))
+      (fflush 0)
+    )
+  )
+  ; The caller reconnects: don't hammer the wrong server
+  (usleep RAFT_RECONNECT_US)
+  (return 0)
 )
 
 ; Peers authenticate like the CLI: OP_AUTH challenge answered with
@@ -1737,9 +2030,11 @@
   (wire_put_i64 pay 12 (arrow SRV_RAFT last_index))
   (wire_put_i64 pay 20 (raft_last_log_term SRV_RAFT))
   (pthread_mutex_unlock RAFT_MTX)
-  (if (!= (peer_rpc fd OP_RAFT_VOTE req 28 resp 64) OP_RAFT_VOTE_RESP) (return -1))
+  (let rop (peer_rpc fd OP_RAFT_VOTE req 28 resp 64))
+  (if (== (raft_reply_valid p rop resp OP_RAFT_VOTE_RESP RAFT_VOTE_RESP_LEN) 0) (return -1))
   (let vresp (struct RaftVoteResp))
   (set (arrow vresp term) (wire_read_i64 resp 12))
+  ; raft_reply_valid checked that the reply names p as the voter
   (set (arrow vresp voter_id) p)
   (set (arrow vresp vote_granted) (load8 (+ resp 24)))
   (pthread_mutex_lock RAFT_MTX)
@@ -1812,7 +2107,8 @@
   (store8 (+ pay 40) flags)
   (let sent_us (mono_us))
   (let resp (arrow s resp))
-  (if (!= (peer_rpc (arrow s fd) OP_RAFT_SNAPSHOT (arrow s req) (+ SNAP_REQ_HDR n) resp 64) OP_RAFT_SNAPSHOT_RESP)
+  (let rop (peer_rpc (arrow s fd) OP_RAFT_SNAPSHOT (arrow s req) (+ SNAP_REQ_HDR n) resp 64))
+  (if (== (raft_reply_valid (arrow s peer) rop resp OP_RAFT_SNAPSHOT_RESP RAFT_SNAPSHOT_RESP_LEN) 0)
     (return SNAP_SEND_IO)
   )
   (let rterm (wire_read_i64 resp 12))
@@ -2020,9 +2316,8 @@
   (wire_put_u32 pay 36 count)
   (pthread_mutex_unlock RAFT_MTX)
   (let sent_us (mono_us))
-  (if (!= (peer_rpc fd OP_RAFT_APPEND req pos resp 64) OP_RAFT_APPEND_RESP) (return -1))
-  ; A member running another version: don't read fields its reply doesn't have
-  (if (!= (wire_read_u32 resp 8) RAFT_APPEND_RESP_LEN) (return -1))
+  (let rop (peer_rpc fd OP_RAFT_APPEND req pos resp 64))
+  (if (== (raft_reply_valid p rop resp OP_RAFT_APPEND_RESP RAFT_APPEND_RESP_LEN) 0) (return -1))
   (let rterm (wire_read_i64 resp 12))
   (let match_idx (wire_read_i64 resp 24))
   (let success (load8 (+ resp 32)))
@@ -2266,8 +2561,8 @@
         (continue)
       )
     )
-    (raft_maybe_snapshot)
-    ; Counted in-flight like a request, so shutdown waits for a running entry
+    ; Counted in-flight like a request, so shutdown waits for a running entry or
+    ; snapshot instead of exiting with its files half-written
     (atomic_add64 SRV_INFLIGHT 1)
     (if (!= (load64 SRV_SHUTDOWN) 0)
       (do
@@ -2275,6 +2570,7 @@
         (break)
       )
     )
+    (raft_maybe_snapshot)
     (pthread_mutex_lock RAFT_MTX)
     (let next (+ (arrow SRV_RAFT last_applied) 1))
     ; A quorum without us can commit an entry before our own copy is durable, and
