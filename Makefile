@@ -95,6 +95,8 @@ lib-test: lib
 	./build/embedded_regression_test
 	$(LATTICE) compile examples/embedded_lats_test.lats -o build/embedded_lats_test
 	./build/embedded_lats_test
+	$(LATTICE) compile examples/embedded_rules_test.lats -o build/embedded_rules_test
+	./build/embedded_rules_test
 
 clean:
 	rm -rf build

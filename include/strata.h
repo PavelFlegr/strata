@@ -36,6 +36,16 @@ typedef struct {
  * Returns 0 on success, 404 if not found, 409 on constraint/conflict, 400 on invalid args. */
 int64_t strata_put(int64_t db_id, int64_t key, int64_t k1, int64_t k2,
                    const void *blob, int64_t blen);
+/* Upserts `count` rows (blobless; a rewritten row loses its blob and TTL) with the
+ * same semantics as the server's PUT_BATCH: rows are applied in chunks of up to
+ * 2500, and each chunk is all-or-nothing, crash-safe (one .txlog intent record,
+ * whatever sync_io is) and judged against CHECK/UNIQUE/FOREIGN KEY rules on its
+ * end state (so a batch may swap two unique values).
+ * A batch of more than 2500 rows is NOT atomic as a whole: if a later chunk fails
+ * (non-zero return) or the process dies, the earlier chunks stay applied. Callers
+ * that need a larger batch to be atomic must split it themselves and be able to
+ * redo or undo the chunks. Returns 0, 400 (bad key/args), 409 (rule violation or
+ * k1 < 0), 413 (too many rows for the rule check), 500 (I/O) or 503. */
 int64_t strata_put_batch(int64_t db_id, const strata_row_t *rows, int64_t count);
 int64_t strata_patch_add(int64_t db_id, int64_t key, int64_t col, int64_t delta);
 int64_t strata_get(int64_t db_id, int64_t key, int64_t *out_k1, int64_t *out_k2,
