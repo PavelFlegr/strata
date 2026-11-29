@@ -4,7 +4,6 @@ import hashlib
 import hmac
 import os
 import struct
-import subprocess
 import sys
 import tempfile
 import threading
@@ -15,9 +14,12 @@ from model_test import (OP_AUTH, OP_DELTA, OP_ERR, OP_GET, OP_MUTATE, OP_OK, OP_
                         OP_USE_DB, OP_CREATE_DB, OP_USER_AUTH, SRV_BIN, Conn, code, frame, mutate_pay,
                         name_pay, put_batch_pay)
 from odin_parity_test import chacha20_xor
+from review_regression_test import CheckedThread
+import strata_proc
 from uring_support import uring_available
 
-PORT = 17830
+# Three servers on PORT .. PORT + 2, their metrics ports 5 higher
+PORT = 18320
 SECRET = b"session-test-secret"
 OP_ENCRYPTED, OP_AUTH_CHALLENGE = 0x08, 0x88
 FROM_CLIENT, FROM_SERVER = 0, 1
@@ -25,16 +27,10 @@ FROM_CLIENT, FROM_SERVER = 0, 1
 
 def start(td, name, port, *extra):
     sock = os.path.join(td, name + ".sock")
-    proc = subprocess.Popen([SRV_BIN, "--port", str(port), "--metrics-port", str(port + 5),
-                             "--data", os.path.join(td, name + ".img"), "--unix", sock, *extra],
-                            stdout=subprocess.DEVNULL)
-    for _ in range(100):
-        try:
-            Conn(port).close()
-            return proc, sock
-        except OSError:
-            time.sleep(0.05)
-    raise AssertionError("server did not start")
+    args = [SRV_BIN, "--port", str(port), "--metrics-port", str(port + 5),
+            "--data", os.path.join(td, name + ".img"), "--unix", sock, *extra]
+    proc = strata_proc.start_server(args, port, os.path.join(td, name + ".log"))
+    return proc, sock
 
 
 def stop(proc):
@@ -159,9 +155,9 @@ def check_subscriber(td, mode):
         def write_until_done():
             other = Conn(PORT + 2)
             while not done.is_set():
-                other.rpc(OP_MUTATE, mutate_pay(1, 1, 1))
+                assert code(other.rpc(OP_MUTATE, mutate_pay(1, 1, 1))) is None, "MUTATE failed"
 
-        thread = threading.Thread(target=write_until_done)
+        thread = CheckedThread(target=write_until_done)
         thread.start()
         try:
             for _ in range(100):
@@ -177,8 +173,8 @@ def check_subscriber(td, mode):
         rows = 8000
         for first in range(0, rows, 2000):
             pay = put_batch_pay([(k + 10, k, 0) for k in range(first, first + 2000)])
-            reply = writer.rpc(OP_PUT_BATCH, pay)
-        assert code(reply) is None, code(reply)
+            error = code(writer.rpc(OP_PUT_BATCH, pay))
+            assert error is None, f"PUT_BATCH of rows {first}.. failed with {error}"
         # A whole header but only part of the payload; the rest after every delta
         request = frame(OP_GET, 99, get_pay(1))
         sub.s.sendall(request[:16])

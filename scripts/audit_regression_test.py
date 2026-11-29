@@ -8,14 +8,14 @@ import socket
 import struct
 import subprocess
 import tempfile
-import time
-
+import strata_proc
 from uring_support import uring_available
 
 MAGIC = 0x5354
 VER = 1
 OP_SUBSCRIBE = 0x02
 OP_STATS = 0x05
+OP_CHECKPOINT = 0x07
 OP_AUTH = 0x06
 OP_REPL_PULL = 0x09
 OP_CREATE_DB = 0x0B
@@ -63,19 +63,13 @@ def err_code(pay):
 
 
 def start_srv(bin_path, port, data_path, extra=()):
-    p = subprocess.Popen(
-        [bin_path, "--port", str(port), "--data", data_path, "--no-fsync", *extra],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    for _ in range(50):
-        try:
-            s = socket.create_connection(("127.0.0.1", port), timeout=1)
-            s.close()
-            return p
-        except OSError:
-            time.sleep(0.05)
-    raise RuntimeError("server failed to start")
+    """Start a server, its output in data_path + ".server.log"."""
+    args = [bin_path, "--port", str(port), "--data", data_path, "--no-fsync", *extra]
+    return strata_proc.start_server(args, port, data_path + ".server.log")
+
+
+# A shard index checkpoint (.sN.idx) holds 4 i64 columns per slot
+INDEX_BYTES_PER_SLOT = 32
 
 
 def main():
@@ -102,6 +96,12 @@ def main():
             for check_k in (16, 1600, 160000, 320000):
                 rop, rpay = rpc(s, OP_GET, rid, struct.pack(">Iq", 0, check_k)); rid += 1
                 assert rop == OP_ROW_DATA and struct.unpack(">q", rpay[8:16])[0] == check_k * 2
+            # The index lives in memory; a checkpoint writes it out at its current size,
+            # which shows the growth really happened (20,000 rows need 32,768 slots)
+            assert rpc(s, OP_CHECKPOINT, rid)[0] == OP_OK; rid += 1
+            idx_bytes = os.path.getsize(data + ".s0.idx")
+            assert idx_bytes == 32768 * INDEX_BYTES_PER_SLOT, \
+                f"shard 0 index has {idx_bytes // INDEX_BYTES_PER_SLOT} slots, expected 32,768"
             print("  [PASS] #1  Single-shard 20,000-key growth (16K->32K) preserved all keys")
 
             # No-secret AUTH followed by MUTATE must succeed (not 403 RBAC_READER)
@@ -312,10 +312,15 @@ def test_cli_rejects_bad_command_line(data):
         for extra in (["--prot", "1", "shutdown"], ["--port=1", "shutdown"], ["shutdown", "--dry-run"],
                       ["shutdown", "ping"], ["ping", "shutdown"], ["shutdwn"], [],
                       ["shutdown", "--port"], ["shutdown", "--auth-secret"],
-                      ["--auth-secret", "--port", "shutdown"], ["--auth-secret", "", "shutdown"],
+                      ["--auth-secret", "", "shutdown"],
                       *(["shutdown", "--port", bad] for bad in ("", "0", "65536", "17448x", "-1", "999999"))):
             r = subprocess.run([cli_bin, *good, *extra], capture_output=True, text=True, timeout=5)
             assert r.returncode == 2 and "usage:" in r.stdout, (extra, r.returncode, r.stdout)
+        # A secret may start with "--", so this one is "--port"; this server has no
+        # secret, so the CLI stops at the missing challenge without sending shutdown
+        r = subprocess.run([cli_bin, *good, "--auth-secret", "--port", "shutdown"],
+                           capture_output=True, text=True, timeout=5)
+        assert r.returncode == 1 and "no AUTH challenge" in r.stdout, (r.returncode, r.stdout)
         ok = subprocess.run([cli_bin, "ping", *good], capture_output=True, text=True, timeout=5)
         assert ok.returncode == 0, "a rejected command line reached the server, or flags after the command broke"
     finally:
@@ -333,29 +338,25 @@ def test_uring_bad_frame_after_send_closes(srv_bin, data):
         s = socket.create_connection(("127.0.0.1", port), timeout=5)
         n_pings = 4000
         pings = b"".join(struct.pack(">HBBII", MAGIC, VER, OP_PING, i + 1, 0) for i in range(n_pings))
-        # The server must close the connection, not wait for more input (which would
-        # hit the 5 s socket timeout). Closing with unread input sends a RST, so a
-        # reset counts as closed too. Replies built in the same pass as the bad
-        # frame are dropped, so fewer than n_pings may arrive.
+        # The server must answer every PING before the bad frame, then close the
+        # connection instead of waiting for more input (which would hit the 5 s socket
+        # timeout). It has read all input by then, so the close is a FIN, not a reset.
         got = 0
-        try:
-            s.sendall(pings + struct.pack(">HBBII", 0xDEAD, VER, OP_PING, 0, 0))
-            while True:
-                hdr = s.recv(12, socket.MSG_WAITALL)
-                if not hdr:
-                    break
-                _, _, rop, _, rlen = struct.unpack(">HBBII", hdr)
-                assert rop == OP_OK
-                recv_exact(s, rlen)
-                got += 1
-        except ConnectionResetError:
-            pass
-        assert got <= n_pings, got
+        s.sendall(pings + struct.pack(">HBBII", 0xDEAD, VER, OP_PING, 0, 0))
+        while True:
+            hdr = s.recv(12, socket.MSG_WAITALL)
+            if not hdr:
+                break
+            _, _, rop, _, rlen = struct.unpack(">HBBII", hdr)
+            assert rop == OP_OK
+            recv_exact(s, rlen)
+            got += 1
+        assert got == n_pings, f"{got} of {n_pings} PINGs before the bad frame answered"
         s.close()
     finally:
         p.terminate()
         p.wait()
-    print("  [PASS] io_uring closes the connection on a bad frame parsed after a send")
+    print("  [PASS] io_uring answers the frames before a bad one, then closes the connection")
 
 
 if __name__ == "__main__":

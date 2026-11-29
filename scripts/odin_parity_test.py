@@ -12,9 +12,9 @@ import os
 import shutil
 import socket
 import struct
-import subprocess
 import tempfile
-import time
+
+import strata_proc
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRV_BIN = os.path.join(ROOT, "build", "strata-lats-server")
@@ -138,21 +138,10 @@ def build_plan(stages):
 
 
 def start_server(td, port, extra=()):
-    p = subprocess.Popen(
-        [SRV_BIN, "--port", str(port), "--metrics-port", str(port + 1000), "--data", os.path.join(td, "d.img"), "--no-sync", *extra],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-    )
-    for _ in range(100):
-        try:
-            c = Client(port)
-            op, _ = c.rpc(OP_PING)
-            c.close()
-            if op == OP_OK:
-                return p
-        except OSError:
-            time.sleep(0.05)
-    p.kill()
-    raise RuntimeError(f"server failed to start: {p.stdout.read().decode(errors='replace')}")
+    """Start a server with its data and output ("server.log") in td."""
+    args = [SRV_BIN, "--port", str(port), "--metrics-port", str(port + 1000), "--data", os.path.join(td, "d.img"),
+            "--no-sync", *extra]
+    return strata_proc.start_server(args, port, os.path.join(td, "server.log"))
 
 
 def test_auto_index_and_plan_ir(c):

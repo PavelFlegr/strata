@@ -17,6 +17,7 @@ from model_test import (OP_ADD_CONSTRAINT, OP_DEFINE_VIEW, OP_ERR, OP_EVAL_PLAN,
                         OP_TX_READ, OP_TX_WRITE, OP_VERIFY, OP_VIEW_ROWS, PATCH_ADD, PATCH_SET, ROOT,
                         Server, Subscriber, batch_pay, code, fts, get, mutate_pay, name_pay, patch_pay,
                         put_batch_pay, rows_reply)
+from review_regression_test import CheckedThread
 
 PORT, RAFT_PORT, FAKE_PORT = 18610, 18611, 18612
 CLI_BIN = os.path.join(ROOT, "build", "strata-lats-cli")
@@ -141,7 +142,7 @@ def test_concurrent_add(server):
             assert patch(own, 50, (1, PATCH_ADD, 1), (2, PATCH_ADD, 2)) is None
         own.close()
 
-    threads = [threading.Thread(target=adder) for _ in range(8)]
+    threads = [CheckedThread(target=adder) for _ in range(8)]
     for t in threads:
         t.start()
     for t in threads:
@@ -221,7 +222,7 @@ def test_snapshot_scans(server):
             upsert(own, 15, n)
         own.close()
 
-    thread = threading.Thread(target=writer)
+    thread = CheckedThread(target=writer)
     thread.start()
     try:
         for _ in range(100):

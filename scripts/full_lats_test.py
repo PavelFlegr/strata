@@ -5,7 +5,6 @@ import hashlib
 import hmac
 import json
 import os
-import socket
 import struct
 import subprocess
 import sys
@@ -44,12 +43,11 @@ def test_full_parity(lats_bin, cli_bin):
     with tempfile.TemporaryDirectory(prefix="strata_lats_full_") as td:
         db = os.path.join(td, "prod.img")
         port, mport = 17450, 19450
-        proc = subprocess.Popen(
+        proc, s = t.start_server(
             [lats_bin, "--port", str(port), "--metrics-port", str(mport), "--data", db, "--no-fsync"],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            port, db + ".server.log",
         )
         try:
-            s = t.connect_wait(port)
 
             # 1. REGISTER_RELATION + DESCRIBE_RELATION
             reg_pay = pack_str("sessions") + struct.pack(">H", 2) + pack_str("user_id") + pack_str("exp")
@@ -131,13 +129,12 @@ def test_full_parity(lats_bin, cli_bin):
 
         # 8. HMAC-SHA256 Auth challenge-response test
         secret = b"super-secret-strata-key"
-        proc = subprocess.Popen(
-            [lats_bin, "--port", str(port + 1), "--data", os.path.join(td, "auth.img"),
-             "--auth-secret", secret.decode(), "--no-fsync"],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        auth_db = os.path.join(td, "auth.img")
+        proc, s = t.start_server(
+            [lats_bin, "--port", str(port + 1), "--data", auth_db, "--auth-secret", secret.decode(), "--no-fsync"],
+            port + 1, auth_db + ".server.log",
         )
         try:
-            s = t.connect_wait(port + 1)
             # Unauthenticated STATS must fail with 401
             op, pay = t.rpc(s, t.OP_STATS, 1)
             assert op == t.OP_ERR and struct.unpack(">I", pay)[0] == 401
@@ -173,8 +170,11 @@ if __name__ == "__main__":
     t.run_functional_and_crash_tests(lats_bin)
     test_full_parity(lats_bin, cli_bin)
     if not os.environ.get("STRATA_BENCH"):
+        print("[SKIP] full-parity benchmark: opt-in, set STRATA_BENCH=1")
         sys.exit(0)
 
     print("\n[Benchmark: Full-Parity strata-lats]")
     with tempfile.TemporaryDirectory() as td:
-        t.bench_server("strata-lats", [lats_bin, "--port", "17455", "--data", os.path.join(td, "lats.img"), "--no-fsync"], 17455)
+        db = os.path.join(td, "lats.img")
+        t.bench_server("strata-lats", [lats_bin, "--port", "17455", "--data", db, "--no-fsync"], 17455,
+                       db + ".server.log")

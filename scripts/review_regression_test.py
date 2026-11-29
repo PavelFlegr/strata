@@ -14,6 +14,7 @@ import urllib.error
 import urllib.request
 import zlib
 
+import strata_proc
 from uring_support import uring_available
 
 MAGIC = 0x5354
@@ -123,20 +124,40 @@ def tx_begin(c):
     return struct.unpack(">q", pay[:8])[0]
 
 
-def start_srv(port, data, extra=(), wait=True):
-    p = subprocess.Popen([SRV_BIN, "--port", str(port), "--data", data, "--no-fsync", *extra],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if not wait:
-        return p
-    for _ in range(100):
-        if p.poll() is not None:
-            raise RuntimeError(f"server exited with {p.returncode}")
+def start_srv(port, data, extra=(), wait=True, fsync=False):
+    """Start a server on port with data, its output in data + ".server.log".
+
+    With wait=False the process is returned right away, for tests that expect it to
+    refuse to start; the port must still be free, so the test sees this server's exit."""
+    args = [SRV_BIN, "--port", str(port), "--data", data, *extra]
+    if not fsync:
+        args.append("--no-fsync")
+    log_path = data + ".server.log"
+    if wait:
+        return strata_proc.start_server(args, port, log_path)
+    strata_proc.wait_port_free(port)
+    with open(log_path, "ab") as out:
+        return subprocess.Popen(args, stdout=out, stderr=subprocess.STDOUT)
+
+
+class CheckedThread(threading.Thread):
+    """A thread whose exception join() re-raises. Python only prints an exception that
+    ends a thread, so a failed assertion inside one would not fail the test."""
+
+    def __init__(self, target, args=()):
+        super().__init__(target=target, args=args)
+        self.error = None
+
+    def run(self):
         try:
-            socket.create_connection(("127.0.0.1", port), timeout=1).close()
-            return p
-        except OSError:
-            time.sleep(0.05)
-    raise RuntimeError("server failed to start")
+            super().run()
+        except BaseException as e:  # whatever ended the thread, join() reports it
+            self.error = e
+
+    def join(self, timeout=None):
+        super().join(timeout)
+        if self.error is not None:
+            raise self.error
 
 
 def kill(p):
@@ -226,16 +247,14 @@ def test_fts_and_batches(c):
 def test_subscriber_stream(c, port):
     sub = Conn(port)
     assert sub.rpc(OP_SUBSCRIBE)[0] == OP_OK
-    done = threading.Event()
 
     def writer():
         w = Conn(port)
         for i in range(400):
-            w.rpc(OP_MUTATE, mutate_pay(2000 + i, i))
+            assert w.rpc(OP_MUTATE, mutate_pay(2000 + i, i))[0] == OP_OK, f"MUTATE {i} failed"
         w.close()
-        done.set()
 
-    th = threading.Thread(target=writer)
+    th = CheckedThread(target=writer)
     th.start()
     pings = 0
     for _ in range(40):
@@ -595,14 +614,7 @@ def test_distinct_write_error_codes(td):
 def test_get_row_blob_consistent(td):
     # Needs real fsyncs: they widen the gap between a MUTATE's blob and row phases
     port = 17474
-    p = subprocess.Popen([SRV_BIN, "--port", str(port), "--data", os.path.join(td, "pair.img")],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    for _ in range(100):
-        try:
-            socket.create_connection(("127.0.0.1", port), timeout=1).close()
-            break
-        except OSError:
-            time.sleep(0.05)
+    p = start_srv(port, os.path.join(td, "pair.img"), fsync=True)
     w = Conn(port)
     assert w.rpc(OP_MUTATE, mutate_pay(90, 0, blob=b"v0"))[0] == OP_OK
     done = threading.Event()
@@ -616,12 +628,14 @@ def test_get_row_blob_consistent(td):
                 mixed.append((k1, b))
         r.close()
 
-    th = threading.Thread(target=reader)
+    th = CheckedThread(target=reader)
     th.start()
-    for i in range(1, 150):
-        assert w.rpc(OP_MUTATE, mutate_pay(90, i, blob=b"v%d" % i))[0] == OP_OK
-    done.set()
-    th.join()
+    try:
+        for i in range(1, 150):
+            assert w.rpc(OP_MUTATE, mutate_pay(90, i, blob=b"v%d" % i))[0] == OP_OK
+    finally:
+        done.set()
+        th.join()
     w.close()
     kill(p)
     assert not mixed, f"GET returned a row with another write's blob: {mixed[:3]}"

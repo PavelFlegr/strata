@@ -14,7 +14,7 @@ from odin_parity_test import (
     mutate_delete, mutate_upsert, parse_query_rows, start_server,
 )
 
-PORT = 17820
+PORT = 18310
 OP_SET_TTL = 0x28
 BIG_ROWS = 200_000
 
