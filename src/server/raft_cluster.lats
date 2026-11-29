@@ -2223,10 +2223,10 @@
   (let op (load8 (+ frame 3)))
   (let req_id (wire_read_u32 frame 4))
   (let plen (wire_read_u32 frame 8))
-  (let nonce (array 16 u8))
+  (let session (struct ConnSession))
   (let authed (array 8 u8))
   (let conn_db (array 8 u8))
-  (memset nonce 0 16)
+  (conn_session_init session)
   (store64 authed RBAC_ADMIN)
   (store64 conn_db db_id)
   (if (== op OP_RESERVE_IDS) (raft_guard_reserve_ids index db_id (+ frame WIRE_HDR_SIZE) plen))
@@ -2246,7 +2246,7 @@
   )
   (store64 SRV_APPLY_INDEX index)
   (store64 SRV_APPLY_TIME_MS (load64 (+ data 8)))
-  (let rlen (execute_op op req_id payload plen rep nonce authed conn_db))
+  (let rlen (execute_op op req_id payload plen rep session authed conn_db))
   (store64 SRV_APPLY_TIME_MS 0)
   (store64 SRV_APPLY_INDEX 0)
   (if (!= redo 0) (free redo))
@@ -2499,7 +2499,7 @@
   (fd i64)
   (have i64)
   (rx ptr)
-  (nonce (array 16 u8))
+  (session ConnSession)
   (authed (array 8 u8))
   (db_id (array 8 u8))
 )
@@ -2529,7 +2529,7 @@
         (if (>= have frame_len)
           (do
             (let rlen (handle_wire (load8 (+ rx 3)) (wire_read_u32 rx 4) (+ rx WIRE_HDR_SIZE) plen tx
-                                   (arrow pc nonce) (arrow pc authed) (arrow pc db_id)))
+                                   (arrow pc session) (arrow pc authed) (arrow pc db_id)))
             (if (== (send_exact fd tx rlen) 0) (break))
             (set have (- have frame_len))
             (if (> have 0) (memmove rx (+ rx frame_len) have))
@@ -2553,7 +2553,7 @@
 
 ; Takes over a ring's connection (the have bytes at buffered not yet handled).
 ; Returns 1 if a thread now owns fd; otherwise the caller still does.
-(fn raft_adopt_peer_conn (fd buffered have nonce authed db_id)
+(fn raft_adopt_peer_conn (fd buffered have (session ConnSession) authed db_id)
   (let pc (struct RaftPeerConn) (calloc 1 (sizeof RaftPeerConn)))
   (let rx (calloc 1 RX_BUF_CAP))
   (if (|| (== pc 0) (== rx 0))
@@ -2567,7 +2567,7 @@
   (set (arrow pc fd) fd)
   (set (arrow pc have) have)
   (set (arrow pc rx) rx)
-  (memcpy (arrow pc nonce) nonce 16)
+  (memcpy (arrow pc session) session (sizeof ConnSession))
   (store64 (arrow pc authed) (load64 authed))
   (store64 (arrow pc db_id) (load64 db_id))
   (let tid (array 8 u8))
