@@ -437,20 +437,25 @@ class Fuzz:
             c = self.conn()
             use_db(c, b"pipes")
 
+            errors = []
+
             def send(c=c, data=data, r=random.Random(f"{self.seed}/split/{rnd}")):
-                pos = 0
-                style = r.choice(["tiny", "mixed", "whole"])
-                while pos < len(data):
-                    if style == "whole":
-                        n = len(data)
-                    elif style == "tiny" and pos < 2000:
-                        n = r.randrange(1, 6)
-                    else:
-                        n = r.choice([r.randrange(1, 30), r.randrange(1, 5000), 70000])
-                    c.s.sendall(data[pos:pos + n])
-                    pos += n
-                    if r.random() < 0.05:
-                        time.sleep(0.001)
+                try:
+                    pos = 0
+                    style = r.choice(["tiny", "mixed", "whole"])
+                    while pos < len(data):
+                        if style == "whole":
+                            n = len(data)
+                        elif style == "tiny" and pos < 2000:
+                            n = r.randrange(1, 6)
+                        else:
+                            n = r.choice([r.randrange(1, 30), r.randrange(1, 5000), 70000])
+                        c.s.sendall(data[pos:pos + n])
+                        pos += n
+                        if r.random() < 0.05:
+                            time.sleep(0.001)
+                except BaseException as exc:
+                    errors.append(exc)
 
             t = threading.Thread(target=send)
             t.start()
@@ -469,6 +474,7 @@ class Fuzz:
                 self.stats["pipelined"] += 1
             t.join(timeout=self.timeout)
             assert not t.is_alive()
+            assert not errors, errors
             for k in range(base, base + 8):  # keep the blob arena small
                 assert code(c.rpc(OP_MUTATE, mutate_pay(k, kind=3))) is None
             c.close()

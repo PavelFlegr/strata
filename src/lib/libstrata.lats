@@ -227,8 +227,9 @@
 (fn embed_put_batch (db_id rows count)
   (let db_err (embed_check_db db_id))
   (if (!= db_err 0) (return db_err))
-  (if (|| (== rows 0) (< count 0)) (return 400))
+  (if (< count 0) (return 400))
   (if (== count 0) (return 0))
+  (if (== rows 0) (return 400))
   (let chunk_cap PUT_BATCH_MAX_ROWS)
   (if (< count chunk_cap) (set chunk_cap count))
   ; put_batch_apply takes rows in wire (big-endian) order, plus room for its sorted copy
@@ -483,7 +484,7 @@
 )
 
 (fn strata_tx_abort (tx_id)
-  (if (== (embed_enter) 0) (return 0))
+  (if (== (embed_enter) 0) (return 503))
   (pthread_mutex_lock META_MTX)
   (mvcc_abort SRV_MVCC tx_id)
   (pthread_mutex_unlock META_MTX)
@@ -493,11 +494,12 @@
 ; --- FTS, Checkpoint, Stats --------------------------------------------------
 
 (fn embed_fts_search (db_id query qlen out_keys max_out)
-  (if (!= (embed_check_db db_id) 0) (return 0))
-  (if (|| (== query 0) (<= qlen 0) (> qlen FTS_MAX_QUERY_BYTES) (== out_keys 0) (<= max_out 0)) (return 0))
+  (let db_err (embed_check_db db_id))
+  (if (!= db_err 0) (return (- 0 db_err)))
+  (if (|| (== query 0) (<= qlen 0) (> qlen FTS_MAX_QUERY_BYTES) (== out_keys 0) (<= max_out 0)) (return -400))
   (let got (array 8 u8))
   (let rows (fts_live_hits db_id query qlen -1 got))
-  (if (== rows 0) (return 0))
+  (if (== rows 0) (return -500))
   (let n (load64 got))
   (if (> n max_out) (set n max_out))
   (let i 0)
@@ -510,9 +512,9 @@
 )
 
 ; Full-text multi-word search across blobs in `db_id`. Writes matching keys into out_keys[0..max_out).
-; Returns number of matching keys (>= 0).
+; Returns number of matching keys (>= 0), or negative error code (-400/-404/-500/-503).
 (fn strata_fts_search (db_id query qlen out_keys max_out)
-  (if (== (embed_enter) 0) (return 0))
+  (if (== (embed_enter) 0) (return -503))
   (return (embed_leave (embed_fts_search db_id query qlen out_keys max_out)))
 )
 
@@ -535,12 +537,25 @@
   (return (embed_leave (embed_checkpoint)))
 )
 
+(fn embed_count ()
+  (let total 0)
+  (let s 0)
+  (while (< s NUM_SHARDS)
+    (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) s))
+    (pthread_rwlock_rdlock (arrow sh rwlock))
+    (set total (+ total (arrow (arrow sh idx) len)))
+    (pthread_rwlock_unlock (arrow sh rwlock))
+    (set s (+ s 1))
+  )
+  (return total)
+)
+
 (fn strata_count ()
-  (if (== (embed_enter) 0) (return 0))
-  (return (embed_leave (total_post_count)))
+  (if (== (embed_enter) 0) (return -503))
+  (return (embed_leave (embed_count)))
 )
 
 (fn strata_epoch ()
-  (if (== (embed_enter) 0) (return 0))
+  (if (== (embed_enter) 0) (return -503))
   (return (embed_leave (load64 SRV_EPOCH)))
 )

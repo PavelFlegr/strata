@@ -67,6 +67,7 @@
 ; --- Open-Addressed Hash Table ---
 
 (fn hash_lookup_slot (st key)
+  (if (|| (< key 0) (>= key 0x7FFFFFFFFFFFFFFF)) (return -1))
   (let keys (load64 (+ st 0)))
   (let mask (load64 (+ st 32)))
   (let cap (load64 (+ st 24)))
@@ -101,6 +102,7 @@
 )
 
 (fn hash_upsert_raw (st key val aux check_nonneg log_wal)
+  (if (|| (< key 0) (>= key 0x7FFFFFFFFFFFFFFF)) (return -2))
   (if (&& (!= check_nonneg 0) (< val 0)) (return -2))
   (if (!= log_wal 0)
     (do
@@ -198,6 +200,7 @@
 )
 
 (fn hash_delete_raw (st key log_wal)
+  (if (|| (< key 0) (>= key 0x7FFFFFFFFFFFFFFF)) (return -2))
   (if (!= log_wal 0)
     (do
       (let wbuf (load64 (+ st 96)))
@@ -217,6 +220,7 @@
 
 ; Tombstone-free delete for in-memory tables (see hash_remove_slot).
 (fn hash_delete_shift (st key)
+  (if (|| (< key 0) (>= key 0x7FFFFFFFFFFFFFFF)) (return -2))
   (let slot (hash_lookup_slot st key))
   (if (< slot 0) (return 0))
   (hash_remove_slot st slot)
@@ -238,6 +242,7 @@
     (let v (bswap64 (load64 (+ p 8))))
     (let a (bswap64 (load64 (+ p 16))))
     (let r (hash_upsert_raw st k v a 1 1))
+    (if (< r 0) (return r))
     (if (> r 0) (set inserted (+ inserted 1)))
     (set i (+ i 1))
   )
@@ -336,7 +341,7 @@
   (let arena (load64 (+ st 56)))
   (let alen (load64 (+ st 64)))
   (let acap (load64 (+ st 72)))
-  (if (|| (== arena 0) (> (+ alen dlen) acap)) (return -4))
+  (if (|| (== arena 0) (< dlen 0) (> dlen 0xFFFFFF) (< alen 0) (> alen 0x7FFFFFFFFF) (> dlen (- acap alen))) (return -4))
   ; The bytes go past arena_len first and are only claimed (arena_len advanced) once
   ; the index has accepted the handle; a full index must not leak arena space.
   (if (> dlen 0) (mem_copy (+ arena alen) data dlen))

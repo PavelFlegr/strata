@@ -25,13 +25,18 @@ func runPipe(label, dsn string) {
 		fmt.Printf("%s: connect err: %v\n", label, err)
 		return
 	}
-	_, _ = seedConn.Exec(ctx, `CREATE TABLE IF NOT EXISTS strata_pipe_bench (k0 BIGINT PRIMARY KEY, k1 BIGINT NOT NULL, k2 BIGINT NOT NULL)`)
+	if _, err := seedConn.Exec(ctx, `CREATE TABLE IF NOT EXISTS strata_pipe_bench (k0 BIGINT PRIMARY KEY, k1 BIGINT NOT NULL, k2 BIGINT NOT NULL)`); err != nil {
+		panic(err)
+	}
 	var cnt int64
-	_ = seedConn.QueryRow(ctx, `SELECT count(*) FROM strata_pipe_bench`).Scan(&cnt)
+	if err := seedConn.QueryRow(ctx, `SELECT count(*) FROM strata_pipe_bench`).Scan(&cnt); err != nil {
+		panic(err)
+	}
 	if cnt < nRows {
-		_, _ = seedConn.Exec(ctx, `TRUNCATE strata_pipe_bench`)
-		_, err = seedConn.Exec(ctx, `INSERT INTO strata_pipe_bench SELECT g, g*2, g*3 FROM generate_series(1, 30000) g`)
-		if err != nil {
+		if _, err := seedConn.Exec(ctx, `TRUNCATE strata_pipe_bench`); err != nil {
+			panic(err)
+		}
+		if _, err := seedConn.Exec(ctx, `INSERT INTO strata_pipe_bench SELECT g, g*2, g*3 FROM generate_series(1, 30000) g`); err != nil {
 			panic(err)
 		}
 	}
@@ -152,6 +157,10 @@ func runUnpipelinedAndMutate(dsn string) {
 }
 
 func main() {
+	if len(os.Args) == 2 {
+		fmt.Fprintln(os.Stderr, "usage: pg_pipe_bench [unix_dsn tcp_dsn]")
+		os.Exit(1)
+	}
 	if len(os.Args) >= 3 {
 		runPipe("Pipelined GET (AF_UNIX)", os.Args[1])
 		runPipe("Pipelined GET (AF_INET TCP)", os.Args[2])

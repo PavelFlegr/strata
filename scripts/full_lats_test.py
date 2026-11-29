@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Full production parity E2E test for strata-lats-server, with Odin strata-cli interop when
-its binary exists and a benchmark when STRATA_BENCH=1."""
+"""Full production parity E2E test for strata-lats-server and strata-lats-cli,
+with a benchmark when STRATA_BENCH=1."""
 import hashlib
 import hmac
 import json
@@ -113,14 +113,13 @@ def test_full_parity(lats_bin, cli_bin):
                 body = json.loads(resp.read().decode())
                 assert body["status"] == "ok" and body["posts"] == 4
 
-            # 7. Real Odin `strata-cli` TCP interop: lossless CRC32 `export`!
-            if os.path.exists(cli_bin):
-                stbk = os.path.join(td, "backup.stbk")
-                r3 = subprocess.run([cli_bin, "--port", str(port), "export", stbk], capture_output=True, text=True, check=True)
-                assert os.path.exists(stbk) and os.path.getsize(stbk) > 40
-                print(f"  strata-cli export -> {r3.stdout.strip()}")
-            else:
-                print(f"[SKIP] Odin strata-cli export interop ({cli_bin} not found; set STRATA_ODIN_CLI)")
+            # 7. Native `strata-lats-cli` TCP interop: stats + verify
+            assert os.path.exists(cli_bin), f"strata-lats-cli not found: {cli_bin}"
+            r_stats = subprocess.run([cli_bin, "--port", str(port), "stats"], capture_output=True, text=True, check=True)
+            assert "posts=4" in r_stats.stdout, r_stats.stdout
+            r_verify = subprocess.run([cli_bin, "--port", str(port), "verify"], capture_output=True, text=True, check=True)
+            assert "corrupted=0" in r_verify.stdout, r_verify.stdout
+            print(f"  strata-lats-cli -> {r_stats.stdout.strip()} | {r_verify.stdout.strip()}")
 
             t.rpc(s, t.OP_SHUTDOWN, 99)
             s.close()
@@ -151,6 +150,12 @@ def test_full_parity(lats_bin, cli_bin):
             # Authenticated STATS succeeds!
             op, _ = t.rpc(s, t.OP_STATS, 4)
             assert op == t.OP_STATS_DATA
+            # Authenticated CLI stats succeeds too
+            r_auth = subprocess.run(
+                [cli_bin, "--port", str(port + 1), "--auth-secret", secret.decode(), "stats"],
+                capture_output=True, text=True, check=True,
+            )
+            assert "STATS " in r_auth.stdout, r_auth.stdout
             t.rpc(s, t.OP_SHUTDOWN, 5)
             s.close()
             proc.wait(timeout=3)
@@ -163,21 +168,13 @@ def test_full_parity(lats_bin, cli_bin):
 if __name__ == "__main__":
     repo = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
     lats_bin = os.environ.get("STRATA_LATS_BIN", os.path.join(repo, "build", "strata-lats-server"))
-    # Optional Odin implementation (sibling ../strata checkout) for interop and comparison
-    odin_build = os.path.join(repo, "..", "strata", "build")
-    odin_bin = os.environ.get("STRATA_ODIN_BIN", os.path.join(odin_build, "strata-server"))
-    cli_bin = os.environ.get("STRATA_ODIN_CLI", os.path.join(odin_build, "strata-cli"))
+    cli_bin = os.environ.get("STRATA_LATS_CLI", os.path.join(repo, "build", "strata-lats-cli"))
 
     t.run_functional_and_crash_tests(lats_bin)
     test_full_parity(lats_bin, cli_bin)
     if not os.environ.get("STRATA_BENCH"):
-        print("[SKIP] benchmarks (set STRATA_BENCH=1)")
         sys.exit(0)
 
-    print("\n[Head-to-Head: Full-Parity strata-lats (single-recv) vs strata-odin]")
+    print("\n[Benchmark: Full-Parity strata-lats]")
     with tempfile.TemporaryDirectory() as td:
         t.bench_server("strata-lats", [lats_bin, "--port", "17455", "--data", os.path.join(td, "lats.img"), "--no-fsync"], 17455)
-        if os.path.exists(odin_bin):
-            t.bench_server("strata-odin", [odin_bin, "--port", "17456", "--data", os.path.join(td, "odin.img"), "--no-sync"], 17456)
-        else:
-            print(f"[SKIP] strata-odin benchmark ({odin_bin} not found; set STRATA_ODIN_BIN)")

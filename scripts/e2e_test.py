@@ -208,23 +208,12 @@ if __name__ == "__main__":
     lat_bin = os.path.join(repo, "build", "strata-lats-server")
     run_functional_and_crash_tests(lat_bin)
     if not os.environ.get("STRATA_BENCH"):
-        print("[SKIP] benchmarks (set STRATA_BENCH=1)")
         sys.exit(0)
-    # Optional Odin implementation to compare against (sibling ../strata checkout)
-    odin_bin = os.environ.get("STRATA_ODIN_BIN", os.path.join(repo, "..", "strata", "build", "strata-server"))
 
-    print("\n[Head-to-Head Benchmark: --no-fsync, single TCP client, 20k PUT_BATCH + 10k GET + 1k MUTATE]")
+    print("\n[Benchmark: --no-fsync, single TCP client, 20k PUT_BATCH + 10k GET + 1k MUTATE]")
     with tempfile.TemporaryDirectory(prefix="strata_bench_") as td:
         bench_server(
             "strata-lattice",
             [lat_bin, "--port", "17434", "--data", os.path.join(td, "lat.img"), "--no-fsync"],
             17434,
         )
-        if os.path.exists(odin_bin):
-            bench_server(
-                "strata-odin",
-                [odin_bin, "--port", "17435", "--data", os.path.join(td, "odin.img"), "--no-sync"],
-                17435,
-            )
-        else:
-            print(f"[SKIP] strata-odin benchmark ({odin_bin} not found; set STRATA_ODIN_BIN)")

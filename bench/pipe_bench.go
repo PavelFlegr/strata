@@ -32,6 +32,25 @@ func dialTCP(addr string) *net.TCPConn {
 	return tc
 }
 
+func readReply(c *net.TCPConn, hdr *[12]byte, body []byte) (byte, uint32) {
+	if _, err := io.ReadFull(c, hdr[:]); err != nil {
+		panic(err)
+	}
+	if magic := binary.BigEndian.Uint16(hdr[0:2]); magic != pMagic {
+		panic(fmt.Sprintf("bad reply magic: 0x%x", magic))
+	}
+	rlen := binary.BigEndian.Uint32(hdr[8:12])
+	if int(rlen) > len(body) {
+		panic(fmt.Sprintf("reply payload too large: %d > %d", rlen, len(body)))
+	}
+	if rlen > 0 {
+		if _, err := io.ReadFull(c, body[:rlen]); err != nil {
+			panic(err)
+		}
+	}
+	return hdr[3], rlen
+}
+
 func seedRows(addr string, n int) {
 	c := dialTCP(addr)
 	defer c.Close()
@@ -57,18 +76,19 @@ func seedRows(addr string, n int) {
 		if _, err := c.Write(batch); err != nil {
 			panic(err)
 		}
-		if _, err := io.ReadFull(c, hdr[:]); err != nil {
-			panic(err)
-		}
-		rlen := binary.BigEndian.Uint32(hdr[8:12])
-		if _, err := io.ReadFull(c, rep[:rlen]); err != nil {
-			panic(err)
+		op, _ := readReply(c, &hdr, rep[:])
+		if op != pOpOk {
+			panic(fmt.Sprintf("seed PUT_BATCH failed: op=0x%x", op))
 		}
 		rid++
 	}
 }
 
 func main() {
+	if len(os.Args) < 3 {
+		fmt.Fprintln(os.Stderr, "usage: pipe_bench <async_addr> <sync_addr>")
+		os.Exit(1)
+	}
 	asyncAddr := os.Args[1]
 	syncAddr := os.Args[2]
 	nRows := 30000
@@ -78,16 +98,19 @@ func main() {
 	{
 		const threads = 16
 		const perThr = 10000
+		conns := make([]*net.TCPConn, threads)
+		for th := 0; th < threads; th++ {
+			conns[th] = dialTCP(asyncAddr)
+		}
 		var wg sync.WaitGroup
 		t0 := time.Now()
 		for th := 0; th < threads; th++ {
 			wg.Add(1)
-			go func(tid int) {
+			go func(tid int, c *net.TCPConn) {
 				defer wg.Done()
-				c := dialTCP(asyncAddr)
-				defer c.Close()
 				var pkt [24]byte
-				var rep [38]byte
+				var hdr [12]byte
+				var body [64]byte
 				for i := 0; i < perThr; i++ {
 					k := int64(((tid*7919 + i*1009) % nRows) + 1)
 					binary.BigEndian.PutUint16(pkt[0:2], pMagic)
@@ -100,17 +123,18 @@ func main() {
 					if _, err := c.Write(pkt[:]); err != nil {
 						panic(err)
 					}
-					if _, err := io.ReadFull(c, rep[:]); err != nil {
-						panic(err)
-					}
-					if rep[3] != pOpRow {
-						panic("bad reply")
+					op, _ := readReply(c, &hdr, body[:])
+					if op != pOpRow {
+						panic(fmt.Sprintf("bad reply: op=0x%x", op))
 					}
 				}
-			}(th)
+			}(th, conns[th])
 		}
 		wg.Wait()
 		dt := time.Since(t0)
+		for _, c := range conns {
+			_ = c.Close()
+		}
 		fmt.Printf("  16-Client Concurrent GET (unpipelined):  %10.0f ops/s (%.2f ms)\n",
 			float64(threads*perThr)/dt.Seconds(), dt.Seconds()*1000)
 	}
@@ -120,16 +144,19 @@ func main() {
 		const threads = 16
 		const pipe = 64
 		const rounds = 1562 // 16 * 64 * 1562 = 1,599,488 ops
+		conns := make([]*net.TCPConn, threads)
+		for th := 0; th < threads; th++ {
+			conns[th] = dialTCP(asyncAddr)
+		}
 		var wg sync.WaitGroup
 		t0 := time.Now()
 		for th := 0; th < threads; th++ {
 			wg.Add(1)
-			go func(tid int) {
+			go func(tid int, c *net.TCPConn) {
 				defer wg.Done()
-				c := dialTCP(asyncAddr)
-				defer c.Close()
 				tx := make([]byte, pipe*24)
-				rx := make([]byte, pipe*38)
+				var hdr [12]byte
+				var body [64]byte
 				for r := 0; r < rounds; r++ {
 					for p := 0; p < pipe; p++ {
 						k := int64(((tid*7919 + (r*pipe+p)*1009) % nRows) + 1)
@@ -145,19 +172,20 @@ func main() {
 					if _, err := c.Write(tx); err != nil {
 						panic(err)
 					}
-					if _, err := io.ReadFull(c, rx); err != nil {
-						panic(err)
-					}
 					for p := 0; p < pipe; p++ {
-						if rx[p*38+3] != pOpRow {
-							panic("bad pipe reply")
+						op, _ := readReply(c, &hdr, body[:])
+						if op != pOpRow {
+							panic(fmt.Sprintf("bad pipe reply: op=0x%x", op))
 						}
 					}
 				}
-			}(th)
+			}(th, conns[th])
 		}
 		wg.Wait()
 		dt := time.Since(t0)
+		for _, c := range conns {
+			_ = c.Close()
+		}
 		total := threads * pipe * rounds
 		fmt.Printf("  16-Client PIPELINED GET (depth=64):      %10.0f ops/s (%d ops in %.2f ms)\n",
 			float64(total)/dt.Seconds(), total, dt.Seconds()*1000)
@@ -167,16 +195,19 @@ func main() {
 	{
 		const threads = 16
 		const perThr = 200
+		conns := make([]*net.TCPConn, threads)
+		for th := 0; th < threads; th++ {
+			conns[th] = dialTCP(syncAddr)
+		}
 		var wg sync.WaitGroup
 		t0 := time.Now()
 		for th := 0; th < threads; th++ {
 			wg.Add(1)
-			go func(tid int) {
+			go func(tid int, c *net.TCPConn) {
 				defer wg.Done()
-				c := dialTCP(syncAddr)
-				defer c.Close()
 				pkt := make([]byte, 12+39)
-				var rep [36]byte
+				var hdr [12]byte
+				var body [64]byte
 				for i := 0; i < perThr; i++ {
 					id := int64(tid*10000 + i + 1)
 					binary.BigEndian.PutUint16(pkt[0:2], pMagic)
@@ -198,17 +229,18 @@ func main() {
 					if _, err := c.Write(pkt); err != nil {
 						panic(err)
 					}
-					if _, err := io.ReadFull(c, rep[:]); err != nil {
-						panic(err)
-					}
-					if rep[3] != pOpOk {
-						panic("bad sync mut reply")
+					op, _ := readReply(c, &hdr, body[:])
+					if op != pOpOk {
+						panic(fmt.Sprintf("bad sync mut reply: op=0x%x", op))
 					}
 				}
-			}(th)
+			}(th, conns[th])
 		}
 		wg.Wait()
 		dt := time.Since(t0)
+		for _, c := range conns {
+			_ = c.Close()
+		}
 		total := threads * perThr
 		fmt.Printf("  16-Client REAL-NVMe Durable MUTATE:      %10.0f ops/s (%d ops in %.2f ms)\n",
 			float64(total)/dt.Seconds(), total, dt.Seconds()*1000)

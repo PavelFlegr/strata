@@ -4,6 +4,8 @@
 
 (import "../src/lib/libstrata.lats")
 
+(extern getpid () -> i32)
+
 (global FAILURES 8)
 
 (fn expect_eq (what got want)
@@ -69,8 +71,12 @@
 )
 
 (fn main ()
-  (let path "/tmp/strata_embed_rules_test.img")
-  (system "rm -f /tmp/strata_embed_rules_test.img*")
+  (let pid (getpid))
+  (let path (array 128 u8))
+  (let rm_cmd (array 160 u8))
+  (snprintf path 128 "/tmp/strata_embed_rules_test_%lld.img" pid 0 0)
+  (snprintf rm_cmd 160 "rm -f /tmp/strata_embed_rules_test_%lld.img*" pid 0 0)
+  (system rm_cmd)
   (if (!= (strata_open path 0) 0)
     (do
       (printf "[FAIL] strata_open\n")
@@ -80,7 +86,7 @@
   (test_put_batch_unique (strata_create_db "uniq"))
   (test_ttl_on_referenced_row (strata_create_db "fk"))
   (strata_close)
-  (system "rm -f /tmp/strata_embed_rules_test.img*")
+  (system rm_cmd)
   (if (!= (load64 FAILURES) 0)
     (do
       (printf "[FAIL] embedded rules tests: %lld failure(s)\n" (load64 FAILURES))

@@ -86,6 +86,15 @@ static void test_open_failures(const char *dir) {
         return;
     }
     pid_t child = fork();
+    if (child < 0) {
+        perror("fork");
+        failures++;
+        close(ready[0]);
+        close(ready[1]);
+        close(done[0]);
+        close(done[1]);
+        return;
+    }
     if (child == 0) {
         char status = strata_open(path, 0) == 0 ? 'y' : 'n';
         if (write(ready[1], &status, 1) != 1) _exit(1);
@@ -123,7 +132,19 @@ static void test_uncreated_db_id(void) {
     EXPECT_EQ(strata_get(db, 1, &k1, &k2, NULL, 0, NULL), 404);
     EXPECT_EQ(strata_delete(db, 1), 404);
     EXPECT_EQ(strata_set_ttl(db, 1, 1000), 404);
-    EXPECT_EQ(strata_fts_search(db, "x", 1, keys, 4), 0);
+    EXPECT_EQ(strata_fts_search(db, "x", 1, keys, 4), -404);
+    EXPECT_EQ(strata_fts_search(-1, "x", 1, keys, 4), -400);
+    EXPECT_EQ(strata_fts_search(64, "x", 1, keys, 4), -400);
+    EXPECT_EQ(strata_fts_search(0, NULL, 1, keys, 4), -400);
+    EXPECT_EQ(strata_fts_search(0, "x", 0, keys, 4), -400);
+    EXPECT_EQ(strata_fts_search(0, "x", -1, keys, 4), -400);
+    EXPECT_EQ(strata_fts_search(0, "x", 1025, keys, 4), -400);
+    EXPECT_EQ(strata_fts_search(0, "x", 1, NULL, 4), -400);
+    EXPECT_EQ(strata_fts_search(0, "x", 1, keys, 0), -400);
+    EXPECT_EQ(strata_put_batch(0, NULL, 0), 0);
+    EXPECT_EQ(strata_put_batch(0, NULL, 1), 400);
+    EXPECT_EQ(strata_put_batch(0, NULL, -1), 400);
+    EXPECT_EQ(strata_put_batch(db, NULL, 0), 404);
     int64_t tx = strata_tx_begin();
     EXPECT_EQ(strata_tx_read(tx, db, 1, &k1, &k2), 404);
     EXPECT_EQ(strata_tx_write(tx, db, 1, 2, 3), 404);
@@ -167,21 +188,58 @@ static void *get_until_closed(void *arg) {
     }
 }
 
-/* strata_close waits for calls in flight; calls after it get 503 */
+/* strata_close waits for calls in flight; calls after it get 503/-503 */
 static void test_close_while_calls_run(const char *path) {
     enum { THREADS = 4 };
     pthread_t threads[THREADS];
     int64_t bad[THREADS] = {0};
-    for (int i = 0; i < THREADS; i++) pthread_create(&threads[i], NULL, get_until_closed, &bad[i]);
+    int started = 0;
+    for (int i = 0; i < THREADS; i++) {
+        int rc = pthread_create(&threads[i], NULL, get_until_closed, &bad[i]);
+        EXPECT_EQ(rc, 0);
+        if (rc == 0) {
+            started++;
+        } else {
+            break;
+        }
+    }
     usleep(20000);
     EXPECT_EQ(strata_close(), 0);
-    for (int i = 0; i < THREADS; i++) {
+    for (int i = 0; i < started; i++) {
         pthread_join(threads[i], NULL);
         EXPECT_EQ(bad[i], 0);
     }
+    int64_t keys[4] = {0};
     EXPECT_EQ(strata_put(0, 1, 1, 1, NULL, 0), 503);
     EXPECT_EQ(strata_tx_begin(), 0);
+    EXPECT_EQ(strata_tx_abort(1), 503);
+    EXPECT_EQ(strata_fts_search(0, "x", 1, keys, 4), -503);
+    EXPECT_EQ(strata_count(), -503);
+    EXPECT_EQ(strata_epoch(), -503);
     EXPECT_EQ(strata_open(path, 0), 0);
+}
+
+/* Closing one database and opening a different path must isolate all state */
+static void test_reopen_second_db_path(const char *dir, const char *path1) {
+    char path2[256];
+    snprintf(path2, sizeof(path2), "%s/second.img", dir);
+
+    EXPECT_EQ(strata_put(0, 500, 11, 22, NULL, 0), 0);
+    EXPECT_EQ(strata_close(), 0);
+
+    EXPECT_EQ(strata_open(path2, 0), 0);
+    int64_t k1 = 0, k2 = 0;
+    EXPECT_EQ(strata_get(0, 500, &k1, &k2, NULL, 0, NULL), 404);
+    EXPECT_EQ(strata_count(), 0);
+    EXPECT_EQ(strata_put(0, 501, 33, 44, NULL, 0), 0);
+    EXPECT_EQ(strata_count(), 1);
+    EXPECT_EQ(strata_close(), 0);
+
+    EXPECT_EQ(strata_open(path1, 0), 0);
+    EXPECT_EQ(strata_get(0, 500, &k1, &k2, NULL, 0, NULL), 0);
+    EXPECT_EQ(k1, 11);
+    EXPECT_EQ(k2, 22);
+    EXPECT_EQ(strata_get(0, 501, &k1, &k2, NULL, 0, NULL), 404);
 }
 
 int main(void) {
@@ -203,6 +261,7 @@ int main(void) {
     test_uncreated_db_id();
     test_blob_args();
     test_close_while_calls_run(path);
+    test_reopen_second_db_path(dir, path);
     EXPECT_EQ(strata_close(), 0);
 
     char cmd[320];

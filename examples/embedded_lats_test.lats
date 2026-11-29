@@ -5,14 +5,20 @@
 
 (import "../src/lib/libstrata.lats")
 
+(extern getpid () -> i32)
+
 (fn fail (msg)
   (printf "[FAIL] %s\n" msg)
   (exit 1)
 )
 
 (fn main ()
-  (let path "/tmp/strata_embed_lats_test.img")
-  (system "rm -f /tmp/strata_embed_lats_test.img*")
+  (let pid (getpid))
+  (let path (array 128 u8))
+  (let rm_cmd (array 160 u8))
+  (snprintf path 128 "/tmp/strata_embed_lats_test_%lld.img" pid 0 0)
+  (snprintf rm_cmd 160 "rm -f /tmp/strata_embed_lats_test_%lld.img*" pid 0 0)
+  (system rm_cmd)
 
   (if (!= (strata_open path 0) 0) (fail "strata_open"))
 
@@ -56,7 +62,7 @@
   (if (|| (!= (load64 k1) 111) (!= (load64 k2) 222)) (fail "tx row values"))
 
   (strata_close)
-  (system "rm -f /tmp/strata_embed_lats_test.img*")
+  (system rm_cmd)
   (printf "[PASS] Embedded pure Lattice (.lats) library mode\n")
   (return 0)
 )

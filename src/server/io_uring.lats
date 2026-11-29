@@ -2,6 +2,7 @@
 
 (extern syscall (num a1 a2 a3 a4 a5 a6))
 (extern mmap (addr length prot flags fd offset))
+(extern munmap (addr length) -> i32)
 (extern close (fd) -> i32)
 (extern memset (p v n))
 
@@ -38,6 +39,7 @@
   (cq_mask i64)
   (cqes ptr)
   (pending_sq i64)
+  (pending_cq i64)
 )
 
 (fn uring_init ((u IoUring) entries)
@@ -47,6 +49,7 @@
   (if (< fd 0) (return 0))
   (set (arrow u ring_fd) fd)
   (set (arrow u pending_sq) 0)
+  (set (arrow u pending_cq) 0)
   (let sq_entries (load32 (+ params 0)))
   (let cq_entries (load32 (+ params 4)))
   (let sq_off_head (load32 (+ params 40)))
@@ -65,6 +68,9 @@
   (let sqe_ptr (mmap 0 sqes_sz URING_PROT_RW URING_MAP_SHARED fd IORING_OFF_SQES))
   (if (|| (== sq_ptr -1) (== cq_ptr -1) (== sqe_ptr -1))
     (do
+      (if (!= sq_ptr -1) (munmap sq_ptr sq_ring_sz))
+      (if (!= cq_ptr -1) (munmap cq_ptr cq_ring_sz))
+      (if (!= sqe_ptr -1) (munmap sqe_ptr sqes_sz))
       (close fd)
       (return 0)
     )
@@ -89,11 +95,32 @@
 (fn uring_seq_add (seq n) (return (& (+ seq n) 0xFFFFFFFF)))
 (fn uring_seq_distance (newer older) (return (& (- newer older) 0xFFFFFFFF)))
 
+; Publishes n consumed CQEs to the kernel so a full CQ can drain before
+; submitting more SQEs.
+(fn uring_cq_advance ((u IoUring) n)
+  (if (|| (<= n 0) (== (arrow u cq_head) 0)) (return 0))
+  (let new_head (uring_seq_add (load32 (arrow u cq_head)) n))
+  (mfence)
+  (store32 (arrow u cq_head) new_head)
+  (return 0)
+)
+
+(fn uring_cq_flush ((u IoUring))
+  (if (> (arrow u pending_cq) 0)
+    (do
+      (uring_cq_advance u (arrow u pending_cq))
+      (set (arrow u pending_cq) 0)
+    )
+  )
+  (return 0)
+)
+
 (fn uring_get_sqe ((u IoUring))
   (let tail (load32 (arrow u sq_tail)))
   (let head (load32 (arrow u sq_head)))
   (if (> (uring_seq_distance (+ tail (arrow u pending_sq)) head) (arrow u sq_mask))
     (do
+      (uring_cq_flush u)
       (uring_submit_and_wait u 0)
       (set tail (load32 (arrow u sq_tail)))
       (set head (load32 (arrow u sq_head)))
@@ -173,10 +200,10 @@
 
 ; Publishes the SQEs prepared since the last call and submits every published SQE
 ; the kernel hasn't consumed yet. io_uring_enter may consume fewer than asked
-; (partial submission) or none (-EAGAIN, -EBUSY while the CQ overflows); those
+; (partial submission) or none (EAGAIN, EBUSY while the CQ overflows); those
 ; stay between sq_head and sq_tail, so counting from sq_head retries them on the
 ; next call instead of leaving them stuck in the ring.
-; Returns io_uring_enter's result (SQEs consumed, or -errno).
+; Returns io_uring_enter's result (SQEs consumed, or -1 with errno set).
 (fn uring_submit_and_wait ((u IoUring) min_complete)
   (if (> (arrow u pending_sq) 0)
     (do

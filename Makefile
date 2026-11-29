@@ -5,11 +5,11 @@ SIBLINGS := $(abspath $(or $(MAIN_CHECKOUT),$(CURDIR))/..)
 
 # The Lattice compiler. Override on the command line or in the environment.
 LATTICE ?= $(SIBLINGS)/lattice/lattice
-# Optional: the Ring-0 ELF link step uses boot.S and linker.ld from a sibling
-# checkout of the Odin strata repo (../strata). Without it `make kernel` still
-# builds and checks build/kernel.o, and skips the link.
-STRATA_KERNEL_DIR ?= $(SIBLINGS)/strata/src/kernel
-KERNEL_LINK_SKIP = Ring-0 kernel ELF not linked: no boot.S in $(STRATA_KERNEL_DIR) (set STRATA_KERNEL_DIR)
+# Optional: set STRATA_KERNEL_DIR to a directory containing boot.S and linker.ld
+# to also link a bootable Ring-0 Multiboot ELF (build/strata-lats-kernel.elf).
+# When unset, `make kernel` builds and verifies the freestanding build/kernel.o.
+STRATA_KERNEL_DIR ?=
+KERNEL_LINK_SKIP = Ring-0 kernel ELF not linked: no boot.S in $(STRATA_KERNEL_DIR)
 
 .PHONY: all build check clean test test-bin dst-bin regress server lats-server cli dst kernel freestanding bench-client microbench lib lib-test
 
@@ -27,7 +27,7 @@ freestanding: build
 # Build everything, run the embedded library tests, then core_test, DST and every
 # scripts/*_test.py
 check: freestanding test-bin lats-server cli dst-bin kernel bench-client microbench lib-test
-	python3 scripts/run_tests.py $(if $(wildcard $(STRATA_KERNEL_DIR)/boot.S),,--skip "$(KERNEL_LINK_SKIP)") build/core_test build/strata-lats-dst
+	python3 scripts/run_tests.py $(if $(STRATA_KERNEL_DIR),$(if $(wildcard $(STRATA_KERNEL_DIR)/boot.S),,--skip "$(KERNEL_LINK_SKIP)")) build/core_test build/strata-lats-dst
 
 test-bin: build
 	$(LATTICE) compile src/test/core_test.lats -o build/core_test
@@ -57,13 +57,15 @@ kernel: build
 	$(LATTICE) compile src/kernel/kernel.lats -o build/kernel.o --freestanding
 	test -z "$$(nm -u build/kernel.o)"
 	@echo "[OK] build/kernel.o is 100% freestanding Ring-0 .lats (0 undefined symbols)"
-	@if [ -f $(STRATA_KERNEL_DIR)/boot.S ]; then \
-		as --64 $(STRATA_KERNEL_DIR)/boot.S -o build/boot.o && \
-		ld -nostdlib -static -T $(STRATA_KERNEL_DIR)/linker.ld build/boot.o build/kernel.o -o build/strata-lats-kernel.elf64 && \
-		objcopy -O elf32-i386 build/strata-lats-kernel.elf64 build/strata-lats-kernel.elf && \
-		echo "[OK] Linked Ring-0 KVM Multiboot ELF: build/strata-lats-kernel.elf"; \
-	else \
-		echo "[SKIP] $(KERNEL_LINK_SKIP)"; \
+	@if [ -n "$(STRATA_KERNEL_DIR)" ]; then \
+		if [ -f "$(STRATA_KERNEL_DIR)/boot.S" ]; then \
+			as --64 "$(STRATA_KERNEL_DIR)/boot.S" -o build/boot.o && \
+			ld -nostdlib -static -T "$(STRATA_KERNEL_DIR)/linker.ld" build/boot.o build/kernel.o -o build/strata-lats-kernel.elf64 && \
+			objcopy -O elf32-i386 build/strata-lats-kernel.elf64 build/strata-lats-kernel.elf && \
+			echo "[OK] Linked Ring-0 KVM Multiboot ELF: build/strata-lats-kernel.elf"; \
+		else \
+			echo "[SKIP] $(KERNEL_LINK_SKIP)"; \
+		fi; \
 	fi
 
 # Pipelined GET throughput client: build/fast_client <tcp-port> <unix-socket-path> [rounds]

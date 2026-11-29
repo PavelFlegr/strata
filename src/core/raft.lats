@@ -260,8 +260,9 @@
 ; First half of a follower's AppendEntries: term and prev-entry checks (Raft §5.1,
 ; §5.3). Returns 1 if the leader's log matches ours up to prev_idx, else 0. A valid
 ; leader for our term also reverts a candidate (or stale leader) to follower.
-; Entries at or below snap_index are committed, and committed entries are identical
-; on every node, so a prev_idx inside our snapshot always matches.
+; Entries below snap_index are committed, and committed entries are identical
+; on every node, so a prev_idx strictly inside our snapshot always matches;
+; prev_idx == snap_index is checked against snap_term (and 0 against 0).
 (fn raft_follower_begin_append ((n RaftNode) term leader_id prev_idx prev_term)
   (if (< term (arrow n current_term)) (return 0))
   (if (> term (arrow n current_term)) (raft_step_down n term))
@@ -273,7 +274,7 @@
   )
   (if (&& (>= leader_id 0) (< leader_id (arrow n cluster_size))) (set (arrow n leader_id) leader_id))
   (if (|| (< prev_idx 0) (> prev_idx (arrow n last_index))) (return 0))
-  (if (<= prev_idx (arrow n snap_index)) (return 1))
+  (if (< prev_idx (arrow n snap_index)) (return 1))
   (if (!= (raft_entry_term n prev_idx) prev_term) (return 0))
   (return 1)
 )
@@ -423,7 +424,9 @@
 ; after idx (an installed snapshot, Raft §7). The snapshot's entries are committed
 ; and applied. Returns 1 if the suffix was kept, 0 if the log was emptied.
 (fn raft_compact_log ((n RaftNode) idx idx_term)
+  (if (<= idx (arrow n snap_index)) (return 1))
   (let keep (== (raft_entry_term n idx) idx_term))
+  (if (&& (== keep 0) (< idx (arrow n commit_index))) (return 0))
   (if (&& keep (> idx (arrow n snap_index)))
     (do
       (let drop (- idx (arrow n snap_index)))

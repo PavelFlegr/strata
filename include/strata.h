@@ -17,7 +17,9 @@ extern "C" {
 /*
  * Error handling: calls return HTTP-style codes (0 = success). Every row call
  * returns 503 while no database is open, 400 for a db_id outside 0..63 or an
- * invalid key, and 404 for a db_id no strata_create_db has handed out.
+ * invalid key/argument, 404 for a db_id no strata_create_db has handed out (or
+ * a missing/expired row), 409 on constraint/conflict/overflow, 500 on I/O or
+ * internal errors, and 507 when storage/arena/FTS capacity is exhausted.
  *
  * Fatal errors: like strata-lats-server, the engine terminates the process
  * (exit(1), after printing "[strata-lats] FATAL: ...") when it cannot keep its
@@ -27,7 +29,8 @@ extern "C" {
  * failures listed at strata_open are returned as error codes.
  *
  * Threads: all calls are thread-safe. strata_close waits for calls already in
- * progress to finish; calls that start after it return 503 (or 0/-1 where noted).
+ * progress to finish; calls that start after it return 503 (or -503/0/-1 where
+ * noted).
  */
 
 /* Open (or create) a Strata database at `path` (e.g. "/var/lib/app/data.img";
@@ -57,7 +60,9 @@ typedef struct {
 /* Row CRUD (48-bit non-negative key per DB, k1 >= 0, arbitrary i64 k2).
  * strata_put's optional blob is at most 65535 bytes (the wire protocol's limit);
  * a longer blob, or blen > 0 with blob == NULL, is 400.
- * Returns 0 on success, 404 if not found, 409 on constraint/conflict, 400 on invalid args. */
+ * Returns 0 on success, 400 on invalid args, 404 if DB/row not found, 409 on
+ * constraint/conflict/overflow, 500 on I/O error, 503 if closed, or 507 if
+ * storage/blob/FTS capacity is full. */
 int64_t strata_put(int64_t db_id, int64_t key, int64_t k1, int64_t k2,
                    const void *blob, int64_t blen);
 /* Upserts `count` rows (no blobs; a rewritten row loses its TTL) with the
@@ -65,30 +70,37 @@ int64_t strata_put(int64_t db_id, int64_t key, int64_t k1, int64_t k2,
  * 2500, and each chunk is all-or-nothing, crash-safe (one .txlog intent record,
  * whatever sync_io is) and judged against CHECK/UNIQUE/FOREIGN KEY rules on its
  * end state (so a batch may swap two unique values).
+ * Passing count == 0 (including strata_put_batch(db, NULL, 0)) is a no-op that
+ * validates db_id and returns 0.
  * A batch of more than 2500 rows is NOT atomic as a whole: if a later chunk fails
  * (non-zero return) or the process dies, the earlier chunks stay applied. Callers
  * that need a larger batch to be atomic must split it themselves and be able to
- * redo or undo the chunks. Returns 0, 400 (bad key/args), 409 (rule violation or
- * k1 < 0), 413 (too many rows for the rule check), 500 (I/O) or 503. */
+ * redo or undo the chunks. Returns 0, 400 (bad key/args), 404 (uncreated db_id),
+ * 409 (rule violation or k1 < 0), 413 (too many rows for the rule check),
+ * 500 (I/O), 503 (closed/OOM), or 507 (capacity). */
 int64_t strata_put_batch(int64_t db_id, const strata_row_t *rows, int64_t count);
 int64_t strata_patch_add(int64_t db_id, int64_t key, int64_t col, int64_t delta);
-/* Copies at most blob_cap bytes of the blob into out_blob; *out_blen is always the
- * blob's full length, so out_blen > blob_cap means it was truncated. Any output
- * pointer may be NULL. */
+/* Copies at most blob_cap raw binary bytes of the blob into out_blob (NOT
+ * NUL-terminated; callers treating blobs as C strings must supply their own
+ * terminator or check *out_blen). *out_blen is always set to the blob's full
+ * length, so *out_blen > blob_cap means it was truncated. Any output pointer
+ * may be NULL. Returns 0, 400, 404, 500, or 503. */
 int64_t strata_get(int64_t db_id, int64_t key, int64_t *out_k1, int64_t *out_k2,
                    void *out_blob, int64_t blob_cap, int64_t *out_blen);
 int64_t strata_delete(int64_t db_id, int64_t key);
 
 /* Set (ttl_ms > 0) or clear (ttl_ms <= 0) per-key expiration, as the server's
- * SET_TTL: 404 if the row is missing or already expired, 409 if other rows
- * reference it through a FOREIGN KEY, 500 if the TTL log write failed (nothing
- * changed), 503 if the TTL table is full. */
+ * SET_TTL: 400 on bad args, 404 if the row/DB is missing or already expired,
+ * 409 if other rows reference it through a FOREIGN KEY, 500 if the TTL log
+ * write failed (nothing changed), 503 if closed or the TTL table is full. */
 int64_t strata_set_ttl(int64_t db_id, int64_t key, int64_t ttl_ms);
 
 /* Serializable Snapshot Isolation (SSI) MVCC transactions.
  * strata_tx_begin returns the new TX id (> 0), or 0 if no database is open or
  * too many transactions are active. A TX idle for over 30 s, or older than 60 s,
- * may be aborted by a later strata_tx_begin (its commit then returns 409). */
+ * may be aborted by a later strata_tx_begin (its commit then returns 409).
+ * strata_tx_read/write/commit/abort return 503 when no database is open (and
+ * 0/400/404/409/500/503/507 as applicable). */
 int64_t strata_tx_begin(void);
 int64_t strata_tx_read(int64_t tx_id, int64_t db_id, int64_t key,
                        int64_t *out_k1, int64_t *out_k2);
@@ -97,11 +109,17 @@ int64_t strata_tx_write(int64_t tx_id, int64_t db_id, int64_t key,
 int64_t strata_tx_commit(int64_t tx_id);
 int64_t strata_tx_abort(int64_t tx_id);
 
-/* Multi-word full-text search across blobs in `db_id`. Returns hit count (>= 0). */
+/* Multi-word full-text search across blobs in `db_id`. Writes up to max_out
+ * matching keys into out_keys and returns the hit count (>= 0), or a negative
+ * error code: -400 (invalid args/db_id/qlen), -404 (uncreated db_id), -500
+ * (out of memory), -503 (no database open). */
 int64_t strata_fts_search(int64_t db_id, const char *query, int64_t qlen,
                           int64_t *out_keys, int64_t max_out);
 
-/* Maintenance & stats. */
+/* Maintenance & stats.
+ * strata_checkpoint returns 0 on success, 500 on I/O error, or 503 if closed.
+ * strata_count and strata_epoch return the non-negative count/epoch, or -503
+ * when no database is open. */
 int64_t strata_checkpoint(void);
 int64_t strata_count(void);
 int64_t strata_epoch(void);

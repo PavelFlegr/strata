@@ -144,9 +144,10 @@
   (return 0)
 )
 
-; Formats DateTime as "YYYY-MM-DDTHH:MM:SSZ" (20 bytes) into dst. Returns 20.
+; Formats DateTime as "YYYY-MM-DDTHH:MM:SSZ" (20 bytes) into dst. Returns 20, or 0 if year is out of [0, 9999].
 (fn dt_format_iso8601 ((dt DateTime) dst)
   (let y (arrow dt year))
+  (if (|| (< y 0) (> y 9999)) (return 0))
   (store8 (+ dst 0) (+ 48 (% (/ y 1000) 10)))
   (store8 (+ dst 1) (+ 48 (% (/ y 100) 10)))
   (store8 (+ dst 2) (+ 48 (% (/ y 10) 10)))

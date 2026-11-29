@@ -1147,7 +1147,8 @@ def linear_phase(srv, seed, with_blobs, n_clients=6, ops_each=220):
                     rr = conn.rpc(OP_TX_BEGIN)
                     if rr[0] != OP_TX_ID:
                         assert code(rr) == 503, code(rr)
-                        stats["begin_503"] += 1
+                        with lock:
+                            stats["begin_503"] += 1
                         continue
                     tx = rr[1]
                     ks = rng.sample(keys, rng.choice([1, 2]))
@@ -1175,18 +1176,21 @@ def linear_phase(srv, seed, with_blobs, n_clients=6, ops_each=220):
                         writes[k] = w
                     if not alive:
                         conn.rpc(OP_TX_ABORT, tx)
-                        stats["tx_conflict"] += 1
+                        with lock:
+                            stats["tx_conflict"] += 1
                         continue
                     inv = time.monotonic()
                     e = code(conn.rpc(OP_TX_COMMIT, tx))
                     ret = time.monotonic()
                     assert e in (None, 409), f"TX_COMMIT: {e}"
                     if e is None:
-                        stats["tx_ok"] += 1
+                        with lock:
+                            stats["tx_ok"] += 1
                         for k, w in writes.items():
                             record(k, inv, ret, "cas", (images[k], w))
                     else:
-                        stats["tx_conflict"] += 1
+                        with lock:
+                            stats["tx_conflict"] += 1
             conn.close()
         except BaseException as exc:
             errors.append((tid, repr(exc)))
@@ -1235,6 +1239,7 @@ def crash_phase(srv, seed, rounds=4, n_writers=4):
         inflight = [None] * n_writers
         errors = []
         stop = threading.Event()
+        lock = threading.Lock()
 
         def writer(w):
             r = random.Random(f"{seed}/crash/{rnd}/{w}")
@@ -1279,21 +1284,30 @@ def crash_phase(srv, seed, rounds=4, n_writers=4):
                     assert e is None, f"{kind}: {e}"
                     acked[w] = after
                     inflight[w] = None
-                    stats[kind] += 1
+                    with lock:
+                        stats[kind] += 1
             except (ConnectionError, OSError) as exc:
                 if not stop.is_set():
-                    errors.append((w, repr(exc)))
+                    with lock:
+                        errors.append((w, repr(exc)))
             except BaseException as exc:
-                errors.append((w, repr(exc)))
+                with lock:
+                    errors.append((w, repr(exc)))
 
         def checkpointer():
             try:
                 conn = srv.conn()
                 while not stop.wait(0.07):
                     assert code(conn.rpc(OP_CHECKPOINT)) is None
-                    stats["checkpoint"] += 1
-            except (ConnectionError, OSError):
-                pass
+                    with lock:
+                        stats["checkpoint"] += 1
+            except (ConnectionError, OSError) as exc:
+                if not stop.is_set():
+                    with lock:
+                        errors.append(("checkpointer", repr(exc)))
+            except BaseException as exc:
+                with lock:
+                    errors.append(("checkpointer", repr(exc)))
 
         threads = [threading.Thread(target=writer, args=(w,)) for w in range(n_writers)]
         if rnd % 2:

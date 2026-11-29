@@ -37,10 +37,12 @@
 
 (extern connect (fd addr addrlen) -> i32)
 (extern execv (path argv) -> i32)
+(extern getrlimit (resource rlim) -> i32)
 ; glibc's errno is thread-local, reached through this pointer
 (extern __errno_location ())
 
 (const ERRNO_ENOENT 2)
+(const RLIMIT_NOFILE 7)
 
 (const CLOCK_MONOTONIC 1)
 
@@ -359,11 +361,28 @@
   (return 1)
 )
 
+; Up to 9 decimal digits (positive integer), or -1.
+(fn raft_parse_positive_decimal (s)
+  (let n (strlen s))
+  (if (|| (<= n 0) (> n 9)) (return -1))
+  (let v 0)
+  (let i 0)
+  (while (< i n)
+    (let c (load8 (+ s i)))
+    (if (|| (< c 48) (> c 57)) (return -1))
+    (set v (+ (* v 10) (- c 48)))
+    (set i (+ i 1))
+  )
+  (if (< v 1) (return -1))
+  (return v)
+)
+
 ; Reads --raft-id/--raft-peers/--raft-snapshot-every (main skips them as unknown
 ; flags). Returns 1 for cluster mode, 0 for standalone; exits on invalid flags.
 (fn raft_parse_args (argc argv)
   (let id_arg 0)
   (let peers_arg 0)
+  (let snap_arg 0)
   ; main's default; main has already validated any --port given
   (let own_port 7430)
   (store64 SRV_RAFT_SNAP_EVERY RAFT_DEFAULT_SNAPSHOT_EVERY)
@@ -373,8 +392,15 @@
     (if (== (strcmp a "--port") 0) (set own_port (atoi (idx argv (+ i 1)))))
     (if (== (strcmp a "--raft-id") 0) (set id_arg (idx argv (+ i 1))))
     (if (== (strcmp a "--raft-peers") 0) (set peers_arg (idx argv (+ i 1))))
-    (if (== (strcmp a "--raft-snapshot-every") 0) (store64 SRV_RAFT_SNAP_EVERY (atoi (idx argv (+ i 1)))))
+    (if (== (strcmp a "--raft-snapshot-every") 0) (set snap_arg (idx argv (+ i 1))))
     (set i (+ i 1))
+  )
+  (if (!= snap_arg 0)
+    (do
+      (let v (raft_parse_positive_decimal snap_arg))
+      (if (< v 1) (usage_error "[strata-lats] invalid value for %s\n" "--raft-snapshot-every"))
+      (store64 SRV_RAFT_SNAP_EVERY v)
+    )
   )
   (if (&& (== id_arg 0) (== peers_arg 0)) (return 0))
   (if (|| (== id_arg 0) (== peers_arg 0))
@@ -388,12 +414,6 @@
   (if (|| (< count 1) (< id 0) (>= id count))
     (do
       (printf "[strata-lats] invalid --raft-peers (1..5 comma-separated IPv4:port members) or --raft-id (0-based index into them)\n" 0 0 0 0)
-      (exit 2)
-    )
-  )
-  (if (< (load64 SRV_RAFT_SNAP_EVERY) 1)
-    (do
-      (printf "[strata-lats] --raft-snapshot-every must be >= 1\n" 0 0 0 0)
       (exit 2)
     )
   )
@@ -1663,9 +1683,28 @@
   (printf "[strata-lats] raft: restarting to load the received snapshot\n" 0 0 0 0)
   (fflush 0)
   (raft_lock_state)
+  (pthread_mutex_lock RAFT_SYNC_MTX)
   (pthread_mutex_lock RAFT_MTX)
+  ; Stop all listening sockets (including io_uring SO_REUSEPORT listeners whose
+  ; pending accepts keep them alive past close()) before re-execing.
+  (let w 0)
+  (while (< w 16)
+    (let ulfd (load64 (+ SRV_URING_LFDS (* w 8))))
+    (if (>= ulfd 0) (shutdown ulfd SHUT_RDWR))
+    (set w (+ w 1))
+  )
+  (let lfd (load64 SRV_LISTEN_FD))
+  (if (>= lfd 0) (shutdown lfd SHUT_RDWR))
+  (let max_fd 65536)
+  (let rl (array 16 u8))
+  (if (== (getrlimit RLIMIT_NOFILE rl) 0)
+    (do
+      (let cur (load64 rl))
+      (if (&& (> cur 0) (< cur 1048576)) (set max_fd cur))
+    )
+  )
   (let fd 3)
-  (while (< fd 4096)
+  (while (< fd max_fd)
     (if (!= fd (load64 SRV_LOCK_FD)) (close fd))
     (set fd (+ fd 1))
   )
@@ -1726,7 +1765,7 @@
   (pthread_mutex_lock RAFT_MTX)
   (let old_term (arrow SRV_RAFT current_term))
   (let old_vote (arrow SRV_RAFT voted_for))
-  (if (raft_rpc_from_own_id (arrow vreq candidate_id))
+  (if (|| (!= (load64 SRV_RAFT_INSTALLING) 0) (raft_rpc_from_own_id (arrow vreq candidate_id)))
     (do
       (set (arrow vresp term) old_term)
       (set (arrow vresp voter_id) (arrow SRV_RAFT id))
@@ -2251,8 +2290,8 @@
       (printf "[strata-lats] raft: node %lld has our snapshot at index %lld\n" p (arrow s index) 0 0)
       (fflush 0)
       ; If it is about to restart it refuses appends, which would bring us straight
-      ; back here: don't spin until it has
-      (usleep RAFT_HEARTBEAT_US)
+      ; back here: wait out its restart window so we don't spin and walk next_index back.
+      (usleep RAFT_RESTART_DELAY_US)
     )
   )
   (if (== result SNAP_SEND_IO) (return -1))
@@ -2750,6 +2789,7 @@
   (atomic_add64 SRV_RAFT_HB_KICK 1)
   (let read_index -1)
   (while (== 1 1)
+    (if (!= (load64 SRV_SHUTDOWN) 0) (return RAFT_ERR_UNKNOWN_OUTCOME))
     (pthread_mutex_lock RAFT_MTX)
     (if (|| (!= (arrow SRV_RAFT role) RAFT_LEADER) (!= (arrow SRV_RAFT current_term) term))
       (do
@@ -2813,6 +2853,11 @@
   (let fd (arrow pc fd))
   (let rx (arrow pc rx))
   (let have (arrow pc have))
+  (let tv (array 16 u8))
+  (store64 tv 5)
+  (store64 (+ tv 8) 0)
+  (setsockopt fd SOL_SOCKET SO_RCVTIMEO tv 16)
+  (setsockopt fd SOL_SOCKET SO_SNDTIMEO tv 16)
   (let tx (calloc 1 TX_BUF_CAP))
   (while (&& (!= tx 0) (== (load64 SRV_SHUTDOWN) 0))
     (if (>= have WIRE_HDR_SIZE)

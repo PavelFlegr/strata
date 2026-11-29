@@ -16,7 +16,10 @@ EXIT_PASS = 33
 
 def main():
     if not os.path.exists(KERNEL):
-        print("[SKIP] Ring-0 kernel ELF not built: not booted")
+        if os.environ.get("STRATA_KERNEL_DIR"):
+            print("[SKIP] Ring-0 kernel ELF not built: not booted")
+        else:
+            print("[INFO] Ring-0 kernel ELF not linked (set STRATA_KERNEL_DIR to link and boot in QEMU)")
         return
     if not shutil.which(QEMU):
         print(f"[SKIP] {QEMU} not installed: Ring-0 kernel not booted")

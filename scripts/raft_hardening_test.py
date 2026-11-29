@@ -134,7 +134,7 @@ def build_slowsync(td):
     if not shutil.which("gcc"):
         return None
     so = os.path.join(td, "slowsync.so")
-    subprocess.run(["gcc", "-shared", "-fPIC", "-O1", "-o", so, os.path.join(SCRIPTS, "faultinject", "slowsync.c"),
+    subprocess.run(["gcc", "-shared", "-fPIC", "-O2", "-Wall", "-o", so, os.path.join(SCRIPTS, "faultinject", "slowsync.c"),
                     "-ldl"], check=True)
     return so
 
@@ -186,24 +186,34 @@ def test_snapshot_under_writes(td, so):
     nodes = make_cluster(td, "busysnap", 18120, ("--raft-snapshot-every", "20"))
     disk = SlowDisk(td, so, ".snapin.", 25)
     stop = threading.Event()
+    errors = []
     try:
         leader, lagger = leave_one_behind(nodes)
 
         def writer():
             # Rewrites the same values; follows the leader should a loaded host cause an election
-            c, k = leader.conn(), 0
-            while not stop.is_set():
-                key = 1 + k % 100
-                try:
-                    ok = c.rpc(OP_MUTATE, mutate_pay(key, 1000 + key))[0] == OP_OK
-                except OSError:
-                    ok = False
-                if not ok:
+            c = None
+            try:
+                c, k = leader.conn(), 0
+                while not stop.is_set():
+                    key = 1 + k % 100
+                    try:
+                        ok = c.rpc(OP_MUTATE, mutate_pay(key, 1000 + key))[0] == OP_OK
+                    except (OSError, ConnectionError):
+                        ok = False
+                    if not ok:
+                        c.close()
+                        c = None
+                        if stop.is_set():
+                            break
+                        c = wait_for_leader([n for n in nodes if n.alive()]).conn()
+                    k += 1
+                    time.sleep(0.005)
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                if c is not None:
                     c.close()
-                    c = wait_for_leader([n for n in nodes if n.alive()]).conn()
-                k += 1
-                time.sleep(0.005)
-            c.close()
 
         def lag():
             return wait_for_leader(nodes).health()["applied"] - lagger.health()["applied"]
@@ -226,6 +236,8 @@ def test_snapshot_under_writes(td, so):
         wait_for(lambda: compactions() > count, "snapshots to go on after the transfer")
         stop.set()
         thread.join(10)
+        assert not thread.is_alive(), "writer thread hung"
+        assert not errors, errors
         wait_caught_up(nodes, wait_for_leader(nodes))
         assert_has_all(lagger, KEYS)
     finally:

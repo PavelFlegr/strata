@@ -21,11 +21,11 @@
  *           stall      sleep 2 s before the call; other calls proceed meanwhile
  *
  * Dying: with FAULTFS_POWERLOSS=1 everything not yet durable is discarded first (data
- * written since the file's last successful fsync/fdatasync, renames since the last
- * directory fsync), except files matching a glob in the comma-separated FAULTFS_KEEP
- * (models the kernel having written back some files but not others). Otherwise the
- * page cache survives, as with SIGKILL. SIGUSR2 always simulates power loss.
- * File creation is treated as durable (as on ext4/btrfs/xfs once the file is synced).
+ * written since the file's last successful fsync/fdatasync, and renames, file
+ * creations and unlinks since the last directory fsync), except files matching a glob
+ * in the comma-separated FAULTFS_KEEP (models the kernel having written back some
+ * files but not others). Otherwise the page cache survives, as with SIGKILL. SIGUSR2
+ * always simulates power loss.
  *
  * $FAULTFS_TRACE: every armed call is appended as "op basename", every rule that
  * fires as "FIRED rule".
@@ -50,7 +50,7 @@
 #define MAX_RULES 16
 #define MAX_FDS 4096
 #define MAX_FILES 512
-#define MAX_RENAMES 512
+#define MAX_DIROPS 1024
 
 /* The functions are declared returning long so the full return register is under our
  * control: callers that compare it as 64-bit must see exactly what glibc gives them.
@@ -59,10 +59,12 @@
 #define FAIL_FULL (-1L)
 #define FAIL_INT ((long)0xffffffffUL)
 
+enum { DIROP_RENAME = 1, DIROP_CREATE = 2, DIROP_UNLINK = 3 };
+
 typedef struct { char op[12]; char glob[128]; long nth; int plus; char action[12]; long seen; } Rule;
 typedef struct Undo { struct Undo *next; off_t off; off_t old_size; size_t len; char data[]; } Undo;
 typedef struct { dev_t dev; ino_t ino; int fd; int fail_next_write; char path[PATH_MAX]; Undo *undo; } File;
-typedef struct { char from[PATH_MAX]; char to[PATH_MAX]; char backup[PATH_MAX + 24]; } Rename;
+typedef struct { int kind; char from[PATH_MAX]; char to[PATH_MAX]; char backup[PATH_MAX + 24]; } DirOp;
 
 static int (*real_open)(const char *, int, ...);
 static int (*real_close)(int);
@@ -83,8 +85,8 @@ static int nrules, armed, powerloss, trace_fd = -1;
 static const char *arm_file, *keep_globs;
 static File files[MAX_FILES];
 static int nfiles;
-static Rename renames[MAX_RENAMES];
-static int nrenames, backup_seq;
+static DirOp dirops[MAX_DIROPS];
+static int ndirops, backup_seq;
 
 static void die(const char *msg) {
     syscall(SYS_write, 2, "faultfs: ", 9);
@@ -112,7 +114,9 @@ static void trace(const char *a, const char *b) {
     char line[512];
     if (trace_fd < 0) return;
     int n = snprintf(line, sizeof line, "%s %s\n", a, b);
-    if (syscall(SYS_write, trace_fd, line, (size_t)n) != n) die("trace write failed");
+    if (n < 0) die("trace format failed");
+    size_t len = (size_t)n >= sizeof line ? sizeof line - 1 : (size_t)n;
+    if (syscall(SYS_write, trace_fd, line, len) != (long)len) die("trace write failed");
 }
 
 static void parse_rules(const char *spec) {
@@ -221,10 +225,10 @@ static off_t size_of(int fd) {
     return st.st_size;
 }
 
-static void renames_commit(void) {
-    for (int i = 0; i < nrenames; i++)
-        if (renames[i].backup[0]) real_unlink(renames[i].backup);
-    nrenames = 0;
+static void dirops_commit(void) {
+    for (int i = 0; i < ndirops; i++)
+        if (dirops[i].backup[0]) real_unlink(dirops[i].backup);
+    ndirops = 0;
 }
 
 static int kept(const char *path) {
@@ -240,11 +244,25 @@ static int kept(const char *path) {
 static void lose_unsynced(void) {
     for (int i = 0; i < nfiles; i++)
         if (!kept(files[i].path)) undo_apply(&files[i]);
-    while (nrenames > 0) {
-        Rename *r = &renames[--nrenames];
-        if (kept(r->to)) continue;
-        if (real_rename(r->to, r->from) != 0) die("rollback rename failed");
-        if (r->backup[0] && real_rename(r->backup, r->to) != 0) die("rollback restore failed");
+    while (ndirops > 0) {
+        DirOp *r = &dirops[--ndirops];
+        if (r->kind == DIROP_RENAME) {
+            if (kept(r->to)) {
+                if (r->backup[0]) real_unlink(r->backup);
+                continue;
+            }
+            if (real_rename(r->to, r->from) != 0) die("rollback rename failed");
+            if (r->backup[0] && real_rename(r->backup, r->to) != 0) die("rollback restore failed");
+        } else if (r->kind == DIROP_CREATE) {
+            if (kept(r->from)) continue;
+            if (real_unlink(r->from) != 0 && errno != ENOENT) die("rollback create failed");
+        } else if (r->kind == DIROP_UNLINK) {
+            if (kept(r->from)) {
+                if (r->backup[0]) real_unlink(r->backup);
+                continue;
+            }
+            if (r->backup[0] && real_rename(r->backup, r->from) != 0) die("rollback unlink failed");
+        }
     }
 }
 
@@ -280,6 +298,8 @@ __attribute__((constructor)) static void init(void) {
     const char *dir = getenv("FAULTFS_DIR");
     if (!dir) return;
     snprintf(root, sizeof root, "%s", dir);
+    size_t rlen = strlen(root);
+    while (rlen > 1 && root[rlen - 1] == '/') root[--rlen] = '\0';
     arm_file = getenv("FAULTFS_ARM");
     keep_globs = getenv("FAULTFS_KEEP");
     const char *pl = getenv("FAULTFS_POWERLOSS");
@@ -301,10 +321,6 @@ __attribute__((constructor)) static void init(void) {
 }
 
 /* --- Interposed calls ---------------------------------------------------- */
-
-static const char *tracked(int fd) {
-    return fd >= 0 && fd < MAX_FDS ? fd_path[fd] : NULL;
-}
 
 static long fail(int err, long ret) {
     pthread_mutex_unlock(&mtx);
@@ -351,7 +367,8 @@ static long do_open(const char *path, int flags, mode_t mode) {
     char *old = NULL;
     off_t old_size = 0;
     struct stat st;
-    if ((flags & O_TRUNC) && stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+    int existed = (stat(path, &st) == 0);
+    if ((flags & O_TRUNC) && existed && S_ISREG(st.st_mode) && st.st_size > 0) {
         old_size = st.st_size;
         old = malloc((size_t)old_size);
         long rfd = real_open(path, O_RDONLY);
@@ -359,9 +376,18 @@ static long do_open(const char *path, int flags, mode_t mode) {
         real_close((int)rfd);
     }
     ret = real_open(path, flags, mode);
-    if (ret >= 0 && ret < MAX_FDS) {
+    if (ret >= MAX_FDS) die("fd exceeds MAX_FDS");
+    if (ret >= 0) {
         free(fd_path[ret]);
         fd_path[ret] = strdup(path);
+        if ((flags & O_CREAT) && !existed) {
+            if (ndirops == MAX_DIROPS) die("too many unsynced dir ops");
+            DirOp *d = &dirops[ndirops++];
+            d->kind = DIROP_CREATE;
+            snprintf(d->from, sizeof d->from, "%s", path);
+            d->to[0] = 0;
+            d->backup[0] = 0;
+        }
         if (old) {
             File *f = file_for((int)ret, path);
             Undo *u = malloc(sizeof *u + (size_t)old_size);
@@ -398,33 +424,56 @@ long fi_open64(const char *path, int flags, ...) {
 
 long fi_close(int fd) __asm__("close");
 long fi_close(int fd) {
-    if (tracked(fd)) {
+    if (fd >= 0 && fd < MAX_FDS) {
         pthread_mutex_lock(&mtx);
+        long ret = real_close(fd);
+        int saved = errno;
         free(fd_path[fd]);
         fd_path[fd] = NULL;
         pthread_mutex_unlock(&mtx);
+        errno = saved;
+        return ret;
     }
     return real_close(fd);
 }
 
 long fi_pread(int fd, void *buf, size_t n, off_t off) __asm__("pread");
 long fi_pread(int fd, void *buf, size_t n, off_t off) {
-    if (!tracked(fd)) return real_pread(fd, buf, n, off);
+    if (fd < 0 || fd >= MAX_FDS) return real_pread(fd, buf, n, off);
     pthread_mutex_lock(&mtx);
+    if (!fd_path[fd]) {
+        pthread_mutex_unlock(&mtx);
+        return real_pread(fd, buf, n, off);
+    }
     const char *action = match("pread", fd_path[fd]);
     long ret;
     if (injected(action, FAIL_FULL, &ret)) return ret;
+    if (!fd_path[fd]) {
+        pthread_mutex_unlock(&mtx);
+        return real_pread(fd, buf, n, off);
+    }
     return finish(action, real_pread(fd, buf, n, off));
 }
 
+long fi_pread64(int fd, void *buf, size_t n, off_t off) __asm__("pread64");
+long fi_pread64(int fd, void *buf, size_t n, off_t off) { return fi_pread(fd, buf, n, off); }
+
 long fi_pwrite(int fd, const void *buf, size_t n, off_t off) __asm__("pwrite");
 long fi_pwrite(int fd, const void *buf, size_t n, off_t off) {
-    if (!tracked(fd)) return real_pwrite(fd, buf, n, off);
+    if (fd < 0 || fd >= MAX_FDS) return real_pwrite(fd, buf, n, off);
     pthread_mutex_lock(&mtx);
-    File *f = file_for(fd, fd_path[fd]);
+    if (!fd_path[fd]) {
+        pthread_mutex_unlock(&mtx);
+        return real_pwrite(fd, buf, n, off);
+    }
     const char *action = match("pwrite", fd_path[fd]);
     long ret;
     if (injected(action, FAIL_FULL, &ret)) return ret;
+    if (!fd_path[fd]) {
+        pthread_mutex_unlock(&mtx);
+        return real_pwrite(fd, buf, n, off);
+    }
+    File *f = file_for(fd, fd_path[fd]);
     if (f->fail_next_write) {
         f->fail_next_write = 0;
         return fail(ENOSPC, FAIL_FULL);
@@ -453,8 +502,12 @@ long fi_pwrite64(int fd, const void *buf, size_t n, off_t off) __asm__("pwrite64
 long fi_pwrite64(int fd, const void *buf, size_t n, off_t off) { return fi_pwrite(fd, buf, n, off); }
 
 static long do_sync(const char *op, int (*real)(int), int fd) {
-    if (!tracked(fd)) return real(fd);
+    if (fd < 0 || fd >= MAX_FDS) return real(fd);
     pthread_mutex_lock(&mtx);
+    if (!fd_path[fd]) {
+        pthread_mutex_unlock(&mtx);
+        return real(fd);
+    }
     const char *action = match(op, fd_path[fd]);
     int dir = is_dir(fd_path[fd]);
     if (action && !strcmp(action, "errdrop")) {
@@ -463,9 +516,14 @@ static long do_sync(const char *op, int (*real)(int), int fd) {
     }
     long ret;
     if (injected(action, FAIL_FULL, &ret)) return ret;
+    if (!fd_path[fd]) {
+        pthread_mutex_unlock(&mtx);
+        return real(fd);
+    }
+    dir = is_dir(fd_path[fd]);
     ret = real(fd);
     if (ret == 0) {
-        if (dir) renames_commit();
+        if (dir) dirops_commit();
         else undo_drop(file_for(fd, fd_path[fd]));
     }
     return finish(action, ret);
@@ -479,12 +537,20 @@ long fi_fsync(int fd) { return do_sync("fsync", real_fsync, fd); }
 
 long fi_ftruncate(int fd, off_t len) __asm__("ftruncate");
 long fi_ftruncate(int fd, off_t len) {
-    if (!tracked(fd)) return real_ftruncate(fd, len);
+    if (fd < 0 || fd >= MAX_FDS) return real_ftruncate(fd, len);
     pthread_mutex_lock(&mtx);
-    File *f = file_for(fd, fd_path[fd]);
+    if (!fd_path[fd]) {
+        pthread_mutex_unlock(&mtx);
+        return real_ftruncate(fd, len);
+    }
     const char *action = match("ftruncate", fd_path[fd]);
     long ret;
     if (injected(action, FAIL_INT, &ret)) return ret;
+    if (!fd_path[fd]) {
+        pthread_mutex_unlock(&mtx);
+        return real_ftruncate(fd, len);
+    }
+    File *f = file_for(fd, fd_path[fd]);
     off_t size = size_of(fd);
     if (len != size) undo_push(f, len < size ? len : size, len < size ? (size_t)(size - len) : 0, size);
     return finish(action, real_ftruncate(fd, len));
@@ -500,17 +566,23 @@ long fi_rename(const char *from, const char *to) {
     const char *action = match("rename", to);
     long ret;
     if (injected(action, FAIL_INT, &ret)) return ret;
-    if (nrenames == MAX_RENAMES) die("too many unsynced renames");
-    Rename *r = &renames[nrenames];
+    if (ndirops == MAX_DIROPS) die("too many unsynced dir ops");
+    DirOp *r = &dirops[ndirops];
+    r->kind = DIROP_RENAME;
     snprintf(r->from, sizeof r->from, "%s", from);
     snprintf(r->to, sizeof r->to, "%s", to);
     snprintf(r->backup, sizeof r->backup, "%s.fibak%d", to, ++backup_seq);
     if (link(to, r->backup) != 0) r->backup[0] = 0; /* no previous target */
     ret = real_rename(from, to);
     if (ret == 0) {
-        nrenames++;
+        ndirops++;
         for (int i = 0; i < nfiles; i++)
             if (!strcmp(files[i].path, from)) snprintf(files[i].path, sizeof files[i].path, "%s", to);
+    } else if (r->backup[0]) {
+        int saved = errno;
+        real_unlink(r->backup);
+        r->backup[0] = 0;
+        errno = saved;
     }
     return finish(action, ret);
 }
@@ -522,7 +594,23 @@ long fi_unlink(const char *path) {
     const char *action = match("unlink", path);
     long ret;
     if (injected(action, FAIL_INT, &ret)) return ret;
-    return finish(action, real_unlink(path));
+    if (ndirops == MAX_DIROPS) die("too many unsynced dir ops");
+    DirOp *d = &dirops[ndirops];
+    d->kind = DIROP_UNLINK;
+    snprintf(d->from, sizeof d->from, "%s", path);
+    d->to[0] = 0;
+    snprintf(d->backup, sizeof d->backup, "%s.fibak%d", path, ++backup_seq);
+    if (link(path, d->backup) != 0) d->backup[0] = 0;
+    ret = real_unlink(path);
+    if (ret == 0) {
+        if (d->backup[0]) ndirops++;
+    } else if (d->backup[0]) {
+        int saved = errno;
+        real_unlink(d->backup);
+        d->backup[0] = 0;
+        errno = saved;
+    }
+    return finish(action, ret);
 }
 
 long fi_msync(void *addr, size_t len, int flags) __asm__("msync");

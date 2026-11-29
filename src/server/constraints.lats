@@ -142,7 +142,7 @@
   (let capacity 1)
   (let s 0)
   (while (< s NUM_SHARDS)
-    (set capacity (+ capacity (arrow (arrow (idx (arrow SHARDS_T slots) s) idx) capacity)))
+    (set capacity (+ capacity (arrow (arrow (idx (arrow SHARDS_T slots) s) idx) len)))
     (set s (+ s 1))
   )
   (let rows (calloc capacity 24))
@@ -452,10 +452,12 @@
   (if (== (arrow SRV_CONS count) 0) (return 0))
   (let ws (struct WriteSet))
   (let relational (db_has_relational_rules db_id))
-  (if (== (write_set_init ws) 0)
-    (do
-      (write_set_free ws)
-      (return 503)
+  (if relational
+    (if (== (write_set_init ws) 0)
+      (do
+        (write_set_free ws)
+        (return 503)
+      )
     )
   )
   (let rc 0)
@@ -470,7 +472,7 @@
     (set i (+ i 1))
   )
   (if (&& (== rc 0) relational) (set rc (check_relational_rules ws db_id)))
-  (write_set_free ws)
+  (if relational (write_set_free ws))
   (return rc)
 )
 

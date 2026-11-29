@@ -83,6 +83,8 @@ def test_udp_only_answers_reads(td):
                 break
             except socket.timeout:
                 pass
+        else:
+            raise AssertionError("UDP listener did not respond to PING")
         # Replies (OP_OK, OP_ERR, rows), writes and unknown ops must all be ignored
         for n, op in enumerate([OP_ERR, OP_OK, OP_ROW_DATA, OP_MUTATE, OP_SUBSCRIBE, 0x7F, 0xFF]):
             u.sendto(frame(op, 100 + n, mutate_pay(1, 1)), ("127.0.0.1", PORT))
@@ -111,23 +113,42 @@ def test_get_never_returns_blobless_row(td):
                 return c
 
             done = threading.Event()
+            lock = threading.Lock()
             seen = [0, 0]  # rows, rows without their blob
+            errors = []
 
             def writer():
-                c = conn()
-                while not done.is_set():
-                    c.rpc(OP_MUTATE, mutate_pay(key, 1, blob=blob))
-                    c.rpc(OP_MUTATE, mutate_pay(key, 0, kind=3))  # removes the only blob
+                c = None
+                try:
+                    c = conn()
+                    while not done.is_set():
+                        c.rpc(OP_MUTATE, mutate_pay(key, 1, blob=blob))
+                        c.rpc(OP_MUTATE, mutate_pay(key, 0, kind=3))  # removes the only blob
+                except BaseException as exc:
+                    with lock:
+                        errors.append(("writer", repr(exc)))
+                finally:
+                    if c is not None:
+                        c.close()
 
             def reader():
-                c = conn()
-                while not done.is_set():
-                    c.s.sendall(frame(OP_GET, 1, get_pay(key)) * 64)
-                    for _ in range(64):
-                        op, _, pay = read_frame(c.s)
-                        if op == OP_ROW_DATA:
-                            seen[0] += 1
-                            seen[1] += len(pay) != 26 + len(blob)
+                c = None
+                try:
+                    c = conn()
+                    while not done.is_set():
+                        c.s.sendall(frame(OP_GET, 1, get_pay(key)) * 64)
+                        for _ in range(64):
+                            op, _, pay = read_frame(c.s)
+                            if op == OP_ROW_DATA:
+                                with lock:
+                                    seen[0] += 1
+                                    seen[1] += len(pay) != 26 + len(blob)
+                except BaseException as exc:
+                    with lock:
+                        errors.append(("reader", repr(exc)))
+                finally:
+                    if c is not None:
+                        c.close()
 
             threads = [threading.Thread(target=writer)] + [threading.Thread(target=reader) for _ in range(3)]
             for t in threads:
@@ -136,6 +157,7 @@ def test_get_never_returns_blobless_row(td):
             done.set()
             for t in threads:
                 t.join()
+            assert not errors, errors
             assert seen[0] > 0 and seen[1] == 0, f"{seen[1]} of {seen[0]} rows lacked their blob ({extra})"
         finally:
             stop(p)
@@ -461,7 +483,7 @@ def test_listener_failures_stop_the_server(td):
 
 def test_healthz_reports_shutdown(td):
     so = os.path.join(td, "slowsync.so")
-    subprocess.run(["gcc", "-shared", "-fPIC", "-O1", "-o", so,
+    subprocess.run(["gcc", "-shared", "-fPIC", "-O2", "-Wall", "-o", so,
                     os.path.join(ROOT, "scripts", "faultinject", "slowsync.c"), "-ldl"], check=True)
     trigger = os.path.join(td, "slow")
     port, metrics_port = next(FRESH_PORTS), next(FRESH_PORTS)
@@ -471,6 +493,8 @@ def test_healthz_reports_shutdown(td):
                          env=dict(os.environ, LD_PRELOAD=so, SLOW_TRIGGER=trigger, SLOW_PATTERN=".wal",
                                   SLOW_MS="2000"),
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    writer = None
+    stopper = None
     try:
         for _ in range(100):
             try:
@@ -478,6 +502,7 @@ def test_healthz_reports_shutdown(td):
                 break
             except ConnectionRefusedError:
                 time.sleep(0.05)
+        assert writer is not None, "server did not accept connection"
         stopper = Conn(port)
         assert healthz(metrics_port)[0] == b"HTTP/1.1 200 OK"
         open(trigger, "w").close()
@@ -488,6 +513,10 @@ def test_healthz_reports_shutdown(td):
         assert healthz(metrics_port)[0] == b"HTTP/1.1 503 Se"
         assert p.wait(timeout=20) == 0
     finally:
+        if writer is not None:
+            writer.close()
+        if stopper is not None:
+            stopper.close()
         stop(p)
     print("  [PASS] /healthz answers 503 while the server drains for shutdown")
 

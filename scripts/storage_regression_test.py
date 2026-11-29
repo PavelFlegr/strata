@@ -667,7 +667,7 @@ def main():
     global SHIM
     with tempfile.TemporaryDirectory(prefix="strata_storage_") as td:
         SHIM = os.path.join(td, "faultfs.so")
-        subprocess.run(["gcc", "-shared", "-fPIC", "-O1", "-o", SHIM, SHIM_SRC, "-ldl", "-lpthread"], check=True)
+        subprocess.run(["gcc", "-shared", "-fPIC", "-O2", "-Wall", "-o", SHIM, SHIM_SRC, "-ldl", "-lpthread"], check=True)
         test_data_dir_lock(td)
         test_tx_batch_replay_on_full_store(td)
         test_freed_room_waits_for_durable_delete(td)

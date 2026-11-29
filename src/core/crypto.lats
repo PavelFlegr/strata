@@ -88,10 +88,12 @@
   (set (idx (arrow c state) 5) (& (+ (idx (arrow c state) 5) f) 0xFFFFFFFF))
   (set (idx (arrow c state) 6) (& (+ (idx (arrow c state) 6) g) 0xFFFFFFFF))
   (set (idx (arrow c state) 7) (& (+ (idx (arrow c state) 7) h) 0xFFFFFFFF))
+  (mem_zero w 256)
   (return 0)
 )
 
 (fn sha256_update ((c Sha256Ctx) data n)
+  (if (< n 0) (return -1))
   (set (arrow c total) (+ (arrow c total) n))
   (let pos 0)
   (while (< pos n)
@@ -138,6 +140,7 @@
   (sha256_init ctx)
   (sha256_update ctx data n)
   (sha256_final ctx out)
+  (mem_zero ctx (sizeof Sha256Ctx))
   (return 0)
 )
 
@@ -168,6 +171,12 @@
   (sha256_update c2 opad 64)
   (sha256_update c2 inner 32)
   (sha256_final c2 out)
+  (mem_zero kbuf 64)
+  (mem_zero ipad 64)
+  (mem_zero opad 64)
+  (mem_zero inner 32)
+  (mem_zero c1 (sizeof Sha256Ctx))
+  (mem_zero c2 (sizeof Sha256Ctx))
   (return 0)
 )
 
@@ -231,6 +240,8 @@
     (store32 (+ out64 (* i 4)) (& (+ (idx work i) (idx st i)) 0xFFFFFFFF))
     (set i (+ i 1))
   )
+  (mem_zero st 64)
+  (mem_zero work 64)
   (return 0)
 )
 
@@ -238,8 +249,10 @@
 ; past 2^32 - 1. The counter is a 32-bit word in the ChaCha20 state, so wrapping it
 ; would reuse keystream already used for block 0 under the same key and nonce.
 (fn chacha20_xor (key32 counter nonce12 src dst n)
-  (let n_blocks (>>> (+ n 63) 6))
-  (if (|| (< counter 0) (< n 0) (> (+ counter n_blocks) 0x100000000)) (return -1))
+  (if (|| (< counter 0) (> counter 0xFFFFFFFF) (< n 0)) (return -1))
+  (let n_blocks 0)
+  (if (> n 0) (set n_blocks (+ (>>> (- n 1) 6) 1)))
+  (if (> n_blocks (- 0x100000000 counter)) (return -1))
   (let ks (array 64 u8))
   (let pos 0)
   (let ctr counter)
@@ -255,5 +268,6 @@
     (set pos (+ pos take))
     (set ctr (+ ctr 1))
   )
+  (mem_zero ks 64)
   (return 0)
 )

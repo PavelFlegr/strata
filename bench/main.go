@@ -54,6 +54,9 @@ func dialStrata(addr string) (*strataClient, error) {
 func (c *strataClient) close() { _ = c.conn.Close() }
 
 func (c *strataClient) rpc(op byte, payload []byte) (byte, []byte, error) {
+	if 12+len(payload) > len(c.buf) {
+		return 0, nil, fmt.Errorf("request payload too large: %d", len(payload))
+	}
 	c.req++
 	binary.BigEndian.PutUint16(c.hdr[0:2], wireMagic)
 	c.hdr[2] = wireVersion
@@ -69,7 +72,19 @@ func (c *strataClient) rpc(op byte, payload []byte) (byte, []byte, error) {
 	if _, err := io.ReadFull(c.conn, c.hdr[:]); err != nil {
 		return 0, nil, err
 	}
+	if magic := binary.BigEndian.Uint16(c.hdr[0:2]); magic != wireMagic {
+		return 0, nil, fmt.Errorf("bad reply magic: 0x%x", magic)
+	}
+	if c.hdr[2] != wireVersion {
+		return 0, nil, fmt.Errorf("bad reply version: %d", c.hdr[2])
+	}
+	if rid := binary.BigEndian.Uint32(c.hdr[4:8]); rid != c.req {
+		return 0, nil, fmt.Errorf("reply req_id mismatch: got %d want %d", rid, c.req)
+	}
 	rlen := binary.BigEndian.Uint32(c.hdr[8:12])
+	if int(rlen) > len(c.buf) {
+		return 0, nil, fmt.Errorf("reply payload too large: %d", rlen)
+	}
 	if rlen > 0 {
 		if _, err := io.ReadFull(c.conn, c.buf[:rlen]); err != nil {
 			return 0, nil, err
@@ -105,16 +120,8 @@ func pct(durs []time.Duration, p float64) float64 {
 	return float64(cp[idx].Nanoseconds()) / 1000.0 // us
 }
 
-func benchStrata(name, asyncAddr, syncAddr string) {
-	c, err := dialStrata(asyncAddr)
-	if err != nil {
-		panic(err)
-	}
-	defer c.close()
-
-	// 1. Bulk Load (30,000 rows in batches of 500)
+func seedStrata(c *strataClient, name string) {
 	batch := make([]byte, 8+batchSize*24)
-	t0 := time.Now()
 	for base := 0; base < bulkRows; base += batchSize {
 		binary.BigEndian.PutUint32(batch[0:4], 0)
 		binary.BigEndian.PutUint32(batch[4:8], batchSize)
@@ -130,8 +137,23 @@ func benchStrata(name, asyncAddr, syncAddr string) {
 			panic(fmt.Sprintf("%s PUT_BATCH failed: op=%x err=%v", name, op, err))
 		}
 	}
+	op, _, err := c.rpc(opCheckpoint, nil)
+	if err != nil || op != opOk {
+		panic(fmt.Sprintf("%s CHECKPOINT failed: op=%x err=%v", name, op, err))
+	}
+}
+
+func benchStrata(name, asyncAddr, syncAddr string) {
+	c, err := dialStrata(asyncAddr)
+	if err != nil {
+		panic(err)
+	}
+	defer c.close()
+
+	// 1. Bulk Load (30,000 rows in batches of 500 + checkpoint)
+	t0 := time.Now()
+	seedStrata(c, name)
 	dtBulk := time.Since(t0)
-	_, _, _ = c.rpc(opCheckpoint, nil)
 
 	// 2. Point GET (1 client, 50,000 random lookups)
 	getPay := make([]byte, 12)
@@ -151,19 +173,27 @@ func benchStrata(name, asyncAddr, syncAddr string) {
 	dtGet1 := time.Since(t0)
 	get1P50, get1P99 := pct(durs, 0.50), pct(durs, 0.99)
 
-	// 3. Point GET (16 concurrent clients, 160,000 total lookups)
+	// 3. Point GET (16 concurrent clients, 160,000 total lookups; pre-opened connections)
+	conns := make([]*strataClient, getConcThreads)
+	for th := 0; th < getConcThreads; th++ {
+		cc, err := dialStrata(asyncAddr)
+		if err != nil {
+			panic(err)
+		}
+		conns[th] = cc
+	}
+	defer func() {
+		for _, cc := range conns {
+			cc.close()
+		}
+	}()
 	var wg sync.WaitGroup
 	concDurs := make([][]time.Duration, getConcThreads)
 	t0 = time.Now()
 	for th := 0; th < getConcThreads; th++ {
 		wg.Add(1)
-		go func(tid int) {
+		go func(tid int, cc *strataClient) {
 			defer wg.Done()
-			cc, err := dialStrata(asyncAddr)
-			if err != nil {
-				panic(err)
-			}
-			defer cc.close()
 			gp := make([]byte, 12)
 			ld := make([]time.Duration, getConcPerThr)
 			for i := 0; i < getConcPerThr; i++ {
@@ -178,7 +208,7 @@ func benchStrata(name, asyncAddr, syncAddr string) {
 				}
 			}
 			concDurs[tid] = ld
-		}(th)
+		}(th, conns[th])
 	}
 	wg.Wait()
 	dtGet16 := time.Since(t0)
@@ -199,29 +229,36 @@ func benchStrata(name, asyncAddr, syncAddr string) {
 			panic(fmt.Sprintf("%s async MUTATE failed: i=%d op=%x err=%v", name, i, op, err))
 		}
 		if (i+1)%900 == 0 {
-			_, _, _ = c.rpc(opCheckpoint, nil)
+			op, _, err := c.rpc(opCheckpoint, nil)
+			if err != nil || op != opOk {
+				panic(fmt.Sprintf("%s async CHECKPOINT failed: op=%x err=%v", name, op, err))
+			}
 		}
 	}
 	dtMutAsync := time.Since(t0)
 	mutAP50, mutAP99 := pct(mutDurs, 0.50), pct(mutDurs, 0.99)
 
-	// 5. Durable fdatasync MUTATE (1,000 ops)
+	// 5. Durable fdatasync MUTATE (1,000 ops against pre-seeded 30k-row store)
 	cs, err := dialStrata(syncAddr)
 	if err != nil {
 		panic(err)
 	}
 	defer cs.close()
+	seedStrata(cs, name+"-sync")
 	syncDurs := make([]time.Duration, mutSyncOps)
 	t0 = time.Now()
 	for i := 0; i < mutSyncOps; i++ {
 		ts := time.Now()
-		op, _, err := cs.rpc(opMutate, encodeMutate(int64(i+1), int64(i), int64(i*5)))
+		op, _, err := cs.rpc(opMutate, encodeMutate(int64(100000+i+1), int64(i), int64(i*5)))
 		syncDurs[i] = time.Since(ts)
 		if err != nil || op != opOk {
 			panic(fmt.Sprintf("%s sync MUTATE failed: i=%d op=%x err=%v", name, i, op, err))
 		}
 		if (i+1)%900 == 0 {
-			_, _, _ = cs.rpc(opCheckpoint, nil)
+			op, _, err := cs.rpc(opCheckpoint, nil)
+			if err != nil || op != opOk {
+				panic(fmt.Sprintf("%s sync CHECKPOINT failed: op=%x err=%v", name, op, err))
+			}
 		}
 	}
 	dtMutSync := time.Since(t0)
@@ -288,19 +325,22 @@ func benchPostgres(dsn string) {
 	get1P50, get1P99 := pct(durs, 0.50), pct(durs, 0.99)
 	conn.Release()
 
-	// 3. Point GET (16 concurrent clients, 160,000 total lookups)
+	// 3. Point GET (16 concurrent clients, 160,000 total lookups; pre-opened connections)
+	pgConns := make([]*pgxpool.Conn, getConcThreads)
+	for th := 0; th < getConcThreads; th++ {
+		cc, err := pool.Acquire(ctx)
+		if err != nil {
+			panic(err)
+		}
+		pgConns[th] = cc
+	}
 	var wg sync.WaitGroup
 	concDurs := make([][]time.Duration, getConcThreads)
 	t0 = time.Now()
 	for th := 0; th < getConcThreads; th++ {
 		wg.Add(1)
-		go func(tid int) {
+		go func(tid int, cc *pgxpool.Conn) {
 			defer wg.Done()
-			cc, err := pool.Acquire(ctx)
-			if err != nil {
-				panic(err)
-			}
-			defer cc.Release()
 			ld := make([]time.Duration, getConcPerThr)
 			var a, b, c int64
 			for i := 0; i < getConcPerThr; i++ {
@@ -312,10 +352,13 @@ func benchPostgres(dsn string) {
 				ld[i] = time.Since(ts)
 			}
 			concDurs[tid] = ld
-		}(th)
+		}(th, pgConns[th])
 	}
 	wg.Wait()
 	dtGet16 := time.Since(t0)
+	for _, cc := range pgConns {
+		cc.Release()
+	}
 	allConc := make([]time.Duration, 0, getConcThreads*getConcPerThr)
 	for _, d := range concDurs {
 		allConc = append(allConc, d...)
@@ -327,7 +370,9 @@ func benchPostgres(dsn string) {
 	if err != nil {
 		panic(err)
 	}
-	_, _ = conn.Exec(ctx, "SET synchronous_commit = off")
+	if _, err := conn.Exec(ctx, "SET synchronous_commit = off"); err != nil {
+		panic(err)
+	}
 	mutDurs := make([]time.Duration, mutAsyncOps)
 	t0 = time.Now()
 	for i := 0; i < mutAsyncOps; i++ {
@@ -343,7 +388,9 @@ func benchPostgres(dsn string) {
 	mutAP50, mutAP99 := pct(mutDurs, 0.50), pct(mutDurs, 0.99)
 
 	// 5. Durable synchronous_commit = on UPSERT (1,000 ops)
-	_, _ = conn.Exec(ctx, "SET synchronous_commit = on")
+	if _, err := conn.Exec(ctx, "SET synchronous_commit = on"); err != nil {
+		panic(err)
+	}
 	syncDurs := make([]time.Duration, mutSyncOps)
 	t0 = time.Now()
 	for i := 0; i < mutSyncOps; i++ {
@@ -369,13 +416,12 @@ func benchPostgres(dsn string) {
 }
 
 func main() {
-	if len(os.Args) < 5 {
-		fmt.Fprintln(os.Stderr, "usage: bench <lats_async> <lats_sync> <odin_async> <odin_sync> [pg_dsn]")
+	if len(os.Args) < 3 {
+		fmt.Fprintln(os.Stderr, "usage: bench <lats_async> <lats_sync> [pg_dsn]")
 		os.Exit(1)
 	}
 	benchStrata("strata-lats", os.Args[1], os.Args[2])
-	benchStrata("strata-odin", os.Args[3], os.Args[4])
-	if len(os.Args) >= 6 && os.Args[5] != "" {
-		benchPostgres(os.Args[5])
+	if len(os.Args) >= 4 && os.Args[3] != "" {
+		benchPostgres(os.Args[3])
 	}
 }

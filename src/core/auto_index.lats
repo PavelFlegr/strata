@@ -430,7 +430,7 @@
   (let pos (sec_lower_bound entries len min_val AUTO_I64_MIN))
   (let found 0)
   (let visited 0)
-  (while (< pos len)
+  (while (&& (< pos len) (< found max_out))
     (let e (+ entries (* pos SEC_ENTRY_SIZE)))
     (let ev (load64 e))
     (if (> ev max_val) (break))
@@ -439,13 +439,11 @@
     (let k1 (load64 (+ e 16)))
     (let k2 (load64 (+ e 24)))
     (if (!= (eval_expr filter_expr k0 k1 k2) 0)
-      (if (< found max_out)
-        (do
-          (store64 (+ out_ptr (* found 24)) k0)
-          (store64 (+ out_ptr (* found 24) 8) k1)
-          (store64 (+ out_ptr (* found 24) 16) k2)
-          (set found (+ found 1))
-        )
+      (do
+        (store64 (+ out_ptr (* found 24)) k0)
+        (store64 (+ out_ptr (* found 24) 8) k1)
+        (store64 (+ out_ptr (* found 24) 16) k2)
+        (set found (+ found 1))
       )
     )
     (set pos (+ pos 1))
@@ -461,6 +459,7 @@
 ; Stores at out_pk the nth (0-based) primary key holding `val` in `slot_idx`.
 ; Returns 0 when fewer rows hold it.
 (fn auto_index_holder ((m AutoIndexManager) slot_idx val nth out_pk)
+  (if (< nth 0) (return 0))
   (let s (struct AutoIndexSlot) (idx (arrow m slots) slot_idx))
   (if (== (arrow s active) 0) (return 0))
   (let entries (arrow s entries))

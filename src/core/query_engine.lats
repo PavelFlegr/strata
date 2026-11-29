@@ -105,6 +105,7 @@
 
 (fn view_define ((vr ViewRegistry) db_id name nlen col op val lim sort_desc)
   (if (|| (<= nlen 0) (> nlen MAX_VIEW_NAME)) (return 0))
+  (if (== (view_filter_valid col op) 0) (return 0))
   (let existing (struct LiveView) (view_find_owned vr db_id name nlen))
   (if (!= existing 0)
     (do
@@ -270,6 +271,7 @@
 (struct FtsIndex
   (count i64)      ; slots [0, count) have been handed out
   (live i64)       ; used postings
+  (doc_count i64)  ; distinct indexed docs in doc_keys
   (free_head i64)  ; freed slots below count, reused before count grows
   (posting_cap i64) ; FTS_MAX_POSTINGS; tests lower it to reach the full case
   (token_heads (array FTS_TOKEN_BUCKETS i64))
@@ -282,6 +284,7 @@
 (fn fts_init ((f FtsIndex))
   (set (arrow f count) 0)
   (set (arrow f live) 0)
+  (set (arrow f doc_count) 0)
   (set (arrow f free_head) FTS_NONE)
   (set (arrow f posting_cap) FTS_MAX_POSTINGS)
   (let i 0)
@@ -320,23 +323,28 @@
   (return (& (>>> (* doc_id 0x9E3779B97F4A7C15) 40) FTS_DOC_MASK))
 )
 
-; Slot of doc_id in the doc table, or of the empty slot where it would go.
+; Slot of doc_id in the doc table, or of the empty slot where it would go, or -1 if invalid/full.
 (fn fts_doc_slot ((f FtsIndex) doc_id)
+  (if (< doc_id 0) (return -1))
   (let slot (fts_doc_home doc_id))
-  (while (== 1 1)
+  (let probes 0)
+  (while (< probes FTS_DOC_SLOTS)
     (let k (idx (arrow f doc_keys) slot))
     (if (|| (== k 0) (== k (+ doc_id 1))) (return slot))
     (set slot (& (+ slot 1) FTS_DOC_MASK))
+    (set probes (+ probes 1))
   )
-  (return slot)
+  (return -1)
 )
 
 ; Backward-shift delete (no tombstones, so doc churn never slows lookups down).
 (fn fts_doc_unlink ((f FtsIndex) slot)
   (let hole slot)
   (let j slot)
-  (while (== 1 1)
+  (let scanned 1)
+  (while (< scanned FTS_DOC_SLOTS)
     (set j (& (+ j 1) FTS_DOC_MASK))
+    (set scanned (+ scanned 1))
     (let k (idx (arrow f doc_keys) j))
     (if (== k 0) (break))
     (let home (fts_doc_home (- k 1)))
@@ -394,9 +402,12 @@
 ; doc's tokens in one go. Returns 1 if it is present afterwards (even with the index
 ; full), 0 if the index is full.
 (fn fts_add_posting ((f FtsIndex) tok_hash doc_id)
+  (if (< doc_id 0) (return 0))
   (if (== (fts_just_added f tok_hash doc_id) 1) (return 1))
   (let dslot (fts_doc_slot f doc_id))
+  (if (< dslot 0) (return 0))
   (let has_doc (!= (idx (arrow f doc_keys) dslot) 0))
+  (if (&& (== has_doc 0) (>= (arrow f doc_count) FTS_MAX_DOCS)) (return 0))
   (if (>= (arrow f live) (arrow f posting_cap)) (return 0))
   ; Not full, so either a freed slot exists or count < posting_cap
   (let dst (arrow f free_head))
@@ -414,7 +425,10 @@
   (fts_bucket_push f dst)
   (if has_doc
     (set (arrow np next) (idx (arrow f doc_heads) dslot))
-    (set (idx (arrow f doc_keys) dslot) (+ doc_id 1))
+    (do
+      (set (idx (arrow f doc_keys) dslot) (+ doc_id 1))
+      (set (arrow f doc_count) (+ (arrow f doc_count) 1))
+    )
   )
   (set (idx (arrow f doc_heads) dslot) dst)
   (set (arrow f live) (+ (arrow f live) 1))
@@ -424,8 +438,9 @@
 ; Drops every posting of doc_id (called when a doc is deleted or overwritten).
 ; Returns the number of postings removed.
 (fn fts_remove_doc ((f FtsIndex) doc_id)
+  (if (< doc_id 0) (return 0))
   (let dslot (fts_doc_slot f doc_id))
-  (if (== (idx (arrow f doc_keys) dslot) 0) (return 0))
+  (if (|| (< dslot 0) (== (idx (arrow f doc_keys) dslot) 0)) (return 0))
   (let removed 0)
   (let posting_idx (idx (arrow f doc_heads) dslot))
   (while (!= posting_idx FTS_NONE)
@@ -438,6 +453,7 @@
     (set posting_idx next)
   )
   (fts_doc_unlink f dslot)
+  (set (arrow f doc_count) (- (arrow f doc_count) 1))
   (set (arrow f live) (- (arrow f live) removed))
   ; An empty index starts over, so it reuses the memory it has already touched
   (if (== (arrow f live) 0)
@@ -475,6 +491,7 @@
 ; up midway the doc's postings are rolled back, so it is never partially searchable.
 ; Returns 1 if indexed, 0 if the index is full (the doc is then not searchable).
 (fn fts_index_doc ((f FtsIndex) doc_id text tlen)
+  (if (< doc_id 0) (return 0))
   (fts_remove_doc f doc_id)
   (let wlen (array 8 u8))
   (let start (fts_next_token text tlen 0 wlen))
@@ -534,8 +551,9 @@
 ; One pass over the doc's postings (which hold distinct tokens), however many words
 ; the query has: walking the doc once per word stalls on large docs.
 (fn fts_doc_has_all ((f FtsIndex) doc_id tokens n)
+  (if (< doc_id 0) (return 0))
   (let dslot (fts_doc_slot f doc_id))
-  (if (== (idx (arrow f doc_keys) dslot) 0) (return 0))
+  (if (|| (< dslot 0) (== (idx (arrow f doc_keys) dslot) 0)) (return 0))
   (let missing n)
   (let posting_idx (idx (arrow f doc_heads) dslot))
   (while (&& (> missing 0) (!= posting_idx FTS_NONE))
@@ -625,8 +643,9 @@
   (while (< i (arrow g edge_count))
     (let u (idx (arrow g src) i))
     (let v (idx (arrow g dst) i))
-    (if (&& (== (datalog_has_reach g u v) 0) (< (arrow g reach_count) MAX_DL_EDGES))
+    (if (== (datalog_has_reach g u v) 0)
       (do
+        (if (>= (arrow g reach_count) MAX_DL_EDGES) (return -1))
         (let rc (arrow g reach_count))
         (set (idx (arrow g r_src) rc) u)
         (set (idx (arrow g r_dst) rc) v)
@@ -647,8 +666,9 @@
         (if (== (idx (arrow g r_src) ri) y)
           (do
             (let z (idx (arrow g r_dst) ri))
-            (if (&& (== (datalog_has_reach g x z) 0) (< (arrow g reach_count) MAX_DL_EDGES))
+            (if (== (datalog_has_reach g x z) 0)
               (do
+                (if (>= (arrow g reach_count) MAX_DL_EDGES) (return -1))
                 (let rc (arrow g reach_count))
                 (set (idx (arrow g r_src) rc) x)
                 (set (idx (arrow g r_dst) rc) z)
@@ -689,10 +709,38 @@
   (return 0)
 )
 
-; Password verifier = HMAC-SHA256(key=user name, msg=password): salted per user so
-; equal passwords don't produce equal verifiers.
+(const RBAC_KDF_ITERS 1000)
+
+; Password verifier = PBKDF2-HMAC-SHA256(password, salt=user name, c=1000, dkLen=32):
+; salted per user and stretched with iterated HMAC-SHA256.
 (fn rbac_password_hash (name nlen pass plen out)
-  (hmac_sha256 name nlen pass plen out)
+  (let salt (array 36 u8))
+  (let slen nlen)
+  (if (< slen 0) (set slen 0))
+  (if (> slen 32) (set slen 32))
+  (if (> slen 0) (mem_copy salt name slen))
+  (store8 (+ salt slen) 0)
+  (store8 (+ salt slen 1) 0)
+  (store8 (+ salt slen 2) 0)
+  (store8 (+ salt slen 3) 1)
+  (let u (array 32 u8))
+  (let next_u (array 32 u8))
+  (hmac_sha256 pass plen salt (+ slen 4) u)
+  (mem_copy out u 32)
+  (let iter 1)
+  (while (< iter RBAC_KDF_ITERS)
+    (hmac_sha256 pass plen u 32 next_u)
+    (let j 0)
+    (while (< j 32)
+      (store8 (+ out j) (^ (load8 (+ out j)) (load8 (+ next_u j))))
+      (set j (+ j 1))
+    )
+    (mem_copy u next_u 32)
+    (set iter (+ iter 1))
+  )
+  (mem_zero salt 36)
+  (mem_zero u 32)
+  (mem_zero next_u 32)
   (return 0)
 )
 
@@ -709,7 +757,7 @@
 )
 
 (fn rbac_add_user ((r RbacStore) name nlen pass plen role)
-  (if (|| (<= nlen 0) (> nlen 32)) (return 0))
+  (if (|| (<= nlen 0) (> nlen 32) (< plen 0)) (return 0))
   (if (|| (< role RBAC_READER) (> role RBAC_ADMIN)) (return 0))
   (if (!= (rbac_find_user r name nlen) 0) (return 0))
   (let i 0)
@@ -731,10 +779,35 @@
 )
 
 (fn rbac_authenticate ((r RbacStore) name nlen pass plen)
-  (let u (struct RbacUser) (rbac_find_user r name nlen))
-  (if (== u 0) (return RBAC_NONE))
+  (if (|| (< nlen 0) (< plen 0)) (return RBAC_NONE))
+  (let found_u 0)
+  (let found_role RBAC_NONE)
+  (let i 0)
+  (while (< i MAX_RBAC_USERS)
+    (let u (struct RbacUser) (idx (arrow r users) i))
+    (if (&& (!= (arrow u used) 0) (== (arrow u name_len) nlen))
+      (if (== (ct_bytes_equal (arrow u name) name nlen) 1)
+        (do
+          (set found_u u)
+          (set found_role (arrow u role))
+        )
+      )
+    )
+    (set i (+ i 1))
+  )
   (let h (array 32 u8))
+  (let dummy (array 32 u8))
+  (mem_zero dummy 32)
   (rbac_password_hash name nlen pass plen h)
-  (if (== (ct_bytes_equal (arrow u pass_hash) h 32) 1) (return (arrow u role)))
+  (let target dummy)
+  (if (!= found_u 0)
+    (do
+      (let fu (struct RbacUser) found_u)
+      (set target (arrow fu pass_hash))
+    )
+  )
+  (let ok (ct_bytes_equal target h 32))
+  (mem_zero h 32)
+  (if (&& (!= found_u 0) (== ok 1)) (return found_role))
   (return RBAC_NONE)
 )
