@@ -241,7 +241,7 @@ PEERS=10.0.0.1:7430,10.0.0.2:7430,10.0.0.3:7430   # every member, including this
   --raft-id 0 --raft-peers $PEERS --auth-secret "$SECRET" [--raft-snapshot-every 10000]
 ```
 
-- `--raft-peers` lists every member as `IPv4:port` (or `localhost:port`; host names are not resolved); the cluster size is the list length. `--raft-id` is this node's 0-based index into it, and that entry must be the address its `--port` is reachable at: nodes talk to each other over the normal client port and wire protocol, and the address is what followers hand out as the leader hint.
+- `--raft-peers` lists every member as `IPv4:port` (or `localhost:port`; host names are not resolved); the cluster size is the list length. `--raft-id` is this node's 0-based index into it, and that entry must be the address its `--port` is reachable at: nodes talk to each other over the normal client port and wire protocol, and the address is what followers hand out as the leader hint. A list naming one server twice (`localhost` is `127.0.0.1`, and every `127.x.x.x` or `0.0.0.0` address is this machine), or naming this machine with its own `--port` in another slot (usually a wrong `--raft-id`), is refused at startup. At runtime a reply whose responder id isn't the member that was dialled is ignored, and so is any Raft RPC naming the receiver's own id as its candidate or leader (it is answered as refused, changing nothing); both are logged once.
 - With `--auth-secret`, nodes authenticate to each other with the `OP_AUTH` challenge, so every member needs the same secret. Without it any client can send Raft RPCs.
 - `--raft-snapshot-every N` (default 10000): applied entries between snapshots / log compactions.
 - `--no-fsync` applies to the Raft files too.
