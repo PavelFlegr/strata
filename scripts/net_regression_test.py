@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Regression tests for the networking review findings: UDP reply loops, GET vs blob
 deletion, io_uring counter wrap, command-line validation, /healthz starvation,
-SUBSCRIBE after USE_DB, resending after a send timeout, connection limits and large
-batches to subscribers."""
+SUBSCRIBE after USE_DB, resending after a send timeout, connection limits, large batches
+to subscribers and pipelining after SUBSCRIBE."""
 import hashlib
 import hmac
 import itertools
@@ -512,6 +512,29 @@ def test_unauthenticated_idle_timeout(td):
     print("  [PASS] Idle unauthenticated connections are closed; authenticated ones are kept")
 
 
+def test_pipeline_after_subscribe_fills_buffer(td):
+    path = os.path.join(td, "pipe.sock")
+    p = start_srv(next(FRESH_PORTS), os.path.join(td, "pipe.img"), extra=("--unix", path))
+    try:
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(10)
+        s.connect(path)
+        # Together 24 bytes over the 256 KiB receive buffer: the last PING is still
+        # incomplete when the buffer is full, right after a SUBSCRIBE that sent its reply
+        s.sendall(frame(OP_PING, 1, b"a" * 131060) + frame(OP_SUBSCRIBE, 2) + frame(OP_PING, 3, b"b" * 131072))
+        rids = []
+        while len(rids) < 3:
+            op, rid, _ = read_frame(s)
+            if op != OP_DELTA:
+                assert op == OP_OK, (op, rid)
+                rids.append(rid)
+        assert rids == [1, 2, 3], rids
+        s.close()
+    finally:
+        stop(p)
+    print("  [PASS] A frame cut off by a full buffer after SUBSCRIBE is still read")
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="strata_net_") as td:
         for test in (test_udp_only_answers_reads, test_get_never_returns_blobless_row,
@@ -521,7 +544,7 @@ def main():
                      test_subscribe_on_uring, test_second_server_cannot_share_port,
                      test_unix_socket_is_not_taken_over, test_listener_failures_stop_the_server,
                      test_healthz_reports_shutdown,
-                     test_unauthenticated_idle_timeout):
+                     test_unauthenticated_idle_timeout, test_pipeline_after_subscribe_fills_buffer):
             test(td)
     print("ALL NET REGRESSION TESTS PASSED!")
 

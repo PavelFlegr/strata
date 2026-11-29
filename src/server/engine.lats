@@ -5214,6 +5214,16 @@
       (if (> (+ pos frame_len) have)
         (if (== tx_len 0)
           (do
+            ; A SUBSCRIBE earlier in this batch leaves tx empty with pos > 0: move the
+            ; partial frame to the front, or a full buffer would make recv read 0 bytes
+            (if (> pos 0)
+              (do
+                (let partial (- have pos))
+                (memmove rx (+ rx pos) partial)
+                (set have partial)
+                (set pos 0)
+              )
+            )
             (while (< (- have pos) frame_len)
               ; Queued deltas must keep draining while the request is incomplete
               (if (>= sub_slot 0) (sub_wait_readable cfd sub_slot))
