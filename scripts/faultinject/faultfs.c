@@ -27,8 +27,21 @@
  * files but not others). Otherwise the page cache survives, as with SIGKILL. SIGUSR2
  * always simulates power loss.
  *
+ * errdrop on a directory fsync rolls back the renames, creations and unlinks in that
+ * directory since its last successful fsync, as if they never reached the disk.
+ *
  * $FAULTFS_TRACE: every armed call is appended as "op basename", every rule that
  * fires as "FIRED rule".
+ *
+ * Calls are matched under the name the file has now: a rename also renames the fds
+ * already open on it. A tracked file is released when its last fd closes, unless it
+ * still has unsynced data (that data can still be lost, so the pre-image is kept).
+ *
+ * exec: the shim's state (unsynced data, pending directory ops, rule counts) is
+ * handed to the new image through an inherited memfd named by $FAULTFS_STATE_FD, so
+ * a server that re-executes itself (Raft snapshot install) can still lose what it
+ * had not synced before the exec. The new image only knows the fds it opens itself:
+ * fds inherited across exec pass through untracked (the server closes them all).
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -63,7 +76,8 @@ enum { DIROP_RENAME = 1, DIROP_CREATE = 2, DIROP_UNLINK = 3 };
 
 typedef struct { char op[12]; char glob[128]; long nth; int plus; char action[12]; long seen; } Rule;
 typedef struct Undo { struct Undo *next; off_t off; off_t old_size; size_t len; char data[]; } Undo;
-typedef struct { dev_t dev; ino_t ino; int fd; int fail_next_write; char path[PATH_MAX]; Undo *undo; } File;
+/* in_use = 0: a free slot. refs counts the caller's fds bound to it (fd_file). */
+typedef struct { int in_use; int refs; dev_t dev; ino_t ino; int fd; int fail_next_write; char path[PATH_MAX]; Undo *undo; } File;
 typedef struct { int kind; char from[PATH_MAX]; char to[PATH_MAX]; char backup[PATH_MAX + 24]; } DirOp;
 
 static int (*real_open)(const char *, int, ...);
@@ -76,10 +90,13 @@ static int (*real_ftruncate)(int, off_t);
 static int (*real_rename)(const char *, const char *);
 static int (*real_unlink)(const char *);
 static int (*real_msync)(void *, size_t, int);
+static int (*real_execve)(const char *, char *const[], char *const[]);
+extern char **environ;
 
 static pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
 static char root[PATH_MAX];
 static char *fd_path[MAX_FDS];
+static File *fd_file[MAX_FDS]; /* the tracked file a caller fd was bound to, if any */
 static Rule rules[MAX_RULES];
 static int nrules, armed, powerloss, trace_fd = -1;
 static const char *arm_file, *keep_globs;
@@ -169,22 +186,82 @@ static const char *match(const char *op, const char *path) {
 
 /* --- Durability tracking ------------------------------------------------- */
 
+static File *find_file(dev_t dev, ino_t ino) {
+    for (int i = 0; i < nfiles; i++)
+        if (files[i].in_use && files[i].dev == dev && files[i].ino == ino) return &files[i];
+    return NULL;
+}
+
+static File *new_file_slot(void) {
+    for (int i = 0; i < nfiles; i++)
+        if (!files[i].in_use) return &files[i];
+    if (nfiles == MAX_FILES) die("too many files open or closed with unsynced data");
+    return &files[nfiles++];
+}
+
+/* Drops a tracked file nobody can change any more: no fd of the caller is bound to
+ * it and nothing about it is left to lose. */
+static void release_if_unused(File *f) {
+    if (!f->in_use || f->refs > 0 || f->undo) return;
+    real_close(f->fd);
+    f->in_use = 0;
+}
+
+static void unbind_fd(int fd) {
+    File *f = fd_file[fd];
+    if (!f) return;
+    fd_file[fd] = NULL;
+    f->refs--;
+    release_if_unused(f);
+}
+
+/* The tracked file behind the caller's fd, tracking it now if needed. Looked up by
+ * inode every time (not just via fd_file): an fd number can be reused by a call the
+ * shim doesn't see (dup2, an fd inherited across exec). */
 static File *file_for(int fd, const char *path) {
     struct stat st;
     if (fstat(fd, &st) != 0) die("fstat failed");
-    for (int i = 0; i < nfiles; i++)
-        if (files[i].dev == st.st_dev && files[i].ino == st.st_ino) return &files[i];
-    if (nfiles == MAX_FILES) die("too many files");
-    File *f = &files[nfiles++];
-    f->dev = st.st_dev;
-    f->ino = st.st_ino;
-    /* Our own read-write handle, so the file can be restored after renames/closes */
-    char proc[64];
-    snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
-    f->fd = (int)real_open(proc, O_RDWR);
-    if (f->fd < 0) die("cannot reopen a tracked file");
-    snprintf(f->path, sizeof f->path, "%s", path);
+    File *f = find_file(st.st_dev, st.st_ino);
+    if (!f) {
+        f = new_file_slot();
+        memset(f, 0, sizeof *f);
+        f->in_use = 1;
+        f->dev = st.st_dev;
+        f->ino = st.st_ino;
+        /* Our own read-write handle, so the file can be restored after renames/closes */
+        char proc[64];
+        snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+        f->fd = (int)real_open(proc, O_RDWR | O_CLOEXEC); /* save_state passes on the ones exec needs */
+        if (f->fd < 0) die("cannot reopen a tracked file");
+        snprintf(f->path, sizeof f->path, "%s", path);
+    }
+    if (fd_file[fd] != f) {
+        unbind_fd(fd);
+        fd_file[fd] = f;
+        f->refs++;
+    }
     return f;
+}
+
+/* fds the shim opened for itself, which the caller must not close behind our back
+ * (the server closes every fd before re-executing itself) */
+static int is_shim_fd(int fd) {
+    if (fd == trace_fd) return 1;
+    for (int i = 0; i < nfiles; i++)
+        if (files[i].in_use && files[i].fd == fd) return 1;
+    return 0;
+}
+
+/* After a rename (or its rollback), the file and every fd open on it go by the new
+ * name, so later calls through those fds match rules and trace under it. */
+static void rename_tracked_paths(const char *from, const char *to) {
+    for (int i = 0; i < nfiles; i++)
+        if (files[i].in_use && !strcmp(files[i].path, from)) snprintf(files[i].path, sizeof files[i].path, "%s", to);
+    for (int fd = 0; fd < MAX_FDS; fd++)
+        if (fd_path[fd] && !strcmp(fd_path[fd], from)) {
+            free(fd_path[fd]);
+            fd_path[fd] = strdup(to);
+        }
 }
 
 /* Remembers how to undo a change of [off, off+len) made to a file of old_size. */
@@ -225,10 +302,56 @@ static off_t size_of(int fd) {
     return st.st_size;
 }
 
-static void dirops_commit(void) {
-    for (int i = 0; i < ndirops; i++)
-        if (dirops[i].backup[0]) real_unlink(dirops[i].backup);
-    ndirops = 0;
+/* 1 if path's parent directory is the directory dir_st describes (compared by
+ * inode, so "data" and "./data/" are the same directory) */
+static int parent_is(const char *path, const struct stat *dir_st) {
+    char parent[PATH_MAX];
+    const char *slash = strrchr(path, '/');
+    if (!slash) snprintf(parent, sizeof parent, ".");
+    else if (slash == path) snprintf(parent, sizeof parent, "/");
+    else snprintf(parent, sizeof parent, "%.*s", (int)(slash - path), path);
+    struct stat st;
+    return stat(parent, &st) == 0 && st.st_dev == dir_st->st_dev && st.st_ino == dir_st->st_ino;
+}
+
+/* A directory fsync covers the ops that changed an entry in that directory (a rename
+ * between directories counts for both). */
+static int dirop_in(const DirOp *d, const struct stat *dir_st) {
+    return parent_is(d->from, dir_st) || (d->kind == DIROP_RENAME && parent_is(d->to, dir_st));
+}
+
+/* The op is durable (or kept by write-back): only its backup link has to go */
+static void dirop_forget(DirOp *d) {
+    if (d->backup[0]) real_unlink(d->backup);
+}
+
+static void dirop_undo(DirOp *r) {
+    if (r->kind == DIROP_RENAME) {
+        if (real_rename(r->to, r->from) != 0) die("rollback rename failed");
+        if (r->backup[0] && real_rename(r->backup, r->to) != 0) die("rollback restore failed");
+        rename_tracked_paths(r->to, r->from);
+    } else if (r->kind == DIROP_CREATE) {
+        if (real_unlink(r->from) != 0 && errno != ENOENT) die("rollback create failed");
+    } else if (r->kind == DIROP_UNLINK) {
+        if (r->backup[0] && real_rename(r->backup, r->from) != 0) die("rollback unlink failed");
+    }
+}
+
+/* A directory fsync finished: its ops became durable (lost = 0) or, after errdrop,
+ * never will (lost = 1: undone newest first). Ops in other directories stay pending,
+ * in order. */
+static void dirops_settle(int dir_fd, int lost) {
+    struct stat dir_st;
+    if (fstat(dir_fd, &dir_st) != 0) die("fstat failed");
+    if (lost)
+        for (int i = ndirops - 1; i >= 0; i--)
+            if (dirop_in(&dirops[i], &dir_st)) dirop_undo(&dirops[i]);
+    int pending = 0;
+    for (int i = 0; i < ndirops; i++) {
+        if (!dirop_in(&dirops[i], &dir_st)) dirops[pending++] = dirops[i];
+        else if (!lost) dirop_forget(&dirops[i]);
+    }
+    ndirops = pending;
 }
 
 static int kept(const char *path) {
@@ -243,26 +366,11 @@ static int kept(const char *path) {
 
 static void lose_unsynced(void) {
     for (int i = 0; i < nfiles; i++)
-        if (!kept(files[i].path)) undo_apply(&files[i]);
+        if (files[i].in_use && !kept(files[i].path)) undo_apply(&files[i]);
     while (ndirops > 0) {
         DirOp *r = &dirops[--ndirops];
-        if (r->kind == DIROP_RENAME) {
-            if (kept(r->to)) {
-                if (r->backup[0]) real_unlink(r->backup);
-                continue;
-            }
-            if (real_rename(r->to, r->from) != 0) die("rollback rename failed");
-            if (r->backup[0] && real_rename(r->backup, r->to) != 0) die("rollback restore failed");
-        } else if (r->kind == DIROP_CREATE) {
-            if (kept(r->from)) continue;
-            if (real_unlink(r->from) != 0 && errno != ENOENT) die("rollback create failed");
-        } else if (r->kind == DIROP_UNLINK) {
-            if (kept(r->from)) {
-                if (r->backup[0]) real_unlink(r->backup);
-                continue;
-            }
-            if (r->backup[0] && real_rename(r->backup, r->from) != 0) die("rollback unlink failed");
-        }
+        if (kept(r->kind == DIROP_RENAME ? r->to : r->from)) dirop_forget(r);
+        else dirop_undo(r);
     }
 }
 
@@ -270,6 +378,102 @@ static void crash(int lose) {
     if (lose) lose_unsynced();
     syscall(SYS_kill, getpid(), SIGKILL);
     for (;;) pause();
+}
+
+/* --- Handing the state across exec ----------------------------------------- */
+
+static void put(int fd, const void *p, size_t n) {
+    for (const char *c = p; n > 0;) {
+        long w = syscall(SYS_write, fd, c, n);
+        if (w <= 0) die("cannot save the state for exec");
+        c += w;
+        n -= (size_t)w;
+    }
+}
+
+static void get(int fd, void *p, size_t n) {
+    for (char *c = p; n > 0;) {
+        long r = syscall(SYS_read, fd, c, n);
+        if (r <= 0) die("cannot load the state from before exec");
+        c += r;
+        n -= (size_t)r;
+    }
+}
+
+/* Writes what the new image must know into a memfd it inherits, and lets it inherit
+ * the handles of the files with unsynced data. Returns the memfd. Caller holds mtx.
+ * A file without unsynced data is not passed on: nothing about it can be lost. */
+static int save_state(void) {
+    int fd = (int)syscall(SYS_memfd_create, "faultfs-state", 0);
+    if (fd < 0) die("memfd_create failed");
+    put(fd, &armed, sizeof armed);
+    put(fd, &nrules, sizeof nrules);
+    put(fd, rules, sizeof rules[0] * (size_t)nrules);
+    put(fd, &backup_seq, sizeof backup_seq);
+    put(fd, &ndirops, sizeof ndirops);
+    put(fd, dirops, sizeof dirops[0] * (size_t)ndirops);
+    int nsaved = 0;
+    for (int i = 0; i < nfiles; i++)
+        if (files[i].in_use && files[i].undo) nsaved++;
+    put(fd, &nsaved, sizeof nsaved);
+    for (int i = 0; i < nfiles; i++) {
+        File *f = &files[i];
+        if (!f->in_use || !f->undo) continue;
+        if (fcntl(f->fd, F_SETFD, 0) != 0) die("cannot pass a tracked file to exec");
+        put(fd, f, sizeof *f);
+        int nundo = 0;
+        for (Undo *u = f->undo; u; u = u->next) nundo++;
+        put(fd, &nundo, sizeof nundo);
+        for (Undo *u = f->undo; u; u = u->next) { /* newest first, as on the list */
+            put(fd, u, sizeof *u);
+            put(fd, u->data, u->len);
+        }
+    }
+    return fd;
+}
+
+/* The exec failed: the old image goes on with its state as it was */
+static void discard_saved_state(int state_fd) {
+    real_close(state_fd);
+    for (int i = 0; i < nfiles; i++)
+        if (files[i].in_use && files[i].undo) fcntl(files[i].fd, F_SETFD, FD_CLOEXEC);
+}
+
+static void load_state(int fd) {
+    if (lseek(fd, 0, SEEK_SET) != 0) die("cannot rewind the state from before exec");
+    get(fd, &armed, sizeof armed);
+    get(fd, &nrules, sizeof nrules);
+    if (nrules < 0 || nrules > MAX_RULES) die("bad state from before exec");
+    get(fd, rules, sizeof rules[0] * (size_t)nrules);
+    get(fd, &backup_seq, sizeof backup_seq);
+    get(fd, &ndirops, sizeof ndirops);
+    if (ndirops < 0 || ndirops > MAX_DIROPS) die("bad state from before exec");
+    get(fd, dirops, sizeof dirops[0] * (size_t)ndirops);
+    int nsaved;
+    get(fd, &nsaved, sizeof nsaved);
+    if (nsaved < 0 || nsaved > MAX_FILES) die("bad state from before exec");
+    for (int k = 0; k < nsaved; k++) {
+        File *f = &files[nfiles++];
+        get(fd, f, sizeof *f);
+        f->refs = 0; /* the new image has not opened it yet */
+        f->undo = NULL;
+        if (fcntl(f->fd, F_SETFD, FD_CLOEXEC) != 0) die("a tracked file did not survive exec");
+        int nundo;
+        get(fd, &nundo, sizeof nundo);
+        Undo **tail = &f->undo;
+        for (int j = 0; j < nundo; j++) {
+            Undo head;
+            get(fd, &head, sizeof head);
+            Undo *u = malloc(sizeof *u + head.len);
+            if (!u) die("out of memory");
+            memcpy(u, &head, sizeof head);
+            get(fd, u->data, u->len);
+            u->next = NULL;
+            *tail = u;
+            tail = &u->next;
+        }
+    }
+    real_close(fd);
 }
 
 static void *signal_thread(void *arg) {
@@ -295,6 +499,7 @@ __attribute__((constructor)) static void init(void) {
     real_rename = dlsym(RTLD_NEXT, "rename");
     real_unlink = dlsym(RTLD_NEXT, "unlink");
     real_msync = dlsym(RTLD_NEXT, "msync");
+    real_execve = dlsym(RTLD_NEXT, "execve");
     const char *dir = getenv("FAULTFS_DIR");
     if (!dir) return;
     snprintf(root, sizeof root, "%s", dir);
@@ -305,11 +510,16 @@ __attribute__((constructor)) static void init(void) {
     const char *pl = getenv("FAULTFS_POWERLOSS");
     powerloss = pl && *pl == '1';
     const char *tr = getenv("FAULTFS_TRACE");
-    if (tr) trace_fd = (int)real_open(tr, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (tr) trace_fd = (int)real_open(tr, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
     const char *spec = getenv("FAULTFS_RULES");
     if (spec) {
         parse_rules(spec);
         armed = 1;
+    }
+    const char *state_fd = getenv("FAULTFS_STATE_FD");
+    if (state_fd) {
+        load_state(atoi(state_fd));
+        unsetenv("FAULTFS_STATE_FD"); /* for this image only, not for its children */
     }
     sigset_t set;
     sigemptyset(&set);
@@ -378,6 +588,7 @@ static long do_open(const char *path, int flags, mode_t mode) {
     ret = real_open(path, flags, mode);
     if (ret >= MAX_FDS) die("fd exceeds MAX_FDS");
     if (ret >= 0) {
+        unbind_fd((int)ret); /* the number was freed by a call the shim doesn't see */
         free(fd_path[ret]);
         fd_path[ret] = strdup(path);
         if ((flags & O_CREAT) && !existed) {
@@ -426,6 +637,11 @@ long fi_close(int fd) __asm__("close");
 long fi_close(int fd) {
     if (fd >= 0 && fd < MAX_FDS) {
         pthread_mutex_lock(&mtx);
+        if (is_shim_fd(fd)) { /* not the caller's to close; pretend it was */
+            pthread_mutex_unlock(&mtx);
+            return 0;
+        }
+        unbind_fd(fd);
         long ret = real_close(fd);
         int saved = errno;
         free(fd_path[fd]);
@@ -511,7 +727,8 @@ static long do_sync(const char *op, int (*real)(int), int fd) {
     const char *action = match(op, fd_path[fd]);
     int dir = is_dir(fd_path[fd]);
     if (action && !strcmp(action, "errdrop")) {
-        if (!dir) undo_apply(file_for(fd, fd_path[fd]));
+        if (dir) dirops_settle(fd, 1);
+        else undo_apply(file_for(fd, fd_path[fd]));
         return fail(EIO, FAIL_FULL);
     }
     long ret;
@@ -523,7 +740,7 @@ static long do_sync(const char *op, int (*real)(int), int fd) {
     dir = is_dir(fd_path[fd]);
     ret = real(fd);
     if (ret == 0) {
-        if (dir) dirops_commit();
+        if (dir) dirops_settle(fd, 0);
         else undo_drop(file_for(fd, fd_path[fd]));
     }
     return finish(action, ret);
@@ -576,8 +793,7 @@ long fi_rename(const char *from, const char *to) {
     ret = real_rename(from, to);
     if (ret == 0) {
         ndirops++;
-        for (int i = 0; i < nfiles; i++)
-            if (!strcmp(files[i].path, from)) snprintf(files[i].path, sizeof files[i].path, "%s", to);
+        rename_tracked_paths(from, to);
     } else if (r->backup[0]) {
         int saved = errno;
         real_unlink(r->backup);
@@ -622,3 +838,32 @@ long fi_msync(void *addr, size_t len, int flags) {
     if (injected(action, FAIL_FULL, &ret)) return ret;
     return finish(action, real_msync(addr, len, flags));
 }
+
+/* glibc's execv calls execve internally, past the PLT, so both are interposed */
+long fi_execve(const char *path, char *const argv[], char *const envp[]) __asm__("execve");
+long fi_execve(const char *path, char *const argv[], char *const envp[]) {
+    if (!root[0]) return real_execve(path, argv, envp);
+    pthread_mutex_lock(&mtx); /* nothing changes the state between saving it and the exec */
+    int state_fd = save_state();
+    char state_var[48];
+    snprintf(state_var, sizeof state_var, "FAULTFS_STATE_FD=%d", state_fd);
+    size_t n = 0;
+    while (envp[n]) n++;
+    char **env = malloc((n + 2) * sizeof *env);
+    if (!env) die("out of memory");
+    size_t m = 0;
+    for (size_t i = 0; i < n; i++)
+        if (strncmp(envp[i], "FAULTFS_STATE_FD=", 17) != 0) env[m++] = envp[i];
+    env[m++] = state_var;
+    env[m] = NULL;
+    long ret = real_execve(path, argv, env);
+    int saved = errno;
+    free(env);
+    discard_saved_state(state_fd);
+    pthread_mutex_unlock(&mtx);
+    errno = saved;
+    return ret;
+}
+
+long fi_execv(const char *path, char *const argv[]) __asm__("execv");
+long fi_execv(const char *path, char *const argv[]) { return fi_execve(path, argv, environ); }
