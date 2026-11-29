@@ -41,6 +41,7 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 import os
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -321,8 +322,20 @@ def raft_log(node):
 
 
 def persisted_term(node):
+    """current_term in the node's .raft: the valid slot with the larger seq (see
+    raft_persist_hard_state), else an older version's single record."""
     with open(node.data + ".raft", "rb") as f:
-        return struct.unpack("<q", f.read(8))[0]
+        buf = f.read()
+    slots = []
+    for off in (0, 512):
+        rec = buf[off:off + 32]
+        if len(rec) == 32:
+            term, _, seq, check = struct.unpack("<qqqQ", rec)
+            if check == zlib.crc32(rec[:24]) | (0x32545352 << 32):
+                slots.append((seq, term))
+    if slots:
+        return max(slots)[1]
+    return struct.unpack("<q", buf[:8])[0]
 
 
 # --- Client operations -------------------------------------------------------

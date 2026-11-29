@@ -405,20 +405,45 @@
 
 ; --- Hard state (<data>.raft) -------------------------------------------------
 ; Raft term/vote must survive restarts: a node that forgets it voted in term T can
-; vote again for a different candidate in T, electing two leaders. The record is
-; [current_term i64][voted_for i64][crc32 of those 16 bytes, as i64] at offset 0.
-(const RAFT_STATE_BYTES 24)
+; vote again for a different candidate in T, electing two leaders. Like .raftapply
+; the file has two slots, at offsets 0 and RAFT_STATE_SLOT_STRIDE, written in turn,
+; so a write cut off by power loss leaves the previous record intact (and it is the
+; current one: the cut-off change was never replied to). Each slot holds
+; [current_term i64][voted_for i64][seq i64][crc32 of those 24 bytes | magic << 32];
+; the valid slot with the larger seq is current.
+;
+; Older versions wrote one record in place at offset 0: [term i64][vote i64][crc32 of
+; those 16 bytes, as i64], 24 bytes. Such a file is read as seq 0, and the first new
+; record goes to slot 1, leaving it intact until slot 1 holds a valid record.
+(const RAFT_STATE_REC 32)
+(const RAFT_STATE_SLOT_STRIDE 512)
+(const RAFT_STATE_MAGIC 0x32545352)
+(const RAFT_STATE_LEGACY_BYTES 24)
+
+; The slot (0 or 1) the next record goes into, and the seq of the current record
+(global SRV_RAFT_STATE_SLOT 8)
+(global SRV_RAFT_STATE_SEQ 8)
+
+(fn raft_state_check_word (rec)
+  (return (| (crc32_ieee rec 24) (<< RAFT_STATE_MAGIC 32)))
+)
 
 ; Writes current_term/voted_for to <data>.raft and fsyncs (unless --no-fsync).
-; Must complete before replying to the request that changed them.
+; Must complete before replying to the request that changed them. Callers hold
+; RAFT_MTX (or run before the Raft threads start).
 (fn raft_persist_hard_state ()
-  (let rec (array 24 u8))
+  (let rec (array 32 u8))
+  (let seq (+ (load64 SRV_RAFT_STATE_SEQ) 1))
   (store64 rec (arrow SRV_RAFT current_term))
   (store64 (+ rec 8) (arrow SRV_RAFT voted_for))
-  (store64 (+ rec 16) (crc32_ieee rec 16))
+  (store64 (+ rec 16) seq)
+  (store64 (+ rec 24) (raft_state_check_word rec))
   (let fd (load64 SRV_RAFT_FD))
-  (if (== (pwrite_all fd rec RAFT_STATE_BYTES 0) 0) (return 0))
+  (let slot (load64 SRV_RAFT_STATE_SLOT))
+  (if (== (pwrite_all fd rec RAFT_STATE_REC (* slot RAFT_STATE_SLOT_STRIDE)) 0) (return 0))
   (if (&& (!= (load64 SRV_SYNC_IO) 0) (!= (fsync fd) 0)) (return 0))
+  (store64 SRV_RAFT_STATE_SEQ seq)
+  (store64 SRV_RAFT_STATE_SLOT (- 1 slot))
   (return 1)
 )
 
@@ -433,6 +458,61 @@
   (return 1)
 )
 
+; 1 if slot holds a complete record, which is then in rec (32 bytes).
+(fn raft_state_slot_read (fd slot rec)
+  (if (!= (pread_or_die fd rec RAFT_STATE_REC (* slot RAFT_STATE_SLOT_STRIDE)) RAFT_STATE_REC) (return 0))
+  (return (== (load64 (+ rec 24)) (raft_state_check_word rec)))
+)
+
+; 1 if the file starts with a valid record of the older single-record format.
+(fn raft_state_legacy_read (fd rec)
+  (if (!= (pread_or_die fd rec RAFT_STATE_LEGACY_BYTES 0) RAFT_STATE_LEGACY_BYTES) (return 0))
+  (return (== (load64 (+ rec 16)) (crc32_ieee rec 16)))
+)
+
+; Copies the current [term][vote] into rec and aims the next write at the other
+; slot. Returns 0 if nothing was recorded yet.
+(fn raft_state_newest (fd rec)
+  (let first (array 32 u8))
+  (let second (array 32 u8))
+  (let has_first (raft_state_slot_read fd 0 first))
+  (let has_second (raft_state_slot_read fd 1 second))
+  (let use_second has_second)
+  (if (&& has_first has_second) (set use_second (> (load64 (+ second 16)) (load64 (+ first 16)))))
+  (if use_second
+    (do
+      (memcpy rec second RAFT_STATE_REC)
+      (store64 SRV_RAFT_STATE_SLOT 0)
+      (store64 SRV_RAFT_STATE_SEQ (load64 (+ second 16)))
+      (return 1)
+    )
+  )
+  (if has_first
+    (do
+      (memcpy rec first RAFT_STATE_REC)
+      (store64 SRV_RAFT_STATE_SLOT 1)
+      (store64 SRV_RAFT_STATE_SEQ (load64 (+ first 16)))
+      (return 1)
+    )
+  )
+  ; Written by an older version (possibly with the first new record cut off)
+  (if (raft_state_legacy_read fd rec)
+    (do
+      (store64 SRV_RAFT_STATE_SLOT 1)
+      (store64 SRV_RAFT_STATE_SEQ 0)
+      (return 1)
+    )
+  )
+  ; Shorter than one record: the very first write was cut off, so nothing it held
+  ; was replied to. Except at the old format's size: an older version's in-place
+  ; overwrite cut off, which may have dropped a vote we gave.
+  (let size (lseek fd 0 2))
+  (if (|| (>= size RAFT_STATE_REC) (== size RAFT_STATE_LEGACY_BYTES)) (fatal_exit "corrupt .raft term/vote record"))
+  (store64 SRV_RAFT_STATE_SLOT 0)
+  (store64 SRV_RAFT_STATE_SEQ 0)
+  (return 0)
+)
+
 ; Loads the persisted term/vote (if any) into SRV_RAFT after raft_init.
 (fn raft_load_hard_state (data_path)
   (let path (array 512 u8))
@@ -440,18 +520,14 @@
   (let fd (open path O_RDWR_CREAT FILE_MODE))
   (if (< fd 0) (fatal_exit "cannot open .raft"))
   (store64 SRV_RAFT_FD fd)
-  (let size (lseek fd 0 2))
-  (if (== size 0)
+  (let rec (array 32 u8))
+  (if (== (raft_state_newest fd rec) 0)
     (do
-      ; New file: make its directory entry durable before any vote is persisted in it
+      ; The file may be new: make its directory entry durable before any vote is
+      ; persisted in it
       (raft_fsync_dir_or_die)
       (return 0)
     )
-  )
-  (let rec (array 24 u8))
-  (if (|| (!= size RAFT_STATE_BYTES) (!= (pread fd rec RAFT_STATE_BYTES 0) RAFT_STATE_BYTES)
-          (!= (load64 (+ rec 16)) (crc32_ieee rec 16)))
-    (fatal_exit "corrupt .raft term/vote record")
   )
   (let term (load64 rec))
   (let vote (load64 (+ rec 8)))

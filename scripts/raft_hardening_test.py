@@ -17,7 +17,9 @@ malformed input:
   - a member list naming one server twice (or this node in another slot, i.e. a
     wrong --raft-id) is refused at startup;
   - a reply naming another member than the one dialled, and an RPC claiming our
-    own id, count for nothing, so a misconfigured node can't elect itself.
+    own id, count for nothing, so a misconfigured node can't elect itself;
+  - .raft term/vote survives a torn write of its newest record, and a file in the
+    older single-record format is read.
 
 Ports 18100-18199; data under a temp dir. The slow-disk cases need gcc."""
 import os
@@ -589,6 +591,48 @@ def test_rpcs_from_own_id_ignored(td):
     print("  [PASS] Raft RPCs claiming our own id change nothing")
 
 
+def hard_state_slot(term, vote, seq):
+    rec = struct.pack("<qqq", term, vote, seq)
+    return rec + struct.pack("<Q", zlib.crc32(rec) | (0x32545352 << 32))
+
+
+def test_hard_state_survives_torn_write(td):
+    node = Node(td, 0, 18197, 18198, peers_arg([18197]), name="hardstate")
+    try:
+        node.start()
+        wait_for(lambda: node.health()["role"] == "leader", "single node to lead")
+        put_all(node, [1])
+        term = node.health()["term"]
+        node.kill()
+        # A term bump to term + 50 was cut off mid-write: the previous record holds
+        with open(node.data + ".raft", "wb") as f:
+            f.write(hard_state_slot(term + 5, 0, 7).ljust(512, b"\0"))
+            f.write(hard_state_slot(term + 50, 0, 8)[:20] + b"\xff" * 12)
+        node.start()
+        wait_for(lambda: node.health()["role"] == "leader", "node with a torn .raft to lead")
+        assert node.health()["term"] == term + 6, node.health()
+        node.kill()
+        # An older version's single record, written in place
+        legacy = struct.pack("<qq", term + 20, 0)
+        with open(node.data + ".raft", "wb") as f:
+            f.write(legacy + struct.pack("<q", zlib.crc32(legacy)))
+        node.start()
+        wait_for(lambda: node.health()["role"] == "leader", "node with an old-format .raft to lead")
+        assert node.health()["term"] == term + 21, node.health()
+        node.kill()
+        with open(node.data + ".raft", "rb") as f:
+            buf = f.read()
+        assert buf[:16] == legacy, "the old record was overwritten before a new one was durable"
+        assert buf[512:544] == hard_state_slot(term + 21, 0, 1), buf[512:544]
+        node.start()
+        wait_for(lambda: node.health()["role"] == "leader", "migrated node to lead")
+        assert node.health()["term"] == term + 22
+        assert_has_all(node, [1])
+    finally:
+        node.kill()
+    print("  [PASS] .raft keeps the previous term/vote when its newest record is torn, and reads the old format")
+
+
 def main():
     td = tempfile.mkdtemp(prefix="strata-raft-hard-")
     try:
@@ -610,6 +654,7 @@ def main():
         test_misconfigured_members_refused(td)
         test_replies_from_wrong_member_ignored(td)
         test_rpcs_from_own_id_ignored(td)
+        test_hard_state_survives_torn_write(td)
     finally:
         shutil.rmtree(td, ignore_errors=True)
     print("ALL RAFT HARDENING TESTS PASSED!")
