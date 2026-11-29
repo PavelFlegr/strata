@@ -63,6 +63,7 @@
 (const RAFT_MAX_ENTRY 130972)
 (const RAFT_APPEND_HDR 40)
 (const RAFT_APPEND_ENTRY_HDR 12)
+(const RAFT_APPEND_RESP_LEN 37)
 (const RAFT_APPEND_BUDGET 65536)
 (const RAFT_INITIAL_LOG_CAP 1024)
 (const RAFT_DEFAULT_SNAPSHOT_EVERY 10000)
@@ -79,7 +80,10 @@
 (const RLOG_REC_MAGIC 0x31524C52)
 (const RLOG_HDR 32)
 (const RLOG_REC_HDR 32)
+(const RLOG_HDR_CRC_BYTES 24)
 (const RAFT_APPLY_REC 40)
+; .raftapply holds two records, far enough apart that one write can't damage both
+(const RAFT_APPLY_SLOT_STRIDE 512)
 
 (const SNAP_FILE_COUNT 38)
 ; Manifest: [length i64][crc32 i64] of each snapshot file. A snapshot's info is
@@ -134,6 +138,8 @@
 (global SRV_RLOG_SYNCED 8)
 (global SRV_RLOG_GEN 8)
 (global SRV_RAFT_APPLY_FD 8)
+; The .raftapply slot (0 or 1) the next record goes into
+(global SRV_RAFT_APPLY_SLOT 8)
 (global SRV_RAFT_DEADLINE_US 8)
 (global SRV_RAFT_RNG 8)
 (global SRV_RAFT_LEADER_SINCE_US 8)
@@ -405,8 +411,10 @@
 
 ; --- Log file (<data>.raftlog) -----------------------------------------------
 ; Header: [magic][snap_index][snap_term][crc32 of the first 24 bytes].
-; Record: [magic u32][data_len u32][index i64][term i64][crc32 u32][0 u32][data]; the
-; CRC covers the whole record with its crc field zeroed.
+; Record: [magic u32][data_len u32][index i64][term i64][crc32 u32][header crc32 u32]
+; [data]. The record CRC covers the whole record with that field zeroed. The header
+; CRC covers the first 24 bytes, so recovery can trust a damaged record's length (see
+; rlog_search_start); older logs have 0 there.
 
 ; File offset of retained entry idx. Caller holds RAFT_MTX.
 (fn rlog_entry_offset (idx)
@@ -454,6 +462,7 @@
   (store64 (+ rec 8) idx)
   (store64 (+ rec 16) term)
   (if (> dlen 0) (memcpy (+ rec RLOG_REC_HDR) data dlen))
+  (store32 (+ rec 28) (crc32_ieee rec RLOG_HDR_CRC_BYTES))
   (store32 (+ rec 24) (rlog_record_crc rec total))
   (let off (load64 SRV_RLOG_END))
   (if (== (pwrite_all (load64 SRV_RLOG_FD) rec total off) 0) (fatal_exit "Raft log write failed"))
@@ -639,15 +648,25 @@
   (return (+ RLOG_REC_HDR dlen))
 )
 
-; 1 if a valid record starts anywhere in fd after offset `from` (up to size).
+; Where to look for records following the damaged one at offset off, whose first avail
+; bytes are at rec. Its data is client bytes, which can be shaped like a record, so it
+; is skipped when the header CRC vouches for its length. Otherwise the length can't be
+; trusted (it may hide acked records), and everything after its first byte is searched.
+(fn rlog_search_start (rec avail off)
+  (if (|| (< avail RLOG_REC_HDR) (!= (load32 rec) RLOG_REC_MAGIC)) (return (+ off 1)))
+  (if (!= (load32 (+ rec 28)) (crc32_ieee rec RLOG_HDR_CRC_BYTES)) (return (+ off 1)))
+  (return (+ off RLOG_REC_HDR (load32 (+ rec 4))))
+)
+
+; 1 if a valid record starts anywhere in fd at or after offset `from` (up to size).
 (fn rlog_valid_record_after (fd from size)
   (let n (- size from))
-  (if (<= n RLOG_REC_HDR) (return 0))
+  (if (< n RLOG_REC_HDR) (return 0))
   (let buf (calloc 1 n))
   (if (== buf 0) (fatal_exit "out of memory checking the Raft log"))
   (if (!= (pread fd buf n from) n) (fatal_exit "cannot read the Raft log"))
   (let found 0)
-  (let pos 1)
+  (let pos 0)
   (while (&& (== found 0) (<= (+ pos RLOG_REC_HDR) n))
     (if (> (rlog_record_len_in (+ buf pos) (- n pos)) 0) (set found 1))
     (set pos (+ pos 1))
@@ -708,7 +727,7 @@
     )
     (if (== total 0)
       (do
-        (if (== (rlog_valid_record_after fd off size) 1)
+        (if (== (rlog_valid_record_after fd (rlog_search_start rec avail off) size) 1)
           (do
             (printf "[strata-lats] FATAL: .raftlog corrupt at byte %lld with valid records after it; refusing to truncate (inspect/restore %s)\n" off path 0 0)
             (fflush 0)
@@ -735,7 +754,13 @@
 )
 
 ; --- Applied index (<data>.raftapply) ----------------------------------------
+; Two slots, at offsets 0 and RAFT_APPLY_SLOT_STRIDE, each holding
 ; [last_applied][reserve_index][reserve_offset][reserve_before][crc32 of the first 32]
+; Records are written to the slots in turn, so a write cut off halfway leaves the
+; previous record intact: its entry is then re-applied, as after a crash just before
+; the write. The newer of two valid slots has the larger (last_applied,
+; reserve_index), which never decrease. Older versions wrote one record at offset 0,
+; which reads as a file whose second slot is empty.
 ;
 ; Exactly-once apply without making last_applied atomic with every state file: the
 ; record is fsynced after each entry's handler returned, and every handler has made
@@ -757,8 +782,50 @@
   (store64 (+ rec 24) rbefore)
   (store64 (+ rec 32) (crc32_ieee rec 32))
   (let fd (load64 SRV_RAFT_APPLY_FD))
-  (if (== (pwrite_all fd rec RAFT_APPLY_REC 0) 0) (fatal_exit "cannot write .raftapply"))
+  (let slot (load64 SRV_RAFT_APPLY_SLOT))
+  (if (== (pwrite_all fd rec RAFT_APPLY_REC (* slot RAFT_APPLY_SLOT_STRIDE)) 0) (fatal_exit "cannot write .raftapply"))
   (if (&& (!= (load64 SRV_SYNC_IO) 0) (!= (fdatasync fd) 0)) (fatal_exit "fdatasync of .raftapply failed"))
+  (store64 SRV_RAFT_APPLY_SLOT (- 1 slot))
+  (return 1)
+)
+
+; 1 if slot holds a complete record, which is then in rec.
+(fn raft_apply_slot_read (slot rec)
+  (let off (* slot RAFT_APPLY_SLOT_STRIDE))
+  (if (!= (pread_or_die (load64 SRV_RAFT_APPLY_FD) rec RAFT_APPLY_REC off) RAFT_APPLY_REC) (return 0))
+  (return (== (load64 (+ rec 32)) (crc32_ieee rec 32)))
+)
+
+; Copies the newest record into rec and aims the next write at the other slot.
+; Returns 0 if nothing was recorded yet.
+(fn raft_apply_state_newest (rec)
+  (let first (array 40 u8))
+  (let second (array 40 u8))
+  (let has_first (raft_apply_slot_read 0 first))
+  (let has_second (raft_apply_slot_read 1 second))
+  (if (&& (! has_first) (! has_second))
+    (do
+      ; Shorter than one record: new, or the very first write was cut off
+      (if (>= (lseek (load64 SRV_RAFT_APPLY_FD) 0 2) RAFT_APPLY_REC) (fatal_exit "corrupt .raftapply"))
+      (store64 SRV_RAFT_APPLY_SLOT 0)
+      (return 0)
+    )
+  )
+  (let use_second has_second)
+  (if (&& has_first has_second)
+    (set use_second (|| (> (load64 second) (load64 first))
+                        (&& (== (load64 second) (load64 first)) (> (load64 (+ second 8)) (load64 (+ first 8))))))
+  )
+  (if use_second
+    (do
+      (memcpy rec second RAFT_APPLY_REC)
+      (store64 SRV_RAFT_APPLY_SLOT 0)
+    )
+    (do
+      (memcpy rec first RAFT_APPLY_REC)
+      (store64 SRV_RAFT_APPLY_SLOT 1)
+    )
+  )
   (return 1)
 )
 
@@ -770,14 +837,13 @@
   (if (< fd 0) (fatal_exit "cannot open .raftapply"))
   (store64 SRV_RAFT_APPLY_FD fd)
   (let rec (array 40 u8))
-  (let r (pread fd rec RAFT_APPLY_REC 0))
-  (if (== r 0)
+  (if (== (raft_apply_state_newest rec) 0)
     (do
+      ; The file may be new: make its directory entry durable before relying on it
       (raft_fsync_dir_or_die)
       (return 0)
     )
   )
-  (if (|| (!= r RAFT_APPLY_REC) (!= (load64 (+ rec 32)) (crc32_ieee rec 32))) (fatal_exit "corrupt .raftapply"))
   (let applied (load64 rec))
   (let rindex (load64 (+ rec 8)))
   (let roff (load64 (+ rec 16)))
@@ -1336,13 +1402,10 @@
   (let index (load64 SRV_INSTALLED_INDEX))
   (if (== index 0) (return 0))
   (rlog_rewrite index (load64 SRV_INSTALLED_TERM))
-  (let path (array 512 u8))
-  (raft_file_path path "raftapply")
-  (let fd (open path O_RDWR_CREAT FILE_MODE))
-  (if (< fd 0) (fatal_exit "cannot open .raftapply"))
-  (store64 SRV_RAFT_APPLY_FD fd)
+  ; Loading first picks the slot that the write below may overwrite
+  (raft_apply_state_load)
   (raft_apply_state_write index 0 0 0)
-  (close fd)
+  (close (load64 SRV_RAFT_APPLY_FD))
   (let marker (array 512 u8))
   (unlink (raft_file_path marker "snapin.meta"))
   (raft_fsync_dir_or_die)
@@ -1375,7 +1438,8 @@
 ;        -> [term i64][voter u32][granted u8]
 ; APPEND    [term i64][leader u32][prev_idx i64][prev_term i64][leader_commit i64]
 ;           [count u32] then count x ([term i64][len u32][entry bytes])
-;        -> [term i64][follower u32][match_idx i64][success u8][last_index i64]
+;        -> [term i64][follower u32][match_idx i64][success u8]
+;           [conflict_term i64][conflict_index i64] (zero on success)
 ; SNAPSHOT  [term i64][leader u32][snap_index i64][snap_term i64][file u32]
 ;           [offset i64][flags u8][data]
 ;        -> [term i64][follower u32][ok u8][installed u8]
@@ -1458,10 +1522,15 @@
   ; A new term must be durable before any entry of it reaches the log: after a crash
   ; in between, we could lead an older term with newer entries in our log
   (raft_sync_if_changed old_term old_vote)
+  ; Any append of the current term shows its leader is alive, also one we reject:
+  ; finding where a divergent log matches can take longer than an election timeout,
+  ; and campaigning meanwhile would depose the leader that is repairing us
+  (if (&& (== (load64 SRV_RAFT_INSTALLING) 0) (== term (arrow SRV_RAFT current_term)))
+    (raft_reset_election_deadline)
+  )
   (let verified prev_idx)
   (if ok
     (do
-      (raft_reset_election_deadline)
       (let pos RAFT_APPEND_HDR)
       (let k 0)
       (while (< k count)
@@ -1490,15 +1559,25 @@
   ; Entries in our snapshot are committed, so they match the leader's as well
   (let match_idx verified)
   (if (< match_idx (arrow SRV_RAFT snap_index)) (set match_idx (arrow SRV_RAFT snap_index)))
-  (if (! ok) (set match_idx 0))
-  (wire_write_header rep OP_RAFT_APPEND_RESP req_id 29)
+  (let conflict_term (array 8 u8))
+  (let conflict_index (array 8 u8))
+  (store64 conflict_term 0)
+  (store64 conflict_index 0)
+  (if (! ok)
+    (do
+      (set match_idx 0)
+      (raft_follower_conflict SRV_RAFT prev_idx conflict_term conflict_index)
+    )
+  )
+  (wire_write_header rep OP_RAFT_APPEND_RESP req_id RAFT_APPEND_RESP_LEN)
   (wire_put_i64 rep 12 (arrow SRV_RAFT current_term))
   (wire_put_u32 rep 20 (arrow SRV_RAFT id))
   (wire_put_i64 rep 24 match_idx)
   (store8 (+ rep 32) ok)
-  (wire_put_i64 rep 33 (arrow SRV_RAFT last_index))
+  (wire_put_i64 rep 33 (load64 conflict_term))
+  (wire_put_i64 rep 41 (load64 conflict_index))
   (pthread_mutex_unlock RAFT_MTX)
-  (return 41)
+  (return (+ WIRE_HDR_SIZE RAFT_APPEND_RESP_LEN))
 )
 
 (fn raft_handle_snapshot (req_id payload plen rep)
@@ -1942,10 +2021,13 @@
   (pthread_mutex_unlock RAFT_MTX)
   (let sent_us (mono_us))
   (if (!= (peer_rpc fd OP_RAFT_APPEND req pos resp 64) OP_RAFT_APPEND_RESP) (return -1))
+  ; A member running another version: don't read fields its reply doesn't have
+  (if (!= (wire_read_u32 resp 8) RAFT_APPEND_RESP_LEN) (return -1))
   (let rterm (wire_read_i64 resp 12))
   (let match_idx (wire_read_i64 resp 24))
   (let success (load8 (+ resp 32)))
-  (let follower_last (wire_read_i64 resp 33))
+  (let conflict_term (wire_read_i64 resp 33))
+  (let conflict_index (wire_read_i64 resp 41))
   (pthread_mutex_lock RAFT_MTX)
   (let old_term (arrow SRV_RAFT current_term))
   (let old_vote (arrow SRV_RAFT voted_for))
@@ -1959,7 +2041,7 @@
         )
       )
     )
-    (raft_leader_handle_reject SRV_RAFT rterm p follower_last)
+    (raft_leader_handle_reject SRV_RAFT rterm p conflict_term conflict_index)
   )
   (raft_sync_if_changed old_term old_vote)
   (pthread_mutex_unlock RAFT_MTX)
@@ -2568,6 +2650,23 @@
     (if (!= (load64 (+ SRV_DB_SEQS (* i 8))) 0) (return 1))
     (set i (+ i 1))
   )
+  (return 0)
+)
+
+; The reverse of raft_refuse_standalone_data: a member's state belongs to the log, so
+; writes made standalone would exist on this node only, and it would rejoin with them.
+; Called before a standalone start reads or repairs anything.
+(fn raft_refuse_member_data ()
+  (let path (array 512 u8))
+  (let fd (raft_open_existing (raft_file_path path "raft")))
+  (if (== fd SNAP_FILE_MISSING) (return 0))
+  (if (== fd SNAP_OPEN_FAILED) (fatal_exit "cannot open .raft"))
+  (close fd)
+  (printf "[strata-lats] FATAL: %s exists: this data directory belongs to a cluster member, so start it with --raft-id and --raft-peers.\n" path 0 0 0)
+  (printf "[strata-lats] To leave the cluster for good, delete %s.raft, .raftlog, .raftapply and .raftredo, then start standalone.\n" (load64 SRV_DATA_PATH) 0 0 0)
+  (printf "[strata-lats] It cannot rejoin with that data, and committed writes it had not applied yet are lost.\n" 0 0 0 0)
+  (fflush 0)
+  (exit 1)
   (return 0)
 )
 

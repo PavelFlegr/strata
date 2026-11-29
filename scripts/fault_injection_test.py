@@ -1014,11 +1014,7 @@ TARGETED = [test_power_loss_model, test_txlog_sync_failure, test_rotation_failur
 
 # Cases that fail for a reason not fixed (yet): (regex over the case name, why).
 # They run and are reported, but don't fail the run.
-KNOWN_FAILING = [
-    (r"^cluster/pwrite:d\.img\.raftapply:\d+:(shortfail|torn)/",
-     ".raftapply is one checksummed record rewritten in place: half-written, the node refuses to start "
-     "('corrupt .raftapply'). Needs two slots or write+rename; same sector-atomicity assumption"),
-]
+KNOWN_FAILING = []
 
 
 # --- Runner ------------------------------------------------------------------

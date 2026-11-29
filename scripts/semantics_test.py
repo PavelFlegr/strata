@@ -168,9 +168,13 @@ def rewind_applied_index(server):
     """Makes the node believe it crashed after applying the last entry, but before
     recording that: the one case in which Raft applies an entry twice."""
     with open(server.data + ".raftapply", "r+b") as f:
-        applied = struct.unpack("<q", f.read(8))[0]
+        # Two slots, 512 bytes apart; the newer record has the larger applied index
+        data = f.read()
+        applied = max(struct.unpack_from("<q", data, off)[0] for off in (0, 512) if off < len(data))
         record = struct.pack("<qqqq", applied - 1, 0, 0, 0)
+        # Rewritten in the single-record format of older versions, which must still load
         f.seek(0)
+        f.truncate()
         f.write(record + struct.pack("<q", zlib.crc32(record)))
 
 

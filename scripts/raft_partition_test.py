@@ -803,9 +803,9 @@ def scenario_partitioned_leader(td):
     print(f"  [PASS] Isolated leader: write {doomed.status}, majority continues, no stale read while leading")
     if stale_after:
         known_failures.append(
-            f"partitioned old leader answered {stale_after} reads with stale data (and refused {refused}) once "
-            "check-quorum made it a follower, which serves local reads. README says such a node answers 421/504. "
-            "Clients cannot ask for a leader-only read.")
+            f"partitioned old leader answered {stale_after} reads with stale data (and refused {refused}) after "
+            "check-quorum made it a follower. That is the documented behaviour (README, cluster Reads: followers "
+            "serve local reads); still open is that clients cannot ask for a leader-only read.")
 
 
 PTRACE_DETACH, PTRACE_SEIZE, PTRACE_INTERRUPT, WALL = 17, 0x4206, 0x4207, 0x40000000
