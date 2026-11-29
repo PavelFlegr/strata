@@ -27,7 +27,7 @@ A fast, multi-database key-value & relational storage server written in [Lattice
   - A cascade follows references to any depth, is refused if any row it reaches is referenced under RESTRICT, and is logged in the same `.txlog` intent record as the delete. A write that would change more than 4096 rows with its cascades, or whose record exceeds the frame limit, gets `413` and changes nothing.
   - Referenced rows can't expire: `SET_TTL` on a referenced row and referencing a row that has a TTL both get `409`. Expired rows don't count for UNIQUE.
   - Cost: in a database with UNIQUE or FOREIGN KEY rules every write locks all shards and is logged as a batch (an extra fsync); deletes, `SET_TTL` and UNIQUE checks on a column without a secondary index scan the database. A `MUTATE` blob over 65496 bytes gets `413` there.
-  - Rules are persisted in `<data>.cons`; a damaged file stops startup.
+  - Rules are persisted in `<data>.cons`; a damaged file, an empty one included, stops startup (an empty one left by an older release in a data dir that never had rules can be deleted).
 - **Queries:**
   - `EVAL_PLAN` and `READ_VIEW` return a snapshot: all shard read locks are held together while the rows are copied (writers wait meanwhile). Rows are ordered by key unless an `EVAL_PLAN` plan has `ORDER_BY` (that column, ties by key) or `GROUP_BY` (by group value). `EVAL_PLAN` returns at most 4096 rows per page.
   - An `EVAL_PLAN` plan is `[stage count u8]` followed by stages: `SCAN`, `FILTER` (comparisons combined with `AND`/`OR`/`NOT`), `LIMIT`, `GROUP_BY` (rows become value, count, sum), `ORDER_BY` and `DISTINCT` (no effect: rows have distinct keys). `TRAVERSE`, unknown stages and trailing bytes get an error. `EXPLAIN` reports whether a plan would use an index.

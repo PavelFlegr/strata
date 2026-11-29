@@ -589,27 +589,34 @@
   (return ok)
 )
 
-; Startup: loads .cons (none yet = no rules). A damaged file is fatal: starting without
-; a rule would accept the writes it exists to refuse.
+; Startup: loads .cons. A data dir without one gets an empty rule set written, so the
+; file always holds [magic][set][crc] once it exists. A damaged file, an empty one
+; included, is fatal: starting without a rule would accept the writes it exists to
+; refuse.
 (fn constraints_load (data_path)
   (constraints_init SRV_CONS)
   (snprintf SRV_CONS_PATH 512 "%s.cons" data_path 0 0)
-  (let fd (open SRV_CONS_PATH O_RDWR_CREAT FILE_MODE))
-  (if (< fd 0) (fatal_exit "cannot open .cons"))
+  (let fd (open SRV_CONS_PATH 0 0))
+  (if (< fd 0)
+    (do
+      (if (!= (load32 (__errno_location)) ERRNO_ENOENT) (fatal_exit "cannot open .cons"))
+      (if (== (constraints_persist SRV_CONS) 0) (fatal_exit "cannot create .cons"))
+      (return 0)
+    )
+  )
   (let n (sizeof ConstraintSet))
   (let buf (calloc 1 (+ n 16)))
   (if (== buf 0) (fatal_exit "cannot load .cons"))
   (let r (pread_or_die fd buf (+ n 16) 0))
   (close fd)
-  (if (> r 0)
-    (do
-      (if (|| (!= r (+ n 16)) (!= (load64 buf) CONS_FILE_MAGIC)
-              (!= (load64 (+ buf 8 n)) (crc32_ieee (+ buf 8) n)))
-        (fatal_exit "corrupt .cons")
-      )
-      (memcpy SRV_CONS (+ buf 8) n)
-    )
+  ; Releases before this one left a 0-byte file in data dirs that never had a rule
+  ; (it was opened with O_CREAT); it can't be told from a truncated one
+  (if (== r 0) (fatal_exit "empty .cons: damaged, or left by an older release in a data dir with no rules (then delete it)"))
+  (if (|| (!= r (+ n 16)) (!= (load64 buf) CONS_FILE_MAGIC)
+          (!= (load64 (+ buf 8 n)) (crc32_ieee (+ buf 8) n)))
+    (fatal_exit "corrupt .cons")
   )
+  (memcpy SRV_CONS (+ buf 8) n)
   (free buf)
   (return 0)
 )

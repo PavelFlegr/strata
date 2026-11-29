@@ -237,13 +237,29 @@ def rules_survive_restart(srv):
     raise AssertionError("server started with a damaged .cons")
 
 
+def empty_cons_stops_startup(srv):
+    # A fresh data dir gets a valid .cons, so an empty one can only be damage
+    assert os.path.getsize(srv.data + ".cons") > 0
+    srv.shutdown()
+    srv.start()
+    srv.kill()
+    os.truncate(srv.data + ".cons", 0)
+    try:
+        srv.start()
+    except AssertionError:
+        LIVE.discard(srv.p)
+        srv.p = None
+        return
+    raise AssertionError("server started with an empty .cons")
+
+
 def main():
     assert os.path.exists(SRV_BIN), "build the server first (make lats-server)"
     for test in (unique_on_every_write_path, concurrent_writers_cannot_both_win,
                  existing_data_must_satisfy_new_rules, foreign_keys_on_every_write_path,
                  zero_is_no_reference, cascade_is_complete_and_honours_restrict,
                  oversized_cascade_is_refused_whole, cascade_survives_a_crash,
-                 referenced_rows_never_expire, rules_survive_restart):
+                 referenced_rows_never_expire, rules_survive_restart, empty_cons_stops_startup):
         with_server(test)
 
 
