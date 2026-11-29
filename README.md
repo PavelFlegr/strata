@@ -151,6 +151,14 @@ Users for `OP_USER_AUTH` (role `reader`, `writer` or `admin`; repeatable). Passw
 ./build/strata-lats-cli --port 7430 --auth-secret "$SECRET" stats
 ```
 
+Encrypted requests (`OP_ENCRYPTED`, `0x08`): available on a connection after `OP_AUTH` (a password login alone has no key). Request and reply payloads are both `[nonce 12][ciphertext][tag 32]`, the ciphertext being a whole wire frame:
+
+- key = `HMAC-SHA256(secret, response)`, where `response` is the 32 bytes the client sent to answer the `OP_AUTH` challenge; a new `OP_AUTH` makes a new key and restarts the counter.
+- nonce = `[direction u32][counter u64]`, big-endian. Requests use direction 0 and a counter that must be larger than any used before on this key; the reply uses direction 1 and the request's counter.
+- ciphertext = ChaCha20 (RFC 8439, block counter 1); tag = `HMAC-SHA256(key, nonce || db_id u32 || ciphertext)`, `db_id` being the connection's database when the request was sent (as returned by `OP_USE_DB`; `default` is 0).
+
+The inner request runs with the connection's role; `OP_AUTH` and nested envelopes get `400`, replies too large to wrap get `413`. A bad tag, counter or database gets a plain `401`. This protects what is inside envelopes, not the connection: unencrypted requests are still accepted on it, so use a secure network or tunnel if others can modify the traffic. The derivation differs from the Odin server's (no counter or database binding there).
+
 Replication: `OP_REPL_PULL` takes `[from i64][shard u32]` and returns that shard's raw 32-byte WAL records starting at absolute record number `from`. It returns `410` if the records were already rotated away and `416` if `from` is ahead of the shard. Positions survive WAL rotation and restarts (`<data>.replbase`), so a replica pulls each of the 16 shards.
 
 Health & metrics (`GET /healthz` returns `200`, or `503` while shutting down; other paths return `404`). Up to 64 clients are served concurrently, each given 1 s to send its request; beyond that the longest-waiting one is dropped:
@@ -210,6 +218,7 @@ Error codes (in the `OP_ERR` payload's first u32, as for every error):
 | `RAFT_SNAPSHOT` `0x32` | `[term i64][leader u32][snap_index i64][snap_term i64][file u32][offset i64][flags u8][data]` (flags: 1 last chunk of file, 2 transfer done; the done message's data is 38 × `[length i64][crc32 i64]` and is repeated, answered `ok` and not `installed`, while the follower verifies) | `0x92` `[term i64][follower u32][ok u8][installed u8]` |
 
 **Limitations.**
+- `REPL_PULL` positions are per node. A node that installs a snapshot takes over the leader's positions, so a replica pulling from that node must resynchronise from a fresh copy rather than resume its old cursor, which may not get `410` or `416`.
 - Membership is static: changing `--raft-peers` needs all nodes restarted with the new list (no joint consensus), and peers must be IPv4 literals.
 - No pre-vote: a node cut off from the others keeps starting elections with ever higher terms and disrupts the cluster once it reconnects. A leader that loses contact with a quorum steps down (check-quorum).
 - Client writes block their connection until committed (with `--uring`, the ring thread), so throughput comes from many concurrent connections; each write costs fsyncs of the Raft log, the shard WAL and `.raftapply`.

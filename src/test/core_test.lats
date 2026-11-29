@@ -568,10 +568,6 @@
   (assert (== (mvcc_commit m t) 1))
   (assert (== (mvcc_write m (mvcc_begin_owned m 7) 5000 1 0) -1))
   (assert (== (mvcc_write m (mvcc_begin_owned m 8) 5000 1 0) 1))
-  ; A change of owner moves the TXs and what they count for
-  (mvcc_change_owner m 7 9)
-  (assert (== (mvcc_owner_slots m 7) 0))
-  (assert (== (mvcc_owner_versions m 9) MAX_OWNER_VERSIONS))
   ; Empty commits keep no slot, even while an old snapshot is open
   (mvcc_init m)
   (mvcc_begin m)

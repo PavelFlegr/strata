@@ -303,13 +303,14 @@ def test_encrypted_envelope(td, port):
         assert c.rpc(OP_AUTH, sig)[0] == OP_OK
 
         # Wrap an OP_MUTATE inside OP_ENCRYPTED
-        skey = hashlib.sha256(secret).digest()
+        skey = hmac.new(secret, sig, hashlib.sha256).digest()
         inner_pay = mutate_upsert(77, 123, 456)
         inner_frame = struct.pack(">HBBII", WIRE_MAGIC, WIRE_VER, OP_MUTATE, 42, len(inner_pay)) + inner_pay
-        n12 = b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c"
+        n12 = struct.pack(">IQ", 0, 1)  # from the client, request counter 1
+        db = struct.pack(">I", 0)
         ct = chacha20_xor(skey, n12, 1, inner_frame)
-        tag = hmac.new(skey, n12 + ct, hashlib.sha256).digest()
-        assert c.rpc(OP_ENCRYPTED, n12 + ct + tag)[0] == OP_OK
+        tag = hmac.new(skey, n12 + db + ct, hashlib.sha256).digest()
+        assert c.rpc(OP_ENCRYPTED, n12 + ct + tag)[0] == OP_ENCRYPTED
 
         # Verify tampered ciphertext is rejected with 401
         bad_ct = bytes([ct[0] ^ 0xFF]) + ct[1:]

@@ -162,6 +162,10 @@
 ; UDP is unauthenticated and spoofable: read-only ops only, replies capped to
 ; limit reflection amplification.
 (const UDP_MAX_REPLY 1400)
+(const ENVELOPE_NONCE_LEN 12)
+(const ENVELOPE_OVERHEAD 44)
+(const ENVELOPE_FROM_CLIENT 0)
+(const ENVELOPE_FROM_SERVER 1)
 (const SHUTDOWN_DRAIN_MS 10000)
 ; .txlog intent record: [magic][count][count x (key,k1,k2)][crc32 of count+rows]
 (const TXLOG_MAGIC 0x474F4C5841525453)
@@ -281,6 +285,8 @@
 (global SRV_SEQ 32)
 (global SRV_AUTH_SECRET 8)
 (global SRV_NONCE_SEQ 8)
+; Last connection id handed out (conn_session_init)
+(global SRV_CONN_IDS 8)
 (global SRV_INFLIGHT 8)
 ; Per subscriber slot: SEND lock (held while writing to the socket), QUEUE lock
 ; (held only for memory ops; guards fd/db/queue), pending delta queue, and a flush
@@ -330,7 +336,27 @@
 ; Holds the exclusive flock on <data>.lock for the life of the process
 (global SRV_LOCK_FD 8)
 
-; Cluster mode (Raft); uses the globals above
+; State one connection carries from request to request, moved whole when the
+; connection changes threads
+(struct ConnSession
+  ; Never reused, unlike an address, so a closed connection's committed
+  ; transactions are not charged to a later one
+  (id i64)
+  ; Outstanding AUTH challenge; all zero when there is none
+  (challenge (array 16 u8))
+  ; OP_ENCRYPTED state, set up by a successful OP_AUTH
+  (envelope_key (array 32 u8))
+  (has_envelope_key i64)
+  (envelope_counter i64)
+)
+
+(fn conn_session_init ((s ConnSession))
+  (memset s 0 (sizeof ConnSession))
+  (set (arrow s id) (+ (atomic_add64 SRV_CONN_IDS 1) 1))
+  (return 0)
+)
+
+; Cluster mode (Raft); uses the declarations above
 (import "raft_cluster.lats")
 
 (fn now_ms ()
@@ -3533,7 +3559,7 @@
 ; Every request runs inside the in-flight gate: once shutdown starts, new requests
 ; are refused and main waits for running ones to finish before flushing and exiting,
 ; so no write is cut off halfway.
-(fn handle_wire (op req_id payload plen rep conn_nonce conn_authed conn_db)
+(fn handle_wire (op req_id payload plen rep (conn_session ConnSession) conn_authed conn_db)
   (atomic_add64 SRV_INFLIGHT 1)
   (if (!= (load64 SRV_SHUTDOWN) 0)
     (do
@@ -3541,7 +3567,7 @@
       (return (wire_build_err rep req_id 503))
     )
   )
-  (let rlen (handle_wire_op op req_id payload plen rep conn_nonce conn_authed conn_db))
+  (let rlen (handle_wire_op op req_id payload plen rep conn_session conn_authed conn_db))
   ; Here the request has released every lock
   (meta_maybe_compact)
   (atomic_add64 SRV_INFLIGHT -1)
@@ -3582,7 +3608,95 @@
   (return 0)
 )
 
-(fn handle_wire_op (op req_id payload plen rep conn_nonce conn_authed conn_db)
+; --- OP_ENCRYPTED --------------------------------------------------------------
+; Payload: [nonce 12][ciphertext][tag 32], the same in both directions. The
+; ciphertext is a whole wire frame. Key, nonce layout and tag are in README.
+
+; Called after OP_AUTH succeeds; response is the HMAC the client answered with.
+(fn envelope_start_session ((s ConnSession) secret response)
+  (hmac_sha256 secret (strlen secret) response 32 (arrow s envelope_key))
+  (set (arrow s has_envelope_key) 1)
+  (set (arrow s envelope_counter) 0)
+  (return 0)
+)
+
+; Tag over nonce, database id and ciphertext, so a request can't be redirected to
+; another database by changing the connection's database. Returns 0 out of memory.
+(fn envelope_tag ((s ConnSession) nonce db_id ct ct_len tag)
+  (let msg_len (+ ENVELOPE_NONCE_LEN 4 ct_len))
+  (let msg (calloc 1 msg_len))
+  (if (== msg 0) (return 0))
+  (memcpy msg nonce ENVELOPE_NONCE_LEN)
+  (wire_put_u32 msg ENVELOPE_NONCE_LEN db_id)
+  (memcpy (+ msg ENVELOPE_NONCE_LEN 4) ct ct_len)
+  (hmac_sha256 (arrow s envelope_key) 32 msg msg_len tag)
+  (free msg)
+  (return 1)
+)
+
+; Replaces the reply of reply_len bytes in rep with an envelope around it and
+; returns the new length.
+(fn envelope_seal_reply ((s ConnSession) req_id counter db_id rep reply_len)
+  (if (== reply_len 0) (return 0))
+  (if (> (+ WIRE_HDR_SIZE reply_len ENVELOPE_OVERHEAD) MAX_FRAME_LEN)
+    (set reply_len (wire_build_err rep req_id 413))
+  )
+  (let sealed_len (+ reply_len ENVELOPE_OVERHEAD))
+  (let plain (calloc 1 reply_len))
+  (if (== plain 0) (return (wire_build_err rep req_id 503)))
+  (memcpy plain rep reply_len)
+  (wire_write_header rep OP_ENCRYPTED req_id sealed_len)
+  (let nonce (+ rep WIRE_HDR_SIZE))
+  (wire_put_u32 nonce 0 ENVELOPE_FROM_SERVER)
+  (wire_put_i64 nonce 4 counter)
+  (let ct (+ nonce ENVELOPE_NONCE_LEN))
+  (chacha20_xor (arrow s envelope_key) 1 nonce plain ct reply_len)
+  (free plain)
+  (if (== (envelope_tag s nonce db_id ct reply_len (+ ct reply_len)) 0)
+    (return (wire_build_err rep req_id 503))
+  )
+  (return (+ WIRE_HDR_SIZE sealed_len))
+)
+
+; Opens the envelope, runs the request inside it with this connection's role and
+; database, and seals the reply. Errors about the envelope itself are sent plain.
+(fn handle_envelope (req_id payload plen rep (s ConnSession) conn_authed conn_db)
+  (if (|| (== (load64 conn_authed) 0) (== (arrow s has_envelope_key) 0) (< plen (+ ENVELOPE_OVERHEAD WIRE_HDR_SIZE)))
+    (return (wire_build_err rep req_id 401))
+  )
+  (let ct_len (- plen ENVELOPE_OVERHEAD))
+  (if (> ct_len MAX_FRAME_LEN) (return (wire_build_err rep req_id 400)))
+  (let ct (+ payload ENVELOPE_NONCE_LEN))
+  (let db_id (load64 conn_db))
+  (let tag (array 32 u8))
+  (if (== (envelope_tag s payload db_id ct ct_len tag) 0) (return (wire_build_err rep req_id 503)))
+  (if (== (ct_bytes_equal tag (+ ct ct_len) 32) 0) (return (wire_build_err rep req_id 401)))
+  ; Counters only go up: a replayed request, or one of our replies sent back to
+  ; us, is refused
+  (let counter (wire_read_i64 payload 4))
+  (if (|| (!= (wire_read_u32 payload 0) ENVELOPE_FROM_CLIENT) (<= counter (arrow s envelope_counter)))
+    (return (wire_build_err rep req_id 401))
+  )
+  (set (arrow s envelope_counter) counter)
+
+  (let plain (calloc 1 (+ ct_len 1)))
+  (if (== plain 0) (return (wire_build_err rep req_id 503)))
+  (chacha20_xor (arrow s envelope_key) 1 payload ct plain ct_len)
+  (let inner_op (load8 (+ plain 3)))
+  (let inner_rid (wire_read_u32 plain 4))
+  (let inner_plen (wire_read_u32 plain 8))
+  (let reply_len 0)
+  ; OP_AUTH inside would replace the key the reply has to be sealed with
+  (if (|| (!= (wire_read_u16 plain 0) WIRE_MAGIC) (!= (+ WIRE_HDR_SIZE inner_plen) ct_len)
+          (== inner_op OP_ENCRYPTED) (== inner_op OP_AUTH))
+    (set reply_len (wire_build_err rep inner_rid 400))
+    (set reply_len (handle_wire_op inner_op inner_rid (+ plain WIRE_HDR_SIZE) inner_plen rep s conn_authed conn_db))
+  )
+  (free plain)
+  (return (envelope_seal_reply s req_id counter db_id rep reply_len))
+)
+
+(fn handle_wire_op (op req_id payload plen rep (conn_session ConnSession) conn_authed conn_db)
   (let secret (load64 SRV_AUTH_SECRET))
   (let cur_auth (load64 conn_authed))
   (if (&& (!= secret 0) (== cur_auth 0) (!= op OP_AUTH) (!= op OP_USER_AUTH) (!= op OP_PING))
@@ -3596,7 +3710,7 @@
                (== op OP_EVAL_PLAN) (== op OP_EXPLAIN) (== op OP_READ_VIEW) (== op OP_LIST_VIEWS)
                (== op OP_DESCRIBE_RELATION) (== op OP_FTS_SEARCH) (== op OP_LIST_DBS) (== op OP_USE_DB)
                (== op OP_TX_BEGIN) (== op OP_TX_READ) (== op OP_TX_COMMIT) (== op OP_TX_ABORT)
-               (== op OP_AUTH) (== op OP_USER_AUTH)))
+               (== op OP_AUTH) (== op OP_USER_AUTH) (== op OP_ENCRYPTED)))
       (return (wire_build_err rep req_id 403))
     )
   )
@@ -3607,38 +3721,7 @@
     )
   )
   (if (== op OP_ENCRYPTED)
-    (do
-      ; Authenticated ChaCha20 + HMAC-SHA256 envelope: [nonce12][ciphertext][hmac32]
-      ; Requires an authenticated session and --auth-secret.
-      (if (|| (== secret 0) (== cur_auth 0) (< plen (+ 44 WIRE_HDR_SIZE)))
-        (return (wire_build_err rep req_id 401))
-      )
-      (let ct_len (- plen 44))
-      (if (> ct_len MAX_FRAME_LEN) (return (wire_build_err rep req_id 400)))
-      (let skey (array 32 u8))
-      (sha256_oneshot secret (strlen secret) skey)
-      (let calc_tag (array 32 u8))
-      (hmac_sha256 skey 32 payload (+ 12 ct_len) calc_tag)
-      (if (== (ct_bytes_equal calc_tag (+ payload 12 ct_len) 32) 0)
-        (return (wire_build_err rep req_id 401))
-      )
-      (let plain (calloc 1 (+ ct_len 1)))
-      (if (== plain 0) (return (wire_build_err rep req_id 503)))
-      (chacha20_xor skey 1 payload (+ payload 12) plain ct_len)
-      (let inner_magic (wire_read_u16 plain 0))
-      (let inner_op (load8 (+ plain 3)))
-      (let inner_rid (wire_read_u32 plain 4))
-      (let inner_plen (wire_read_u32 plain 8))
-      (if (|| (!= inner_magic WIRE_MAGIC) (!= (+ WIRE_HDR_SIZE inner_plen) ct_len) (== inner_op OP_ENCRYPTED))
-        (do
-          (free plain)
-          (return (wire_build_err rep req_id 400))
-        )
-      )
-      (let rlen (handle_wire_op inner_op inner_rid (+ plain WIRE_HDR_SIZE) inner_plen rep conn_nonce conn_authed conn_db))
-      (free plain)
-      (return rlen)
-    )
+    (return (handle_envelope req_id payload plen rep conn_session conn_authed conn_db))
   )
   (if (|| (== op OP_RAFT_VOTE) (== op OP_RAFT_APPEND) (== op OP_RAFT_SNAPSHOT))
     (return (raft_handle_rpc op req_id payload plen rep))
@@ -3649,12 +3732,12 @@
       (if (>= routed 0) (return routed))
     )
   )
-  (return (execute_op op req_id payload plen rep conn_nonce conn_authed conn_db))
+  (return (execute_op op req_id payload plen rep conn_session conn_authed conn_db))
 )
 
 ; Runs an authorised request on this node. In cluster mode replicated writes reach
 ; it only from the Raft apply thread (raft_apply_entry).
-(fn execute_op (op req_id payload plen rep conn_nonce conn_authed conn_db)
+(fn execute_op (op req_id payload plen rep (conn_session ConnSession) conn_authed conn_db)
   (let db_id (load64 conn_db))
   (if (== op OP_GET)
     (do
@@ -3962,7 +4045,7 @@
     )
   )
   (pthread_mutex_lock META_MTX)
-  (let rlen (handle_meta_wire op req_id payload plen rep conn_nonce conn_authed conn_db))
+  (let rlen (handle_meta_wire op req_id payload plen rep conn_session conn_authed conn_db))
   (pthread_mutex_unlock META_MTX)
   (return rlen)
 )
@@ -4125,7 +4208,7 @@
   (return (+ wpos 1))
 )
 
-(fn handle_meta_wire (op req_id payload plen rep conn_nonce conn_authed conn_db)
+(fn handle_meta_wire (op req_id payload plen rep (conn_session ConnSession) conn_authed conn_db)
   (let secret (load64 SRV_AUTH_SECRET))
   (let db_id (load64 conn_db))
   (if (== op OP_CREATE_DB)
@@ -4187,24 +4270,27 @@
           (let seq (+ (load64 SRV_NONCE_SEQ) 1))
           (store64 SRV_NONCE_SEQ seq)
           (let t (now_ms))
-          (wire_put_i64 conn_nonce 0 (^ t (* seq 0x9E3779B97F4A7C15)))
-          (wire_put_i64 conn_nonce 8 seq)
+          (let challenge (arrow conn_session challenge))
+          (wire_put_i64 challenge 0 (^ t (* seq 0x9E3779B97F4A7C15)))
+          (wire_put_i64 challenge 8 seq)
           (wire_write_header rep OP_AUTH_CHALLENGE req_id 16)
-          (memcpy (+ rep 12) conn_nonce 16)
+          (memcpy (+ rep 12) challenge 16)
           (return 28)
         )
       )
       (if (!= plen 32) (return (wire_build_err rep req_id 401)))
       ; Reject replay if no active challenge nonce is set
-      (if (== (| (load64 (+ conn_nonce 0)) (load64 (+ conn_nonce 8))) 0)
+      (let challenge (arrow conn_session challenge))
+      (if (== (| (load64 (+ challenge 0)) (load64 (+ challenge 8))) 0)
         (return (wire_build_err rep req_id 401))
       )
       (let expected (array 32 u8))
-      (hmac_sha256 secret (strlen secret) conn_nonce 16 expected)
-      (memset conn_nonce 0 16)
+      (hmac_sha256 secret (strlen secret) challenge 16 expected)
+      (memset challenge 0 16)
       (if (== (ct_bytes_equal expected payload 32) 0)
         (return (wire_build_err rep req_id 401))
       )
+      (envelope_start_session conn_session secret expected)
       (store64 conn_authed RBAC_ADMIN)
       (return (wire_build_ok rep req_id (load64 SRV_EPOCH) 0 0 1))
     )
@@ -4751,7 +4837,7 @@
     (do
       (let now (now_ms))
       (reap_stale_txs now)
-      (let tid (mvcc_begin_owned SRV_MVCC conn_nonce))
+      (let tid (mvcc_begin_owned SRV_MVCC (arrow conn_session id)))
       (if (== tid 0) (return (wire_build_err rep req_id 503)))
       (mvcc_touch SRV_MVCC tid now)
       (wire_write_header rep OP_TX_ID req_id 8)
@@ -4763,7 +4849,7 @@
     (do
       (if (< plen 16) (return (wire_build_err rep req_id 3)))
       (let tid (wire_read_i64 payload 0))
-      (if (== (mvcc_check_owner SRV_MVCC tid conn_nonce) 0) (return (wire_build_err rep req_id 403)))
+      (if (== (mvcc_check_owner SRV_MVCC tid (arrow conn_session id)) 0) (return (wire_build_err rep req_id 403)))
       (mvcc_touch SRV_MVCC tid (now_ms))
       (let raw_k (wire_read_i64 payload 8))
       (if (== (key_valid_for_db db_id raw_k) 0) (return (wire_build_err rep req_id 400)))
@@ -4813,7 +4899,7 @@
     (do
       (if (< plen 32) (return (wire_build_err rep req_id 3)))
       (let tid (wire_read_i64 payload 0))
-      (if (== (mvcc_check_owner SRV_MVCC tid conn_nonce) 0) (return (wire_build_err rep req_id 403)))
+      (if (== (mvcc_check_owner SRV_MVCC tid (arrow conn_session id)) 0) (return (wire_build_err rep req_id 403)))
       (let now (now_ms))
       (mvcc_touch SRV_MVCC tid now)
       (reap_stale_txs now)
@@ -4836,7 +4922,7 @@
     (do
       (if (< plen 8) (return (wire_build_err rep req_id 3)))
       (let tid (wire_read_i64 payload 0))
-      (if (== (mvcc_check_owner SRV_MVCC tid conn_nonce) 0) (return (wire_build_err rep req_id 403)))
+      (if (== (mvcc_check_owner SRV_MVCC tid (arrow conn_session id)) 0) (return (wire_build_err rep req_id 403)))
       (let crc (tx_commit_persist tid))
       (if (!= crc 0) (return (wire_build_err rep req_id crc)))
       (return (wire_build_ok rep req_id (load64 SRV_EPOCH) 0 0 1))
@@ -4846,7 +4932,7 @@
     (do
       (if (< plen 8) (return (wire_build_err rep req_id 3)))
       (let tid (wire_read_i64 payload 0))
-      (if (== (mvcc_check_owner SRV_MVCC tid conn_nonce) 0) (return (wire_build_err rep req_id 403)))
+      (if (== (mvcc_check_owner SRV_MVCC tid (arrow conn_session id)) 0) (return (wire_build_err rep req_id 403)))
       (mvcc_abort SRV_MVCC tid)
       (return (wire_build_ok rep req_id (load64 SRV_EPOCH) 0 0 0))
     )
@@ -4889,11 +4975,14 @@
   (return ok)
 )
 
-; Registers fd as a subscriber of db_id. Returns the slot or -1 if all are taken.
+; Registers fd as a subscriber of db_id. Returns the slot, with its send lock held
+; so no delta can be written before the caller's reply, or -1 if all are taken.
 (fn sub_register (fd db_id)
   (let si 0)
   (while (< si MAX_SUBSCRIBERS)
     (let ql (sub_queue_lock si))
+    ; Lock order is send, then queue
+    (pthread_mutex_lock (sub_send_lock si))
     (pthread_mutex_lock ql)
     (if (== (load64 (+ SRV_SUB_FDS (* si 8))) 0)
       (do
@@ -4906,6 +4995,7 @@
       )
     )
     (pthread_mutex_unlock ql)
+    (pthread_mutex_unlock (sub_send_lock si))
     (set si (+ si 1))
   )
   (return -1)
@@ -4965,32 +5055,44 @@
   (return 0)
 )
 
+; Takes a subscriber slot for fd and sends the reply ahead of its first delta.
+; Returns the slot, or -1 after replying 503.
+(fn sub_start (fd db_id rep rlen req_id)
+  (let slot (sub_register fd db_id))
+  (if (< slot 0)
+    (do
+      (set rlen (wire_build_err rep req_id 503))
+      (if (== (send_exact fd rep rlen) 0) (shutdown fd SHUT_RDWR))
+      (return -1)
+    )
+  )
+  ; Bound how long a non-reading subscriber can stall its own connection
+  (let stv (array 16 u8))
+  (store64 (+ stv 0) SUB_SEND_TIMEOUT_S)
+  (store64 (+ stv 8) 0)
+  (setsockopt fd SOL_SOCKET SO_SNDTIMEO stv 16)
+  (if (== (send_exact fd rep rlen) 0) (shutdown fd SHUT_RDWR))
+  (pthread_mutex_unlock (sub_send_lock slot))
+  (sub_try_flush slot)
+  (return slot)
+)
+
 ; OP_SUBSCRIBE for the connection's current database. Sends its own reply (the
 ; caller has already sent all earlier ones) and returns the connection's slot.
 ; A failed send shuts the socket down, which ends the connection.
 (fn conn_subscribe (fd slot db_id rep req_id)
   (let rlen (wire_build_ok rep req_id (load64 SRV_EPOCH) (total_post_count) 0 1))
   (let live_db (sub_live_db slot fd))
-  (if (&& (>= live_db 0) (!= live_db db_id))
-    (do
-      (sub_switch_db slot fd db_id rep rlen)
-      (return slot)
-    )
-  )
   (if (< live_db 0)
     (do
       (sub_unregister slot fd)
-      (set slot (sub_register fd db_id))
-      (if (< slot 0)
-        (set rlen (wire_build_err rep req_id 503))
-        (do
-          ; Bound how long a non-reading subscriber can stall its own connection
-          (let stv (array 16 u8))
-          (store64 (+ stv 0) SUB_SEND_TIMEOUT_S)
-          (store64 (+ stv 8) 0)
-          (setsockopt fd SOL_SOCKET SO_SNDTIMEO stv 16)
-        )
-      )
+      (return (sub_start fd db_id rep rlen req_id))
+    )
+  )
+  (if (!= live_db db_id)
+    (do
+      (sub_switch_db slot fd db_id rep rlen)
+      (return slot)
     )
   )
   (if (== (conn_send fd rep rlen slot) 0) (shutdown fd SHUT_RDWR))
@@ -5058,7 +5160,7 @@
 
 ; Serves a connection on the calling thread until it ends, then releases everything
 ; it holds, rx included. The first have bytes of rx were already received.
-(fn conn_serve (cfd rx have conn_nonce conn_authed conn_db)
+(fn conn_serve (cfd rx have (conn_session ConnSession) conn_authed conn_db)
   (let tx (calloc 1 TX_BUF_CAP))
   (if (|| (== rx 0) (== tx 0))
     (do
@@ -5165,6 +5267,8 @@
         (if (== tx_len 0)
           (do
             (while (< (- have pos) frame_len)
+              ; Queued deltas must keep draining while the request is incomplete
+              (if (>= sub_slot 0) (sub_wait_readable cfd sub_slot))
               (let r (recv cfd (+ rx have) (- RX_BUF_CAP have) 0))
               (if (<= r 0)
                 (do
@@ -5220,7 +5324,7 @@
               (set rlen (wire_build_ok (+ tx tx_len) req_id (load64 SRV_EPOCH) (total_post_count) 0 0))
             )
           )
-          (set rlen (handle_wire op req_id (+ rx pos WIRE_HDR_SIZE) plen (+ tx tx_len) conn_nonce conn_authed conn_db))
+          (set rlen (handle_wire op req_id (+ rx pos WIRE_HDR_SIZE) plen (+ tx tx_len) conn_session conn_authed conn_db))
         )
       )
       (if (&& awaiting_auth (!= (load64 conn_authed) 0))
@@ -5260,7 +5364,7 @@
     )
   )
   (pthread_mutex_lock META_MTX)
-  (mvcc_abort_owner SRV_MVCC conn_nonce)
+  (mvcc_abort_owner SRV_MVCC (arrow conn_session id))
   (pthread_mutex_unlock META_MTX)
   (sub_unregister sub_slot cfd)
   (free tx)
@@ -5279,31 +5383,29 @@
   (let bp (array 4 u8))
   (store32 bp 50)
   (setsockopt cfd SOL_SOCKET SO_BUSY_POLL bp 4)
-  (let conn_nonce (array 16 u8))
+  (let conn_session (struct ConnSession))
   (let conn_authed (array 8 u8))
   (let conn_db (array 8 u8))
-  ; All zero = no AUTH challenge outstanding (the stack may hold an earlier thread's)
-  (memset conn_nonce 0 16)
+  (conn_session_init conn_session)
   (store64 conn_authed 0)
   (store64 conn_db 0)
-  (conn_serve cfd (calloc 1 RX_BUF_CAP) 0 conn_nonce conn_authed conn_db)
+  (conn_serve cfd (calloc 1 RX_BUF_CAP) 0 conn_session conn_authed conn_db)
   (return 0)
 )
 
-; What a ring passes to the thread that takes over one of its connections. The
-; nonce's address also identifies the connection's transactions.
+; What a ring passes to the thread that takes over one of its connections.
 (struct RingHandoff
   (fd i64)
   (have i64)
   (rx ptr)
-  (nonce (array 16 u8))
+  (session ConnSession)
   (authed (array 8 u8))
   (db_id (array 8 u8))
 )
 
 (fn ring_handoff_worker (arg)
   (let h (struct RingHandoff) arg)
-  (conn_serve (arrow h fd) (arrow h rx) (arrow h have) (arrow h nonce) (arrow h authed) (arrow h db_id))
+  (conn_serve (arrow h fd) (arrow h rx) (arrow h have) (arrow h session) (arrow h authed) (arrow h db_id))
   (free h)
   (return 0)
 )
@@ -5397,7 +5499,7 @@
   (let rep (calloc 1 TX_BUF_CAP))
   (let cli (array 16 u8))
   (let clen (array 4 u8))
-  (let nonce (array 16 u8))
+  (let session (struct ConnSession))
   (let authed (array 8 u8))
   (let udb (array 8 u8))
   (while (== (load64 SRV_SHUTDOWN) 0)
@@ -5410,7 +5512,7 @@
     (let plen (wire_read_u32 pkt 8))
     (if (> (+ WIRE_HDR_SIZE plen) n) (continue))
     ; Reset per-datagram auth/DB state so UDP peers never share login or DB
-    (memset nonce 0 16)
+    (conn_session_init session)
     (store64 authed 0)
     (store64 udb 0)
     (let rlen 0)
@@ -5419,7 +5521,7 @@
     ; Anything else gets no answer at all: an error reply to an error reply would
     ; bounce between two servers forever after a single spoofed datagram.
     (if (&& (!= op OP_PING) (!= op OP_GET)) (continue))
-    (set rlen (handle_wire op rid (+ pkt WIRE_HDR_SIZE) plen rep nonce authed udb))
+    (set rlen (handle_wire op rid (+ pkt WIRE_HDR_SIZE) plen rep session authed udb))
     (if (> rlen UDP_MAX_REPLY) (set rlen (wire_build_err rep rid 413)))
     (if (> rlen 0) (sendto ufd rep rlen 0 cli (load32 clen)))
   )
@@ -5612,7 +5714,7 @@
   (have i64)
   (tx_len i64)
   (tx_sent i64)
-  (nonce (array 16 u8))
+  (session ConnSession)
   (authed (array 8 u8))
   (db_id (array 8 u8))
   ; When the last recv or send completed (unauthenticated idle timeout)
@@ -5725,7 +5827,7 @@
     (if (&& authorised (== op OP_UNSUBSCRIBE))
       ; A connection still on a ring has no subscription to drop
       (set rlen (wire_build_ok (+ tx tx_len) req_id (load64 SRV_EPOCH) (total_post_count) 0 0))
-      (set rlen (handle_wire op req_id (+ rx pos WIRE_HDR_SIZE) plen (+ tx tx_len) (arrow c nonce) (arrow c authed) (arrow c db_id)))
+      (set rlen (handle_wire op req_id (+ rx pos WIRE_HDR_SIZE) plen (+ tx tx_len) (arrow c session) (arrow c authed) (arrow c db_id)))
     )
     (set tx_len (+ tx_len rlen))
     (set pos (+ pos frame_len))
@@ -5743,11 +5845,10 @@
   (if (>= (arrow cn fd) 0)
     (do
       (pthread_mutex_lock META_MTX)
-      (mvcc_abort_owner SRV_MVCC (arrow cn nonce))
+      (mvcc_abort_owner SRV_MVCC (arrow (arrow cn session) id))
       (pthread_mutex_unlock META_MTX)
       (close (arrow cn fd))
       (set (arrow cn fd) -1)
-      (memset (arrow cn nonce) 0 16)
       (conn_release)
     )
   )
@@ -5844,7 +5945,7 @@
 ; Moves a Raft peer's connection off the ring (see raft_adopt_peer_conn), freeing
 ; its slot. Nothing is in flight on it here.
 (fn uring_release_peer_conn ((cn UringConn))
-  (if (== (raft_adopt_peer_conn (arrow cn fd) (arrow cn rx) (arrow cn have) (arrow cn nonce) (arrow cn authed) (arrow cn db_id)) 0)
+  (if (== (raft_adopt_peer_conn (arrow cn fd) (arrow cn rx) (arrow cn have) (arrow cn session) (arrow cn authed) (arrow cn db_id)) 0)
     (uring_close_conn cn)
     (set (arrow cn fd) -1)
   )
@@ -5868,18 +5969,12 @@
   (set (arrow h fd) (arrow cn fd))
   (set (arrow h have) (arrow cn have))
   (set (arrow h rx) rx)
-  (memcpy (arrow h nonce) (arrow cn nonce) 16)
+  (memcpy (arrow h session) (arrow cn session) (sizeof ConnSession))
   (store64 (arrow h authed) (load64 (arrow cn authed)))
   (store64 (arrow h db_id) (load64 (arrow cn db_id)))
-  (pthread_mutex_lock META_MTX)
-  (mvcc_change_owner SRV_MVCC (arrow cn nonce) (arrow h nonce))
-  (pthread_mutex_unlock META_MTX)
   (let tid (array 8 u8))
   (if (!= (pthread_create tid 0 (fn_addr ring_handoff_worker) h) 0)
     (do
-      (pthread_mutex_lock META_MTX)
-      (mvcc_abort_owner SRV_MVCC (arrow h nonce))
-      (pthread_mutex_unlock META_MTX)
       (free rx)
       (free h)
       (uring_close_conn cn)
@@ -6029,7 +6124,7 @@
                       (set (arrow cn have) 0)
                       (set (arrow cn tx_len) 0)
                       (set (arrow cn tx_sent) 0)
-                      (memset (arrow cn nonce) 0 16)
+                      (conn_session_init (arrow cn session))
                       (store64 (arrow cn authed) 0)
                       (store64 (arrow cn db_id) 0)
                       (uring_queue_recv u cn free_s)
