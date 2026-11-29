@@ -244,9 +244,8 @@ static void test_reopen_second_db_path(const char *dir, const char *path1) {
 
 /* A transaction id handed out before strata_close must mean nothing after the next
  * strata_open: it must not write into, commit or abort a transaction begun since.
- * Known bug (review 2026-11-30): the TX id counter restarts at 1 on every open, so
- * a stale id names a new transaction. That case is reported as [KNOWN FAILURE]; with
- * distinct ids every check below is an ordinary failure. */
+ * (Review 2026-11-30: the TX id counter used to restart at 1 on every open, so a
+ * stale id named a new transaction.) Ids must differ, and the stale ones get 409. */
 static void test_stale_tx_id_after_reopen(const char *path) {
     int problems = 0;
     int64_t stale_commit = strata_tx_begin();
@@ -258,13 +257,17 @@ static void test_stale_tx_id_after_reopen(const char *path) {
     int64_t fresh_commit = strata_tx_begin();
     int64_t fresh_abort = strata_tx_begin();
     EXPECT_EQ(fresh_commit > 0 && fresh_abort > 0, 1);
-    int ids_reused = fresh_commit == stale_commit || fresh_abort == stale_abort ||
-                     fresh_commit == stale_abort || fresh_abort == stale_commit;
+    if (fresh_commit == stale_commit || fresh_abort == stale_abort ||
+        fresh_commit == stale_abort || fresh_abort == stale_commit) {
+        fprintf(stderr, "%s: TX ids were reused after strata_close/strata_open\n", __func__);
+        problems++;
+    }
 
     /* The stale id must neither add a write to, nor commit, fresh_commit's transaction */
     EXPECT_EQ(strata_tx_write(fresh_commit, 0, 901, 1, 1), 0);
-    if (strata_tx_write(stale_commit, 0, 902, 2, 2) == 0) problems++;
-    if (strata_tx_commit(stale_commit) == 0) problems++;
+    if (strata_tx_write(stale_commit, 0, 902, 2, 2) != 409) problems++;
+    if (strata_tx_read(stale_commit, 0, 901, NULL, NULL) != 409) problems++;
+    if (strata_tx_commit(stale_commit) != 409) problems++;
     if (strata_tx_commit(fresh_commit) != 0) problems++;
     if (strata_get(0, 901, NULL, NULL, NULL, 0, NULL) != 0) problems++;
     if (strata_get(0, 902, NULL, NULL, NULL, 0, NULL) != 404) problems++;
@@ -276,13 +279,7 @@ static void test_stale_tx_id_after_reopen(const char *path) {
     if (strata_get(0, 903, NULL, NULL, NULL, 0, NULL) != 0) problems++;
 
     if (problems == 0) return;
-    if (ids_reused) {
-        printf("[KNOWN FAILURE] embedded TX ids restart after strata_close/strata_open: a stale id "
-               "wrote to/committed/aborted a new transaction (%d check(s)) (review 2026-11-30)\n",
-               problems);
-        return;
-    }
-    fprintf(stderr, "%s: stale TX ids misbehave (%d check(s)) although ids differ\n", __func__, problems);
+    fprintf(stderr, "%s: stale TX ids misbehave (%d check(s))\n", __func__, problems);
     failures += problems;
 }
 

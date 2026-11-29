@@ -70,6 +70,50 @@
   (return 0)
 )
 
+; In a DB with UNIQUE/FOREIGN KEY rules a write is applied as a one-frame atomic
+; batch, so (see strata.h) a blob over 65496 bytes is 413 rather than stored
+(fn test_ruled_blob_limit (db)
+  (expect_eq "add UNIQUE(k1) for the blob test" (add_rule RULE_UNIQUE db 1) 0)
+  (let blob (calloc 1 65535))
+  (expect_eq "largest blob that fits the frame" (strata_put db 1 1 0 blob 65496) 0)
+  (expect_eq "blob one byte over the frame" (strata_put db 2 2 0 blob 65497) 413)
+  (expect_eq "row 2 after the 413" (row_k1 db 2) -1)
+  (free blob)
+  (return 0)
+)
+
+; Children 2..(1 + n) referencing parent key 1 through k1
+(fn put_children (db n)
+  (let rows (calloc n 24))
+  (let i 0)
+  (while (< i n)
+    (set_row rows i (+ i 2) 1 0)
+    (set i (+ i 1))
+  )
+  (let rc (strata_put_batch db rows n))
+  (free rows)
+  (return rc)
+)
+
+; A delete and its ON DELETE CASCADE must fit 4096 rows; past that it is 413 and
+; nothing is deleted
+(fn test_cascade_limit (db)
+  ; A FOREIGN KEY rule with a non-zero val cascades
+  (pthread_mutex_lock META_MTX)
+  (expect_eq "add FK(k1) ON DELETE CASCADE" (add_constraint RULE_FK db 0 1 0 1) 0)
+  (pthread_mutex_unlock META_MTX)
+  (expect_eq "put parent" (strata_put db 1 0 0 0 0) 0)
+  (expect_eq "put 4096 children" (put_children db 4096) 0)
+  (expect_eq "delete reaching 4097 rows" (strata_delete db 1) 413)
+  (expect_eq "parent after the 413" (row_k1 db 1) 0)
+  (expect_eq "last child after the 413" (row_k1 db 4097) 1)
+  (expect_eq "delete one child" (strata_delete db 4097) 0)
+  (expect_eq "delete reaching 4096 rows" (strata_delete db 1) 0)
+  (expect_eq "parent after the cascade" (row_k1 db 1) -1)
+  (expect_eq "a child after the cascade" (row_k1 db 4096) -1)
+  (return 0)
+)
+
 (fn main ()
   (let pid (getpid))
   (let path (array 128 u8))
@@ -85,6 +129,8 @@
   )
   (test_put_batch_unique (strata_create_db "uniq"))
   (test_ttl_on_referenced_row (strata_create_db "fk"))
+  (test_ruled_blob_limit (strata_create_db "blob"))
+  (test_cascade_limit (strata_create_db "cascade"))
   (strata_close)
   (system rm_cmd)
   (if (!= (load64 FAILURES) 0)
@@ -93,6 +139,6 @@
       (exit 1)
     )
   )
-  (printf "[PASS] Embedded library rules tests (UNIQUE/FK)\n")
+  (printf "[PASS] Embedded library rules tests (UNIQUE/FK, 413 limits)\n")
   (return 0)
 )
