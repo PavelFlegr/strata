@@ -12,14 +12,33 @@
 
 ; --- Open/close gate -----------------------------------------------------------
 ; EMBED_OPEN is 1 while a database is open. Every other API call counts itself in
-; EMBED_INFLIGHT before it checks EMBED_OPEN and out when it returns; strata_close
-; clears EMBED_OPEN first and then waits for the count to reach 0 before it frees
-; the engine. So a call racing close either sees the database closed (503) or
-; finishes before anything is freed. EMBED_MTX serializes open and close.
+; the in-flight count before it checks EMBED_OPEN and out when it returns;
+; strata_close clears EMBED_OPEN first and then waits for the count to reach 0
+; before it frees the engine. So a call racing close either sees the database
+; closed (503) or finishes before anything is freed. EMBED_MTX serializes open and
+; close.
+;
+; The count is striped over EMBED_STRIPES cache lines, picked by thread: with one
+; shared counter, concurrent GETs spent their time bouncing its cache line between
+; cores (8-thread GET throughput halved). A call increments and decrements the same
+; stripe, as it runs on one thread.
+(const EMBED_STRIPES 64)
 (global EMBED_OPEN 8)
-(global EMBED_INFLIGHT 8)
+; EMBED_STRIPES lines of 64 bytes, plus room to align the first one
+(global EMBED_INFLIGHT 4160)
 (global EMBED_MTX 64)
 (global EMBED_PATH 512)
+
+(extern pthread_self () -> u64)
+
+; The calling thread's in-flight counter
+(fn embed_inflight_slot ()
+  (let lines (& (+ EMBED_INFLIGHT 63) -64))
+  ; pthread_self is the thread's control block address: mix its bits so threads
+  ; whose blocks are a fixed stride apart spread over the stripes
+  (let h (* (pthread_self) 0x9E3779B97F4A7C15))
+  (return (+ lines (* (& (>>> h 58) (- EMBED_STRIPES 1)) 64)))
+)
 
 ; The engine builds each file name as path + suffix in a 512-byte buffer. The longest
 ; suffix is ".pitr.<i64 seq>.seg" (up to 29 bytes), so longer paths would be cut off
@@ -32,15 +51,28 @@
 
 ; 1 if the call may proceed (it then must end with embed_leave), 0 if not open.
 (fn embed_enter ()
-  (atomic_add64 EMBED_INFLIGHT 1)
+  (let slot (embed_inflight_slot))
+  ; A locked add is a full barrier: it is visible before EMBED_OPEN is read
+  (atomic_add64 slot 1)
   (if (!= (load64 EMBED_OPEN) 0) (return 1))
-  (atomic_add64 EMBED_INFLIGHT -1)
+  (atomic_add64 slot -1)
   (return 0)
 )
 
 (fn embed_leave (rc)
-  (atomic_add64 EMBED_INFLIGHT -1)
+  (atomic_add64 (embed_inflight_slot) -1)
   (return rc)
+)
+
+; 1 while any call is between embed_enter and embed_leave
+(fn embed_calls_in_flight ()
+  (let lines (& (+ EMBED_INFLIGHT 63) -64))
+  (let i 0)
+  (while (< i EMBED_STRIPES)
+    (if (> (load64 (+ lines (* i 64))) 0) (return 1))
+    (set i (+ i 1))
+  )
+  (return 0)
 )
 
 ; Ends a call that may have written (reads can too: they delete expired rows). The
@@ -117,7 +149,7 @@
       (store64 EMBED_OPEN 0)
       ; Orders the store before the load below (see "Open/close gate")
       (mfence)
-      (while (> (load64 EMBED_INFLIGHT) 0) (usleep EMBED_CLOSE_POLL_US))
+      (while (embed_calls_in_flight) (usleep EMBED_CLOSE_POLL_US))
       (strata_engine_close)
     )
   )
