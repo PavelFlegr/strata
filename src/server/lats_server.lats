@@ -36,6 +36,7 @@
 (extern shutdown (fd how) -> i32)
 (extern poll (fds nfds timeout_ms) -> i32)
 (extern getpeername (fd addr addrlen) -> i32)
+(extern lstat (path statbuf) -> i32)
 (extern signal (sig handler))
 (extern pthread_create (tid_out attr start_fn arg) -> i32)
 (extern pthread_detach (tid) -> i32)
@@ -125,6 +126,13 @@
 ; poll results that recv() must handle: POLLIN | POLLERR | POLLHUP | POLLNVAL
 (const POLL_READ_EVENTS 57)
 (const SOCK_NONBLOCK 2048)
+; Longest --unix path that fits struct sockaddr_un with its terminator
+(const UNIX_PATH_MAX 107)
+; struct stat (x86-64) keeps st_mode at this offset
+(const STAT_MODE_OFFSET 24)
+(const S_IFMT 0xF000)
+(const S_IFSOCK 0xC000)
+(const ECONNREFUSED 111)
 ; --max-connections / --unauth-timeout defaults. The connection limit leaves room
 ; for data files under the common 1024 descriptor limit.
 (const DEFAULT_MAX_CONNECTIONS 512)
@@ -4492,16 +4500,9 @@
   (return 0)
 )
 
-(fn conn_worker (arg)
-  (let cfd arg)
-  (let one (array 4 u8))
-  (store32 one 1)
-  (setsockopt cfd IPPROTO_TCP TCP_NODELAY one 4)
-  (setsockopt cfd IPPROTO_TCP TCP_QUICKACK one 4)
-  (let bp (array 4 u8))
-  (store32 bp 50)
-  (setsockopt cfd SOL_SOCKET SO_BUSY_POLL bp 4)
-  (let rx (calloc 1 RX_BUF_CAP))
+; Serves a connection on the calling thread until it ends, then releases everything
+; it holds, rx included. The first have bytes of rx were already received.
+(fn conn_serve (cfd rx have conn_nonce conn_authed conn_db)
   (let tx (calloc 1 TX_BUF_CAP))
   (if (|| (== rx 0) (== tx 0))
     (do
@@ -4513,18 +4514,10 @@
       (return 0)
     )
   )
-  (let conn_nonce (array 16 u8))
-  (let conn_authed (array 8 u8))
-  (let conn_db (array 8 u8))
-  ; All zero = no AUTH challenge outstanding (the stack may hold an earlier thread's)
-  (memset conn_nonce 0 16)
-  (store64 conn_authed 0)
-  (store64 conn_db 0)
   (let sub_slot -1)
-  (let have 0)
   (let alive 1)
   ; Until it authenticates, a client may not sit idle (or stop reading) for long
-  (let awaiting_auth (&& (!= (load64 SRV_AUTH_SECRET) 0) (> (load64 SRV_UNAUTH_TIMEOUT_S) 0)))
+  (let awaiting_auth (&& (!= (load64 SRV_AUTH_SECRET) 0) (== (load64 conn_authed) 0) (> (load64 SRV_UNAUTH_TIMEOUT_S) 0)))
   (if awaiting_auth (socket_set_timeouts cfd (load64 SRV_UNAUTH_TIMEOUT_S)))
   (while (== alive 1)
     (if (< have WIRE_HDR_SIZE)
@@ -4721,6 +4714,44 @@
   (return 0)
 )
 
+(fn conn_worker (arg)
+  (let cfd arg)
+  (let one (array 4 u8))
+  (store32 one 1)
+  (setsockopt cfd IPPROTO_TCP TCP_NODELAY one 4)
+  (setsockopt cfd IPPROTO_TCP TCP_QUICKACK one 4)
+  (let bp (array 4 u8))
+  (store32 bp 50)
+  (setsockopt cfd SOL_SOCKET SO_BUSY_POLL bp 4)
+  (let conn_nonce (array 16 u8))
+  (let conn_authed (array 8 u8))
+  (let conn_db (array 8 u8))
+  ; All zero = no AUTH challenge outstanding (the stack may hold an earlier thread's)
+  (memset conn_nonce 0 16)
+  (store64 conn_authed 0)
+  (store64 conn_db 0)
+  (conn_serve cfd (calloc 1 RX_BUF_CAP) 0 conn_nonce conn_authed conn_db)
+  (return 0)
+)
+
+; What a ring passes to the thread that takes over one of its connections. The
+; nonce's address also identifies the connection's transactions.
+(struct RingHandoff
+  (fd i64)
+  (have i64)
+  (rx ptr)
+  (nonce (array 16 u8))
+  (authed (array 8 u8))
+  (db_id (array 8 u8))
+)
+
+(fn ring_handoff_worker (arg)
+  (let h (struct RingHandoff) arg)
+  (conn_serve (arrow h fd) (arrow h rx) (arrow h have) (arrow h nonce) (arrow h authed) (arrow h db_id))
+  (free h)
+  (return 0)
+)
+
 ; Hands an accepted socket to its own detached thread, within the connection limit.
 (fn spawn_conn_worker (cfd)
   (if (== (conn_admit cfd) 0)
@@ -4740,24 +4771,72 @@
   (return 0)
 )
 
-(fn udp_worker (arg)
-  (let uport arg)
-  (let ufd (socket AF_INET SOCK_DGRAM 0))
-  (if (< ufd 0) (return 0))
-  (let one (array 4 u8))
-  (store32 one 1)
-  (setsockopt ufd SOL_SOCKET SO_REUSEADDR one 4)
+; Binds an IPv4 socket to port on every interface. Returns bind's result.
+(fn bind_any_ipv4 (fd port)
   (let addr (array 16 u8))
   (store64 (+ addr 0) 0)
   (store64 (+ addr 8) 0)
   (store16 (+ addr 0) AF_INET)
-  (wire_put_u16 addr 2 uport)
-  (if (< (bind ufd addr 16) 0)
-    (do
-      (close ufd)
-      (return 0)
-    )
+  (wire_put_u16 addr 2 port)
+  (return (bind fd addr 16))
+)
+
+; The listeners are opened by main, before any worker starts, so that one that can't
+; be set up stops the server instead of leaving it running without it.
+(fn open_udp_socket (port)
+  ; No SO_REUSEADDR: on UDP it would let a second server bind the same port
+  (let fd (socket AF_INET SOCK_DGRAM 0))
+  (if (|| (< fd 0) (< (bind_any_ipv4 fd port) 0)) (fatal_exit "cannot bind the --udp port"))
+  (return fd)
+)
+
+(fn open_metrics_listener (port)
+  (let fd (socket AF_INET (| SOCK_STREAM SOCK_NONBLOCK) 0))
+  (let one (array 4 u8))
+  (store32 one 1)
+  (setsockopt fd SOL_SOCKET SO_REUSEADDR one 4)
+  (if (|| (< fd 0) (< (bind_any_ipv4 fd port) 0) (< (listen fd 128) 0))
+    (fatal_exit "cannot listen on --metrics-port")
   )
+  (return fd)
+)
+
+; Clears the way for bind(): only the socket file a dead server left behind (nobody
+; accepts on it) may be removed, never a live server's socket or another kind of file.
+(fn remove_stale_unix_socket (path addr addr_len)
+  (let st (array 144 u8))
+  (if (!= (lstat path st) 0) (return 0))
+  (if (!= (& (load32 (+ st STAT_MODE_OFFSET)) S_IFMT) S_IFSOCK)
+    (fatal_exit "the --unix path exists and is not a socket")
+  )
+  ; Non-blocking, so a live server with a full backlog can't stall startup
+  (let probe (socket AF_UNIX (| SOCK_STREAM SOCK_NONBLOCK) 0))
+  (if (< probe 0) (fatal_exit "cannot check the --unix socket"))
+  (let refused (&& (!= (connect probe addr addr_len) 0) (== (load32 (__errno_location)) ECONNREFUSED)))
+  (close probe)
+  (if (! refused) (fatal_exit "the --unix socket is in use by another server"))
+  (unlink path)
+  (return 1)
+)
+
+; path is at most UNIX_PATH_MAX bytes (see parse_unix_path_flag).
+(fn open_unix_listener (path)
+  (let addr (array 110 u8))
+  (memset addr 0 110)
+  (store16 (+ addr 0) AF_UNIX)
+  (let plen (strlen path))
+  (memcpy (+ addr 2) path plen)
+  (let addr_len (+ 2 plen 1))
+  (remove_stale_unix_socket path addr addr_len)
+  (let fd (socket AF_UNIX SOCK_STREAM 0))
+  (if (|| (< fd 0) (< (bind fd addr addr_len) 0) (< (listen fd 256) 0))
+    (fatal_exit "cannot listen on the --unix socket")
+  )
+  (return fd)
+)
+
+(fn udp_worker (arg)
+  (let ufd arg)
   (let pkt (calloc 1 65536))
   (let rep (calloc 1 TX_BUF_CAP))
   (let cli (array 16 u8))
@@ -4879,29 +4958,7 @@
 ; One thread multiplexing the listener (poll slot 0) and its clients with poll(),
 ; so a slow or silent client never delays anyone else's health check.
 (fn metrics_worker (arg)
-  (let mport arg)
-  (let lfd (socket AF_INET (| SOCK_STREAM SOCK_NONBLOCK) 0))
-  (if (< lfd 0) (return 0))
-  (let one (array 4 u8))
-  (store32 one 1)
-  (setsockopt lfd SOL_SOCKET SO_REUSEADDR one 4)
-  (let addr (array 16 u8))
-  (store64 (+ addr 0) 0)
-  (store64 (+ addr 8) 0)
-  (store16 (+ addr 0) AF_INET)
-  (wire_put_u16 addr 2 mport)
-  (if (< (bind lfd addr 16) 0)
-    (do
-      (close lfd)
-      (return 0)
-    )
-  )
-  (if (< (listen lfd 128) 0)
-    (do
-      (close lfd)
-      (return 0)
-    )
-  )
+  (let lfd arg)
   ; struct pollfd = [fd i32][events i16][revents i16]; fd -1 is ignored by poll()
   (let pfds (calloc (+ HZ_MAX_CLIENTS 1) 8))
   (let clients (calloc (+ HZ_MAX_CLIENTS 1) (sizeof HzClient)))
@@ -4913,7 +4970,8 @@
     (store32 (+ pfds (* i 8)) -1)
     (set i (+ i 1))
   )
-  (while (== (load64 SRV_SHUTDOWN) 0)
+  ; Runs until the process exits: probes during the shutdown drain must get their 503
+  (while (== 1 1)
     (if (< (poll pfds (+ HZ_MAX_CLIENTS 1) 50) 0)
       (do
         (usleep 10000)
@@ -4947,7 +5005,6 @@
       )
     )
   )
-  (close lfd)
   (return 0)
 )
 
@@ -4965,28 +5022,7 @@
 )
 
 (fn unix_worker (arg)
-  (let upath arg)
-  (unlink upath)
-  (let lfd (socket AF_UNIX SOCK_STREAM 0))
-  (if (< lfd 0) (return 0))
-  (let addr (array 110 u8))
-  (memset addr 0 110)
-  (store16 (+ addr 0) AF_UNIX)
-  (let plen (strlen upath))
-  (if (> plen 107) (set plen 107))
-  (memcpy (+ addr 2) upath plen)
-  (if (< (bind lfd addr (+ 2 plen 1)) 0)
-    (do
-      (close lfd)
-      (return 0)
-    )
-  )
-  (if (< (listen lfd 256) 0)
-    (do
-      (close lfd)
-      (return 0)
-    )
-  )
+  (let lfd arg)
   (while (== (load64 SRV_SHUTDOWN) 0)
     (let cfd (accept lfd 0 0))
     (if (< cfd 0)
@@ -5000,7 +5036,6 @@
     (spawn_conn_worker cfd)
   )
   (close lfd)
-  (unlink upath)
   (return 0)
 )
 
@@ -5008,8 +5043,10 @@
 (const UTAG_ACCEPT 1)
 (const UTAG_RECV 2)
 (const UTAG_SEND 3)
-; uring_process_rx: the connection is a Raft peer's (-1 is a malformed frame)
+; uring_process_rx: -1 is a malformed frame, the others move the connection off the
+; ring because it is a Raft peer's or wants to subscribe
 (const URING_PEER_CONN -2)
+(const URING_SUBSCRIBER_CONN -3)
 (const UTAG_TICK 4)
 
 (struct UringConn
@@ -5033,7 +5070,8 @@
   (let pos 0)
   (let tx_len 0)
   (let auth_off (&& (== (load64 SRV_AUTH_SECRET) 0) (== (load64 SRV_RAFT_ON) 0)))
-  (let peer_conn 0)
+  ; URING_PEER_CONN or URING_SUBSCRIBER_CONN once the connection has to leave
+  (let handoff 0)
   (while (<= (+ pos WIRE_HDR_SIZE) have)
     (if (&& auth_off (<= (+ pos 24) have) (== (load32 (+ rx pos)) 0x12015453) (== (load32 (+ rx pos 8)) 0x0C000000))
       (if (&& (== (arrow TTL_IDX len) 0) (== (load64 SRV_BLOB_SEEN) 0) (<= (+ tx_len 38) TX_BUF_CAP) (== (key_valid_for_db (load64 (arrow c db_id)) (bswap64 (load64 (+ rx pos 16)))) 1))
@@ -5113,11 +5151,26 @@
     (if (raft_is_peer_request op (arrow c authed))
       (do
         ; Hand off once the replies before it have been sent
-        (if (== tx_len 0) (set peer_conn 1))
+        (if (== tx_len 0) (set handoff URING_PEER_CONN))
         (break)
       )
     )
-    (let rlen (handle_wire op req_id (+ rx pos WIRE_HDR_SIZE) plen (+ tx tx_len) (arrow c nonce) (arrow c authed) (arrow c db_id)))
+    ; Unauthenticated (UN)SUBSCRIBE goes to handle_wire, which answers 401
+    (let authorised (|| (== (load64 SRV_AUTH_SECRET) 0) (!= (load64 (arrow c authed)) 0)))
+    ; Rings can't push deltas, so a subscriber is served by a thread from here on,
+    ; which handles this frame itself
+    (if (&& authorised (== op OP_SUBSCRIBE))
+      (do
+        (if (== tx_len 0) (set handoff URING_SUBSCRIBER_CONN))
+        (break)
+      )
+    )
+    (let rlen 0)
+    (if (&& authorised (== op OP_UNSUBSCRIBE))
+      ; A connection still on a ring has no subscription to drop
+      (set rlen (wire_build_ok (+ tx tx_len) req_id (load64 SRV_EPOCH) (total_post_count) 0 0))
+      (set rlen (handle_wire op req_id (+ rx pos WIRE_HDR_SIZE) plen (+ tx tx_len) (arrow c nonce) (arrow c authed) (arrow c db_id)))
+    )
     (set tx_len (+ tx_len rlen))
     (set pos (+ pos frame_len))
   )
@@ -5126,7 +5179,7 @@
   (set (arrow c have) rem)
   (set (arrow c tx_len) tx_len)
   (set (arrow c tx_sent) 0)
-  (if peer_conn (return URING_PEER_CONN))
+  (if (!= handoff 0) (return handoff))
   (return tx_len)
 )
 
@@ -5148,6 +5201,32 @@
 (struct UringRing
   (u IoUring)
   (lfd i64)
+)
+
+; 1 if no socket is listening on the TCP port.
+(fn tcp_port_is_free (port)
+  (let fd (socket AF_INET SOCK_STREAM 0))
+  (if (< fd 0) (return 0))
+  (let one (array 4 u8))
+  (store32 one 1)
+  (setsockopt fd SOL_SOCKET SO_REUSEADDR one 4)
+  (let rc (bind_any_ipv4 fd port))
+  (close fd)
+  (return (== rc 0))
+)
+
+; SO_REUSEPORT lets the rings share the port, but would just as silently let a second
+; server join them and take some of the connections. A socket without it can't bind
+; while anyone listens there. The listeners of a just killed (or re-executed) server
+; take a moment to go away, so wait a little before giving up.
+(fn require_free_tcp_port (port)
+  (let attempts 0)
+  (while (== (tcp_port_is_free port) 0)
+    (if (>= attempts 100) (fatal_exit "the port is already in use"))
+    (usleep 50000)
+    (set attempts (+ attempts 1))
+  )
+  (return 0)
 )
 
 ; Creates a ring plus its bound (not yet listening) SO_REUSEPORT socket.
@@ -5216,17 +5295,60 @@
   (return 0)
 )
 
+; Moves a subscribing connection, with its login, database, open transactions and
+; unhandled input, to its own thread, freeing the slot. Nothing is in flight on it.
+(fn uring_release_subscriber_conn ((cn UringConn))
+  (let h (struct RingHandoff) (calloc 1 (sizeof RingHandoff)))
+  (let rx (calloc 1 RX_BUF_CAP))
+  (if (|| (== h 0) (== rx 0))
+    (do
+      (free h)
+      (free rx)
+      (uring_close_conn cn)
+      (return 0)
+    )
+  )
+  (memcpy rx (arrow cn rx) (arrow cn have))
+  (set (arrow h fd) (arrow cn fd))
+  (set (arrow h have) (arrow cn have))
+  (set (arrow h rx) rx)
+  (memcpy (arrow h nonce) (arrow cn nonce) 16)
+  (store64 (arrow h authed) (load64 (arrow cn authed)))
+  (store64 (arrow h db_id) (load64 (arrow cn db_id)))
+  (pthread_mutex_lock META_MTX)
+  (mvcc_change_owner SRV_MVCC (arrow cn nonce) (arrow h nonce))
+  (pthread_mutex_unlock META_MTX)
+  (let tid (array 8 u8))
+  (if (!= (pthread_create tid 0 (fn_addr ring_handoff_worker) h) 0)
+    (do
+      (pthread_mutex_lock META_MTX)
+      (mvcc_abort_owner SRV_MVCC (arrow h nonce))
+      (pthread_mutex_unlock META_MTX)
+      (free rx)
+      (free h)
+      (uring_close_conn cn)
+      (return 0)
+    )
+  )
+  (pthread_detach (load64 tid))
+  (set (arrow cn fd) -1)
+  (return 0)
+)
+
 ; Handles the buffered frames: a malformed frame closes the connection, replies
 ; are sent, and otherwise more input is awaited.
 (fn uring_process_and_queue ((u IoUring) (cn UringConn) slot)
   (let tlen (uring_process_rx cn))
   (if (== tlen URING_PEER_CONN)
     (uring_release_peer_conn cn)
-    (if (< tlen 0)
-      (uring_close_conn cn)
-      (if (> tlen 0)
-        (uring_queue_send u cn slot)
-        (uring_queue_recv u cn slot)
+    (if (== tlen URING_SUBSCRIBER_CONN)
+      (uring_release_subscriber_conn cn)
+      (if (< tlen 0)
+        (uring_close_conn cn)
+        (if (> tlen 0)
+          (uring_queue_send u cn slot)
+          (uring_queue_recv u cn slot)
+        )
       )
     )
   )
@@ -5486,6 +5608,20 @@
   (return n)
 )
 
+(fn parse_port_flag (flag v)
+  (let port (parse_port v (strlen v)))
+  (if (< port 0) (usage_error "[strata-lats] invalid value for %s\n" flag))
+  (return port)
+)
+
+; Longer paths would be silently cut short by bind(), naming another file.
+(fn parse_unix_path_flag (flag path)
+  (if (|| (== (strlen path) 0) (> (strlen path) UNIX_PATH_MAX))
+    (usage_error "[strata-lats] invalid value for %s\n" flag)
+  )
+  (return path)
+)
+
 (fn parse_limit_args (argc argv)
   (store64 SRV_MAX_CONNS DEFAULT_MAX_CONNECTIONS)
   (store64 SRV_UNAUTH_TIMEOUT_S DEFAULT_UNAUTH_TIMEOUT_S)
@@ -5617,17 +5753,17 @@
     (let a (idx argv i))
     (if (&& (== (strcmp a "--port") 0) (< (+ i 1) argc))
       (do
-        (set port (atoi (idx argv (+ i 1))))
+        (set port (parse_port_flag a (idx argv (+ i 1))))
         (set i (+ i 2))
       )
       (if (&& (== (strcmp a "--metrics-port") 0) (< (+ i 1) argc))
         (do
-          (set mport (atoi (idx argv (+ i 1))))
+          (set mport (parse_port_flag a (idx argv (+ i 1))))
           (set i (+ i 2))
         )
         (if (&& (== (strcmp a "--unix") 0) (< (+ i 1) argc))
           (do
-            (set unix_path (idx argv (+ i 1)))
+            (set unix_path (parse_unix_path_flag a (idx argv (+ i 1))))
             (set i (+ i 2))
           )
           (if (== (strcmp a "--uring") 0)
@@ -5885,27 +6021,33 @@
   (meta_maybe_compact)
   ; Files created during startup must survive too
   (if (== (fsync_data_dir) 0) (fatal_exit "fsync of the data directory failed at startup"))
+  (let udp_fd -1)
+  (if (!= use_udp 0) (set udp_fd (open_udp_socket port)))
+  (let metrics_fd -1)
+  (if (> mport 0) (set metrics_fd (open_metrics_listener mport)))
+  (let unix_fd -1)
+  (if (!= unix_path 0) (set unix_fd (open_unix_listener unix_path)))
   (if cluster (raft_cluster_start data_path))
-  (if (!= use_udp 0)
+  (if (>= udp_fd 0)
     (do
       (let utid (array 8 u8))
-      (if (== (pthread_create utid 0 (fn_addr udp_worker) port) 0)
+      (if (== (pthread_create utid 0 (fn_addr udp_worker) udp_fd) 0)
         (pthread_detach (load64 utid))
       )
     )
   )
-  (if (> mport 0)
+  (if (>= metrics_fd 0)
     (do
       (let mtid (array 8 u8))
-      (if (== (pthread_create mtid 0 (fn_addr metrics_worker) mport) 0)
+      (if (== (pthread_create mtid 0 (fn_addr metrics_worker) metrics_fd) 0)
         (pthread_detach (load64 mtid))
       )
     )
   )
-  (if (!= unix_path 0)
+  (if (>= unix_fd 0)
     (do
       (let xtid (array 8 u8))
-      (if (== (pthread_create xtid 0 (fn_addr unix_worker) unix_path) 0)
+      (if (== (pthread_create xtid 0 (fn_addr unix_worker) unix_fd) 0)
         (pthread_detach (load64 xtid))
       )
     )
@@ -5917,6 +6059,7 @@
       ; Set up every ring and bind every SO_REUSEPORT socket first, then start
       ; listening on all of them back to back: a listener joining the reuseport group
       ; while clients are connecting can get their handshakes reset.
+      (require_free_tcp_port port)
       (let rings (array 128 u8))
       (let nrings 0)
       (let w 0)
@@ -5969,8 +6112,8 @@
   (store64 (+ addr 8) 0)
   (store16 (+ addr 0) AF_INET)
   (wire_put_u16 addr 2 port)
-  (if (< (bind lfd addr 16) 0) (exit 1))
-  (if (< (listen lfd 256) 0) (exit 1))
+  (if (< (bind lfd addr 16) 0) (fatal_exit "cannot bind --port"))
+  (if (< (listen lfd 256) 0) (fatal_exit "cannot listen on --port"))
   (store64 SRV_LISTEN_FD lfd)
   (printf "[strata-lats] listening on :%lld shards=16 mmap=on rows=%lld wal_replayed=%lld\n" port (total_post_count) total_replayed 0)
   (fflush 0)
