@@ -3762,8 +3762,11 @@
       ; The shard rdlock keeps the row from being deleted (which clears its TTL)
       ; between the existence check and the TTL change, so no TTL outlives its row.
       ; Lock order: META_MTX (held) -> shard -> META_RWLOCK.
-      (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) (shard_for_key key)))
+      (let sid (shard_for_key key))
+      (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) sid))
       (pthread_rwlock_rdlock (arrow sh rwlock))
+      ; Covers the write that made the row this TTL is set on
+      (let row_wal_len (arrow (arrow sh idx) wal_len))
       (pthread_rwlock_wrlock META_RWLOCK)
       (let now (op_clock_ms))
       (let prev_exp (ttl_hash_lookup TTL_IDX key))
@@ -3801,6 +3804,9 @@
       (pthread_rwlock_unlock (arrow sh rwlock))
       (if (!= ttl_err 0) (return (wire_build_err rep req_id ttl_err)))
       (meta_sync)
+      ; A MUTATE unlocks the shard before its WAL flush. Without this the TTL could
+      ; be acked, then lost with the row it was set on.
+      (shard_commit_wal sid row_wal_len)
       (return (wire_build_ok rep req_id (load64 SRV_EPOCH) 0 0 ttl_ms))
     )
   )

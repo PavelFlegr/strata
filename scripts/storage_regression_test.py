@@ -597,6 +597,22 @@ def test_failed_rotation_archives_once(td):
     print("  [PASS] A failed rotation does not archive the same WAL records again")
 
 
+def test_set_ttl_waits_for_durable_row(td):
+    data = fresh(td, "ttl_row")
+    s = Server(17535, data, arm=True).start()
+    writer, setter = Conn(17535), Conn(17535)
+    # The row is visible, but its WAL write stalls
+    s.arm("pwrite:d.img.s0.wal:1:stall")
+    writer.s.sendall(frame(OP_MUTATE, 1, mutate_pay(0, 7)))
+    time.sleep(0.3)
+    setter.s.sendall(frame(OP_SET_TTL, 2, struct.pack(">Iqq", 0, 0, 3600_000)))
+    assert not readable(setter, 0.6), "SET_TTL acked on a row that is not durable"
+    assert read_frame(setter.s)[0] == OP_OK
+    s.stop()
+    restart_and(data, 17535, lambda c: None if get_row(c, 0) == (7, 0, b"") else sys.exit("acked row lost"))
+    print("  [PASS] SET_TTL is acked only once the row it was set on is durable")
+
+
 def main():
     global SHIM
     with tempfile.TemporaryDirectory(prefix="strata_storage_") as td:
@@ -616,6 +632,7 @@ def main():
         test_compaction_is_crash_atomic(td)
         test_batches_are_not_seen_half_applied(td)
         test_failed_rotation_archives_once(td)
+        test_set_ttl_waits_for_durable_row(td)
     print("ALL STORAGE REGRESSION TESTS PASSED!")
 
 
