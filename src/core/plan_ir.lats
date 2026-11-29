@@ -11,6 +11,13 @@
 ;     0x05 GROUP_BY [group_col: u16][sum_col: u16]
 ;     0x06 ORDER_BY [order_col: u16][desc: u8]
 ;     0x07 DISTINCT
+;   Stages run in this order, so a plan must list them in it: SCAN?, FILTER*,
+;   GROUP_BY?, ORDER_BY?, LIMIT?. FILTERs are ANDed and see the stored rows.
+;   DISTINCT has no effect (rows have distinct keys) and may appear anywhere.
+;   A plan out of this order, or repeating SCAN/GROUP_BY/ORDER_BY/LIMIT, is
+;   rejected rather than run in an order it doesn't say. SCAN's table id must be
+;   0 (a plan reads the connection's database), as for ADD_CONSTRAINT's rel_id.
+;   LIMIT 0 means no limit.
 ;   Expr  :=
 ;     0x01 TRUE
 ;     0x02 CMP      [col: u16][cmp_op: u8][val: i64]
@@ -59,7 +66,6 @@
 )
 
 (struct CompiledPlan
-  (source_table i64)
   (has_group i64)
   (group_col i64)
   (sum_col i64)
@@ -189,8 +195,19 @@
   (return 1)
 )
 
+; Position of a stage in the order stages run in (see the header), or -1 for
+; DISTINCT and unknown tags, which the order doesn't constrain.
+(fn plan_stage_rank (tag)
+  (if (== tag STAGE_SCAN) (return 0))
+  (if (== tag STAGE_FILTER) (return 1))
+  (if (== tag STAGE_GROUP_BY) (return 2))
+  (if (== tag STAGE_ORDER_BY) (return 3))
+  (if (== tag STAGE_LIMIT) (return 4))
+  (return -1)
+)
+
 ; Decodes a binary stage-list plan into `out`. Multiple FILTER stages compose via AND.
-; Returns 1 on success, 0 on malformed payload.
+; Returns 1 on success, 0 on a malformed payload or stages out of order.
 (fn plan_decode (b blen (out CompiledPlan))
   (if (< blen 1) (return 0))
   (mem_zero out (sizeof CompiledPlan))
@@ -198,6 +215,7 @@
   (let stage_count (load8 b))
   (let pos_buf (array 8 u8))
   (store64 pos_buf 1)
+  (let last_rank -1)
   (let si 0)
   (while (< si stage_count)
     (let pos (load64 pos_buf))
@@ -205,10 +223,18 @@
     (let tag (load8 (+ b pos)))
     (set pos (+ pos 1))
     (store64 pos_buf pos)
+    (let rank (plan_stage_rank tag))
+    (if (>= rank 0)
+      (do
+        (if (< rank last_rank) (return 0))
+        (if (&& (== rank last_rank) (!= tag STAGE_FILTER)) (return 0))
+        (set last_rank rank)
+      )
+    )
     (if (== tag STAGE_SCAN)
       (do
         (if (> (+ pos 4) blen) (return 0))
-        (set (arrow out source_table) (wire_read_u32 b pos))
+        (if (!= (wire_read_u32 b pos) 0) (return 0))
         (store64 pos_buf (+ pos 4))
       )
       (if (== tag STAGE_FILTER)

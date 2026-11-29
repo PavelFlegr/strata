@@ -1,5 +1,5 @@
 ; Relational Query Operators & Advanced Query Engine:
-;   - Multi-column ORDER BY (Ciura-gap Shell sort, ASC/DESC)
+;   - ORDER BY one column (heapsort, ASC/DESC, ties by key)
 ;   - DISTINCT deduplication
 ;   - GROUP BY (key, count, sum) and aggregate summaries (COUNT, SUM, MIN, MAX, AVG*100)
 ;   - LEFT OUTER JOIN, Hash Join, 3-way Hash Join
@@ -77,48 +77,58 @@
   (return (< a_k0 b_k0))
 )
 
-; In-place Ciura-gap Shell sort on packed 24-byte (k0, k1, k2) rows.
+(fn qop_row_swap (rows_ptr a b)
+  (let pa (+ rows_ptr (* a 24)))
+  (let pb (+ rows_ptr (* b 24)))
+  (let off 0)
+  (while (< off 24)
+    (let tmp (load64 (+ pa off)))
+    (store64 (+ pa off) (load64 (+ pb off)))
+    (store64 (+ pb off) tmp)
+    (set off (+ off 8))
+  )
+  (return 0)
+)
+
+; Whether row a sorts before row b (see qop_row_less).
+(fn qop_row_before (rows_ptr a b col desc)
+  (let pa (+ rows_ptr (* a 24)))
+  (let pb (+ rows_ptr (* b 24)))
+  (return (qop_row_less (load64 pa) (load64 (+ pa 8)) (load64 (+ pa 16))
+                        (load64 pb) (load64 (+ pb 8)) (load64 (+ pb 16)) col desc))
+)
+
+; Restores the heap property below `root` in rows[0..n): no row sorts before a
+; row beneath it, so the root is the row that sorts last.
+(fn qop_sift_down (rows_ptr root n col desc)
+  (while (< (+ (* root 2) 1) n)
+    (let child (+ (* root 2) 1))
+    (if (&& (< (+ child 1) n) (!= (qop_row_before rows_ptr child (+ child 1) col desc) 0))
+      (set child (+ child 1))
+    )
+    (if (== (qop_row_before rows_ptr root child col desc) 0) (return 0))
+    (qop_row_swap rows_ptr root child)
+    (set root child)
+  )
+  (return 0)
+)
+
+; In-place sort of packed 24-byte (k0, k1, k2) rows by `col` (desc != 0: descending),
+; ties by k0 ascending. Heapsort: O(n log n) with no scratch memory, since ORDER_BY
+; and GROUP_BY sort every matching row of a table. It is not stable, which only
+; matters for rows equal in both `col` and k0; the server's rows all differ in k0.
 (fn rows_order_by (rows_ptr n col desc)
   (if (<= n 1) (return 0))
-  (let gaps (array 8 i64))
-  (set (idx gaps 0) 701)
-  (set (idx gaps 1) 301)
-  (set (idx gaps 2) 132)
-  (set (idx gaps 3) 57)
-  (set (idx gaps 4) 23)
-  (set (idx gaps 5) 10)
-  (set (idx gaps 6) 4)
-  (set (idx gaps 7) 1)
-  (let gi 0)
-  (while (< gi 8)
-    (let g (idx gaps gi))
-    (if (< g n)
-      (do
-        (let i g)
-        (while (< i n)
-          (let tk0 (load64 (+ rows_ptr (* i 24))))
-          (let tk1 (load64 (+ rows_ptr (* i 24) 8)))
-          (let tk2 (load64 (+ rows_ptr (* i 24) 16)))
-          (let j i)
-          (while (>= j g)
-            (let prev (- j g))
-            (let pk0 (load64 (+ rows_ptr (* prev 24))))
-            (let pk1 (load64 (+ rows_ptr (* prev 24) 8)))
-            (let pk2 (load64 (+ rows_ptr (* prev 24) 16)))
-            (if (== (qop_row_less tk0 tk1 tk2 pk0 pk1 pk2 col desc) 0) (break))
-            (store64 (+ rows_ptr (* j 24)) pk0)
-            (store64 (+ rows_ptr (* j 24) 8) pk1)
-            (store64 (+ rows_ptr (* j 24) 16) pk2)
-            (set j prev)
-          )
-          (store64 (+ rows_ptr (* j 24)) tk0)
-          (store64 (+ rows_ptr (* j 24) 8) tk1)
-          (store64 (+ rows_ptr (* j 24) 16) tk2)
-          (set i (+ i 1))
-        )
-      )
-    )
-    (set gi (+ gi 1))
+  (let i (>>> n 1))
+  (while (> i 0)
+    (set i (- i 1))
+    (qop_sift_down rows_ptr i n col desc)
+  )
+  (let end n)
+  (while (> end 1)
+    (set end (- end 1))
+    (qop_row_swap rows_ptr 0 end)
+    (qop_sift_down rows_ptr 0 end col desc)
   )
   (return 0)
 )
@@ -163,7 +173,8 @@
 
 ; In-place GROUP BY on packed 24-byte rows:
 ; Emits one row per distinct `group_col` value as (group_val, count, sum(sum_col)),
-; ordered by group_val ASC. Returns group count.
+; ordered by group_val ASC. Returns group count, or -1 if a group's sum overflows i64
+; (a wrapped sum would be a wrong answer that looks right).
 (fn rows_group_by (rows_ptr n group_col sum_col)
   (if (<= n 0) (return 0))
   (rows_order_by rows_ptr n group_col 0)
@@ -176,7 +187,10 @@
     (let j (+ i 1))
     (while (&& (< j n) (== (qop_row_col rows_ptr j group_col) gkey))
       (set gcnt (+ gcnt 1))
-      (set gsum (+ gsum (qop_row_col rows_ptr j sum_col)))
+      (let v (qop_row_col rows_ptr j sum_col))
+      (let next_sum (+ gsum v))
+      (if (|| (&& (> v 0) (< next_sum gsum)) (&& (< v 0) (> next_sum gsum))) (return -1))
+      (set gsum next_sum)
       (set j (+ j 1))
     )
     (store64 (+ rows_ptr (* out 24)) gkey)
@@ -251,25 +265,28 @@
 )
 
 ; Iterative SQL LIKE matcher supporting '%' (0+ chars) and '_' (any 1 char).
+; '%' is checked first, so a '%' in the pattern is always a wildcard, even where
+; the text also has a '%'.
 (fn str_like (text tlen pat plen)
   (let ti 0)
   (let pi 0)
   (let star_pi -1)
   (let star_ti 0)
   (while (< ti tlen)
-    (if (&& (< pi plen) (|| (== (load8 (+ pat pi)) 95) (== (load8 (+ pat pi)) (load8 (+ text ti)))))
+    (if (&& (< pi plen) (== (load8 (+ pat pi)) 37))
       (do
-        (set ti (+ ti 1))
+        (set star_pi pi)
+        (set star_ti ti)
         (set pi (+ pi 1))
       )
-      (if (&& (< pi plen) (== (load8 (+ pat pi)) 37))
+      (if (&& (< pi plen) (|| (== (load8 (+ pat pi)) 95) (== (load8 (+ pat pi)) (load8 (+ text ti)))))
         (do
-          (set star_pi pi)
-          (set star_ti ti)
+          (set ti (+ ti 1))
           (set pi (+ pi 1))
         )
         (if (!= star_pi -1)
           (do
+            ; Let the last '%' swallow one more character and retry from there
             (set pi (+ star_pi 1))
             (set star_ti (+ star_ti 1))
             (set ti star_ti)
@@ -345,7 +362,11 @@
 )
 
 ; Single-step Hash Join on packed 24-byte row arrays; emits (l.k0, r.k0, l.k2 + r.k2).
+; Returns the output row count, or -1 if the right side has more rows than the
+; HASH_JOIN_SLOTS table holds or the output has more than max_out rows: a join
+; that left rows out would be a wrong answer.
 (fn hash_join_rows (left_ptr ln lcol right_ptr rn rcol out_ptr max_out)
+  (if (> rn HASH_JOIN_SLOTS) (return -1))
   (let ht (array HASH_JOIN_SLOTS HashJoinSlot))
   (mem_zero ht (* HASH_JOIN_SLOTS (sizeof HashJoinSlot)))
   (let mask (- HASH_JOIN_SLOTS 1))
@@ -382,13 +403,12 @@
       (let s (struct HashJoinSlot) (idx ht (& (+ slot p) mask)))
       (if (== (arrow s used) 0) (break))
       (if (== (arrow s key) k)
-        (if (< cnt max_out)
-          (do
-            (store64 (+ out_ptr (* cnt 24)) lk0)
-            (store64 (+ out_ptr (* cnt 24) 8) (arrow s k0))
-            (store64 (+ out_ptr (* cnt 24) 16) (+ lk2 (arrow s k2)))
-            (set cnt (+ cnt 1))
-          )
+        (do
+          (if (>= cnt max_out) (return -1))
+          (store64 (+ out_ptr (* cnt 24)) lk0)
+          (store64 (+ out_ptr (* cnt 24) 8) (arrow s k0))
+          (store64 (+ out_ptr (* cnt 24) 16) (+ lk2 (arrow s k2)))
+          (set cnt (+ cnt 1))
         )
       )
       (set p (+ p 1))
@@ -399,9 +419,11 @@
 )
 
 ; 3-way Hash Join: A(a_col) == B(b_col), then result(k1=B.k0) == C(c_col).
+; Returns -1 as hash_join_rows does, also if A-B has more than 256 rows.
 (fn join_3way_hash (a_ptr an a_col b_ptr bn b_col c_ptr cn c_col out_ptr max_out)
   (let mid (array 6144 u8))
   (let mcnt (hash_join_rows a_ptr an a_col b_ptr bn b_col mid 256))
+  (if (< mcnt 0) (return -1))
   (return (hash_join_rows mid mcnt 1 c_ptr cn c_col out_ptr max_out))
 )
 

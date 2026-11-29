@@ -24,6 +24,11 @@
 (const AUTO_I64_MIN -9223372036854775808)
 (const AUTO_I64_MAX 9223372036854775807)
 
+; Databases with their own scan statistics: the server's MAX_DBS (a core module
+; can't import the server's constant). A larger db_id gets no statistics.
+(const AUTO_INDEX_STAT_DBS 64)
+(const AUTO_INDEX_STAT_SLOTS 192) ; AUTO_INDEX_STAT_DBS x 3 columns
+
 (const EXPLAIN_FULL_SCAN 0)
 (const EXPLAIN_PK_RANGE_SCAN 1)
 (const EXPLAIN_SEC_INDEX_SCAN 2)
@@ -53,8 +58,8 @@
 
 (struct AutoIndexManager
   (slots (array MAX_SEC_INDEXES AutoIndexSlot))
-  ; Track scan stats for up to 16 DBs x 3 cols (db_id & 15)
-  (col_stats (array 48 ColScanStats))
+  ; Scan stats per (db_id, col): index db_id * 3 + col (see auto_index_stats_for)
+  (col_stats (array AUTO_INDEX_STAT_SLOTS ColScanStats))
   (total_builds i64)
   (total_evicts i64)
   (total_hits i64)
@@ -348,15 +353,25 @@
   (return (extract_index_range_node m db_id p (arrow p root) out))
 )
 
+; The scan statistics of (db_id, col), or 0 if db_id has none.
+(fn auto_index_stats_for ((m AutoIndexManager) db_id col)
+  (if (|| (< db_id 0) (>= db_id AUTO_INDEX_STAT_DBS)) (return 0))
+  (return (idx (arrow m col_stats) (+ (* db_id 3) col)))
+)
+
 ; Deactivates a slot. Scan statistics start over, so an index that was just found
 ; useless is not rebuilt from what was counted before it existed.
 (fn auto_index_evict ((m AutoIndexManager) slot_idx)
   (set (arrow (idx (arrow m slots) slot_idx) active) 0)
   (set (arrow m total_evicts) (+ (arrow m total_evicts) 1))
   (let s (struct AutoIndexSlot) (idx (arrow m slots) slot_idx))
-  (let st (struct ColScanStats) (idx (arrow m col_stats) (+ (* (& (arrow s db_id) 15) 3) (arrow s col))))
-  (set (arrow st full_scans) 0)
-  (set (arrow st rows_scanned) 0)
+  (let st (struct ColScanStats) (auto_index_stats_for m (arrow s db_id) (arrow s col)))
+  (if (!= st 0)
+    (do
+      (set (arrow st full_scans) 0)
+      (set (arrow st rows_scanned) 0)
+    )
+  )
   (return 0)
 )
 
@@ -368,8 +383,8 @@
   (set (arrow m last_used_idx) 0)
   (if (|| (<= col 0) (> col 2)) (return 0))
   (if (>= (auto_index_find m db_id col) 0) (return 0))
-  (let st_idx (+ (* (& db_id 15) 3) col))
-  (let st (struct ColScanStats) (idx (arrow m col_stats) st_idx))
+  (let st (struct ColScanStats) (auto_index_stats_for m db_id col))
+  (if (== st 0) (return 0))
   (set (arrow st full_scans) (+ (arrow st full_scans) 1))
   (set (arrow st rows_scanned) (+ (arrow st rows_scanned) rows_scanned))
   (if (|| (>= (arrow st full_scans) AUTO_INDEX_SCAN_THRESHOLD)
