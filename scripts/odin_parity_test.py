@@ -206,12 +206,30 @@ def test_auto_index_and_plan_ir(c):
     rows = parse_query_rows(*c.rpc(OP_EVAL_PLAN, plan_group))
     assert rows == [(3, 5, 1950)], f"GROUP_BY failed: {rows}"
 
+    # OR, NOT, DISTINCT and ORDER_BY ASC against a model of the writes above
+    model = {i: (i % 10, i * 10) for i in range(1, 51)}
+    model.update({53: (3, 530), 13: (9, 130), 63: (3, 630)})
+    del model[23]
+    table = [(k, k1, k2) for k, (k1, k2) in sorted(model.items())]
+
+    or_expr = bytes([EXPR_OR]) + expr_cmp(1, CMP_EQ, 3) + expr_cmp(1, CMP_EQ, 9)
+    not_expr = bytes([EXPR_NOT]) + expr_cmp(2, CMP_LT, 300)
+    plan_logic = build_plan([
+        bytes([STAGE_FILTER]) + or_expr,
+        bytes([STAGE_FILTER]) + not_expr,
+        bytes([STAGE_DISTINCT]),
+        struct.pack(">BHB", STAGE_ORDER_BY, 1, 0),
+    ])
+    rows = parse_query_rows(*c.rpc(OP_EVAL_PLAN, plan_logic))
+    expected = sorted((r for r in table if r[1] in (3, 9) and not r[2] < 300), key=lambda r: (r[1], r[0]))
+    assert rows == expected, f"OR/NOT/DISTINCT/ORDER_BY ASC: got {rows}, want {expected}"
+
     # Auto-indexed LiveView on k2 >= 400
     vname = b"HighK2"
     assert c.rpc(OP_DEFINE_VIEW, struct.pack(">H", len(vname)) + vname + struct.pack(">BBq", 2, CMP_GE, 400))[0] == OP_OK
     for _ in range(4):
         vrows = parse_view_rows(*c.rpc(OP_READ_VIEW, struct.pack(">H", len(vname)) + vname))
-        assert all(r[2] >= 400 for r in vrows) and len(vrows) >= 10
+        assert vrows == [r for r in table if r[2] >= 400], f"view rows: {vrows}"
     plan_k2 = build_plan([bytes([STAGE_FILTER]) + expr_cmp(2, CMP_GE, 400)])
     op, pay = c.rpc(OP_EXPLAIN, plan_k2)
     strat, icol, _, active = struct.unpack(">BBqI", pay)

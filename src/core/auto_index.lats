@@ -118,6 +118,56 @@
   (return lo)
 )
 
+(fn sec_entry_swap (entries a b)
+  (let pa (+ entries (* a SEC_ENTRY_SIZE)))
+  (let pb (+ entries (* b SEC_ENTRY_SIZE)))
+  (let off 0)
+  (while (< off SEC_ENTRY_SIZE)
+    (let tmp (load64 (+ pa off)))
+    (store64 (+ pa off) (load64 (+ pb off)))
+    (store64 (+ pb off) tmp)
+    (set off (+ off 8))
+  )
+  (return 0)
+)
+
+; Restores the max-heap property below `root` in entries[0..n).
+(fn sec_sift_down (entries root n)
+  (while (< (+ (* root 2) 1) n)
+    (let child (+ (* root 2) 1))
+    (if (< (+ child 1) n)
+      (do
+        (let right (+ entries (* (+ child 1) SEC_ENTRY_SIZE)))
+        (if (< (sec_entry_cmp entries child (load64 right) (load64 (+ right 8))) 0)
+          (set child (+ child 1))
+        )
+      )
+    )
+    (let c (+ entries (* child SEC_ENTRY_SIZE)))
+    (if (>= (sec_entry_cmp entries root (load64 c) (load64 (+ c 8))) 0) (return 0))
+    (sec_entry_swap entries root child)
+    (set root child)
+  )
+  (return 0)
+)
+
+; Sorts n entries by (val, pk), so an index is built in O(n log n) from unordered
+; rows instead of one shifting insert per row. Heapsort: needs no scratch memory.
+(fn sec_entries_sort (entries n)
+  (let i (>>> n 1))
+  (while (> i 0)
+    (set i (- i 1))
+    (sec_sift_down entries i n)
+  )
+  (let end n)
+  (while (> end 1)
+    (set end (- end 1))
+    (sec_entry_swap entries 0 end)
+    (sec_sift_down entries 0 end)
+  )
+  (return 0)
+)
+
 ; Inserts or updates `(val, k0, k1, k2)` into slot `s`. Caller ensures `s->len < s->cap`.
 (fn sec_slot_insert ((s AutoIndexSlot) k0 k1 k2)
   (let val (plan_row_col k0 k1 k2 (arrow s col)))
@@ -298,6 +348,18 @@
   (return (extract_index_range_node m db_id p (arrow p root) out))
 )
 
+; Deactivates a slot. Scan statistics start over, so an index that was just found
+; useless is not rebuilt from what was counted before it existed.
+(fn auto_index_evict ((m AutoIndexManager) slot_idx)
+  (set (arrow (idx (arrow m slots) slot_idx) active) 0)
+  (set (arrow m total_evicts) (+ (arrow m total_evicts) 1))
+  (let s (struct AutoIndexSlot) (idx (arrow m slots) slot_idx))
+  (let st (struct ColScanStats) (idx (arrow m col_stats) (+ (* (& (arrow s db_id) 15) 3) (arrow s col))))
+  (set (arrow st full_scans) 0)
+  (set (arrow st rows_scanned) 0)
+  (return 0)
+)
+
 ; Records a full scan on `(db_id, col)` of `rows_scanned` rows.
 ; Returns 1 if `(db_id, col)` crossed the threshold and should be auto-indexed.
 (fn auto_index_record_scan ((m AutoIndexManager) db_id col rows_scanned)
@@ -338,7 +400,7 @@
     )
     (set i (+ i 1))
   )
-  (set (arrow m total_evicts) (+ (arrow m total_evicts) 1))
+  (auto_index_evict m chosen)
   (return chosen)
 )
 
