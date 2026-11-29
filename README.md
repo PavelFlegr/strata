@@ -185,7 +185,7 @@ Error codes (in the `OP_ERR` payload's first u32, as for every error):
 | Op | Request | Reply |
 | :--- | :--- | :--- |
 | `RAFT_VOTE` `0x30` | `[term i64][candidate u32][last_log_index i64][last_log_term i64]` | `0x8D` `[term i64][voter u32][granted u8]` |
-| `RAFT_APPEND` `0x31` | `[term i64][leader u32][prev_idx i64][prev_term i64][leader_commit i64][count u32]` + count × `[term i64][len u32][entry]` | `0x8E` `[term i64][follower u32][match_idx i64][success u8][last_index i64]` |
+| `RAFT_APPEND` `0x31` | `[term i64][leader u32][prev_idx i64][prev_term i64][leader_commit i64][count u32]` + count × `[term i64][len u32][entry]` | `0x8E` `[term i64][follower u32][match_idx i64][success u8][conflict_term i64][conflict_index i64]`; the conflict fields describe a rejection (the follower's term at `prev_idx` and the first index it holds of that term, or term 0 and its log end + 1), so the leader skips a term per round trip |
 | `RAFT_SNAPSHOT` `0x32` | `[term i64][leader u32][snap_index i64][snap_term i64][file u32][offset i64][flags u8][data]` (flags: 1 last chunk of file, 2 transfer done; the done message's data is 38 × `[length i64][crc32 i64]` and is repeated, answered `ok` and not `installed`, while the follower verifies) | `0x92` `[term i64][follower u32][ok u8][installed u8]` |
 
 **Limitations.**
@@ -194,7 +194,7 @@ Error codes (in the `OP_ERR` payload's first u32, as for every error):
 - Client writes block their connection until committed (with `--uring`, the ring thread), so throughput comes from many concurrent connections; each write costs fsyncs of the Raft log, the shard WAL and `.raftapply`.
 - With `--uring`, a connection moves to its own thread at its first Raft RPC, so blocked client writes don't delay heartbeats, appends or votes on it. A peer's *new* connection can still land on a blocked ring and wait (the peer retries until it reaches a free one).
 - After power loss, a batch of not yet fsynced log records can reach the disk out of order, leaving a hole followed by a valid record. That looks exactly like damage to fsynced records, so the node refuses to start as for mid-log corruption, although nothing acked is in the hole. Telling the two apart would need an extra fsync per append to record how far the log was durable.
-- All members must run the same version: the snapshot messages and `.snap.meta` changed, and an older `.snap.meta` is ignored (a new snapshot is written when needed).
+- All members must run the same version: the `RAFT_APPEND` reply, the snapshot messages and `.snap.meta` changed, and an older `.snap.meta` is ignored (a new snapshot is written when needed).
 - Snapshots copy the whole state (and a follower re-executes to load one), so very large data sets make them expensive; there is no incremental snapshot.
 - A write that fails on one node for a local resource reason (disk full, out of memory) while it succeeds elsewhere leaves that node diverged; I/O failures are fatal, as in standalone mode.
 

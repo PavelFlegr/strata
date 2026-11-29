@@ -7,6 +7,8 @@ malformed input:
     and while writes keep triggering new snapshots;
   - the leader does not apply entries before its own log is durable;
   - a deposed leader waits a full election timeout before campaigning;
+  - appends a follower rejects still keep it from campaigning, and say where its
+    log conflicts;
   - a replicated entry whose frame length disagrees with the entry is refused;
   - a standalone data directory can't be turned into a cluster member;
   - with --uring, blocked client writes don't delay a peer's RPCs.
@@ -28,6 +30,7 @@ from review_regression_test import OP_ERR, OP_MUTATE, OP_OK, Conn, err_code, mut
 from uring_support import uring_available  # noqa: E402
 
 OP_RAFT_APPEND = 0x31
+OP_RAFT_APPEND_RESP = 0x8E
 SCRIPTS = os.path.dirname(os.path.abspath(__file__))
 KEYS = range(1, 101)
 
@@ -307,6 +310,38 @@ def test_malformed_entry_refused(td):
     print("  [PASS] APPEND with an entry whose frame length disagrees with it is refused")
 
 
+def append(conn, term, prev_idx, prev_term, entry_terms=()):
+    """An APPEND of no-op entries from node 1. Returns (ok, conflict_term, conflict_index)."""
+    pay = struct.pack(">qIqqqI", term, 1, prev_idx, prev_term, 0, len(entry_terms))
+    pay += b"".join(struct.pack(">qI", t, 16) + struct.pack("<qq", 0, 0) for t in entry_terms)
+    op, reply = conn.rpc(OP_RAFT_APPEND, pay)
+    assert op == OP_RAFT_APPEND_RESP and len(reply) == 37, (op, reply)
+    _, _, _, ok, conflict_term, conflict_index = struct.unpack(">qIqBqq", reply)
+    return ok, conflict_term, conflict_index
+
+
+def test_rejected_appends_keep_follower_waiting(td):
+    """A leader looking for where a divergent log matches only sends appends that
+    are rejected. The follower must not campaign against it meanwhile."""
+    node = make_cluster(td, "rejects", 18180)[0]  # the other two members never start
+    term = 1000
+    try:
+        node.start()
+        c = node.conn()
+        assert append(c, term, 0, 0, (5, 5, 5))[0] == 1
+        assert append(c, term, 3, 6) == (0, 5, 1), "conflicting term and its first index"
+        end = time.monotonic() + 1.5
+        while time.monotonic() < end:
+            assert append(c, term, 100, 7) == (0, 0, 4), "log end + 1 of a shorter log"
+            time.sleep(0.05)
+        h = node.health()
+        assert (h["role"], h["term"]) == ("follower", term), f"campaigned against a live leader: {h}"
+        c.close()
+    finally:
+        node.kill()
+    print("  [PASS] Rejected appends report the conflict and still count as hearing from the leader")
+
+
 def test_standalone_data_refused(td):
     standalone = Node(td, 0, 18160, 18165, None, name="convert")
     clustered = Node(td, 0, 18160, 18165, peers_arg([18160]), name="convert")
@@ -377,6 +412,7 @@ def main():
         test_malformed_entry_refused(td)
         test_standalone_data_refused(td)
         test_deposed_leader_waits(td)
+        test_rejected_appends_keep_follower_waiting(td)
         test_unreadable_or_damaged_snapshot_file(td)
         so = build_slowsync(td)
         if so:

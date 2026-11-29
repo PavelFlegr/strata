@@ -302,6 +302,28 @@
   (return 1)
 )
 
+; What a follower reports when it rejects an append, so the leader can skip a whole
+; term per round trip (§5.3): the term of its entry at prev_idx and the first index
+; it holds of that term. A log that ends before prev_idx has no such entry: term 0
+; and the index after its last one. Stores two i64s at out_term and out_index.
+(fn raft_follower_conflict ((n RaftNode) prev_idx out_term out_index)
+  (if (> prev_idx (arrow n last_index))
+    (do
+      (store64 out_term 0)
+      (store64 out_index (+ (arrow n last_index) 1))
+      (return 0)
+    )
+  )
+  (let term (raft_entry_term n prev_idx))
+  (let first prev_idx)
+  (while (&& (> (- first 1) (arrow n snap_index)) (== (raft_entry_term n (- first 1)) term))
+    (set first (- first 1))
+  )
+  (store64 out_term term)
+  (store64 out_index first)
+  (return 0)
+)
+
 ; Advances the commit index from the leader's, but never past verified_idx, the last
 ; index this append proved matches the leader (entries past it may be stale).
 (fn raft_follower_commit ((n RaftNode) leader_commit verified_idx)
@@ -354,10 +376,12 @@
 )
 
 ; The follower rejected an append because its log doesn't contain the entry at
-; next_index - 1 with the leader's term (§5.3). Back next_index off: by one, or
-; straight past the follower's last entry when its log is shorter. Returns 1 if
-; next_index moved.
-(fn raft_leader_handle_reject ((n RaftNode) resp_term follower_id follower_last)
+; next_index - 1 with the leader's term (§5.3); conflict_term and conflict_index are
+; its raft_follower_conflict. If we have entries of that term too, the logs may agree
+; up to our last one, so resume after it; otherwise none of the follower's entries of
+; that term can be right and we resume at its first. next_index always moves back, so
+; a stale or odd report can't stall replication. Returns 1 if it moved.
+(fn raft_leader_handle_reject ((n RaftNode) resp_term follower_id conflict_term conflict_index)
   (if (> resp_term (arrow n current_term))
     (do
       (raft_step_down n resp_term)
@@ -370,8 +394,18 @@
   )
   (let next_slot (+ (arrow n next_index) (* follower_id 8)))
   (let cur (load64 next_slot))
-  (let next (- cur 1))
-  (if (&& (>= follower_last 0) (< (+ follower_last 1) next)) (set next (+ follower_last 1)))
+  (let next conflict_index)
+  (if (> conflict_term 0)
+    (do
+      ; Terms never decrease along a log
+      (let idx (- cur 1))
+      (while (&& (> idx (arrow n snap_index)) (> (raft_entry_term n idx) conflict_term))
+        (set idx (- idx 1))
+      )
+      (if (== (raft_entry_term n idx) conflict_term) (set next (+ idx 1)))
+    )
+  )
+  (if (> next (- cur 1)) (set next (- cur 1)))
   (if (< next 1) (set next 1))
   (if (>= next cur) (return 0))
   (store64 next_slot next)
