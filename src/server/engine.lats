@@ -2077,7 +2077,9 @@
               )
             )
             (set (arrow s writes_since_hit) (+ (arrow s writes_since_hit) 1))
-            (if (&& (>= (arrow s writes_since_hit) AUTO_INDEX_EVICT_WRITES) (== (arrow s hits) 0))
+            ; Cold: AUTO_INDEX_EVICT_WRITES writes since a query last used it. Earlier
+            ; hits don't count, so an index the workload stopped using is dropped too
+            (if (>= (arrow s writes_since_hit) AUTO_INDEX_EVICT_WRITES)
               (auto_index_evict SRV_AUTO_IDX i)
             )
           )
