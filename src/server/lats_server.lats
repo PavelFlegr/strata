@@ -5599,6 +5599,32 @@
   (return 0)
 )
 
+; Startup: replays the shard's WAL (wal_len bytes read into its buffer) into the
+; index loaded from the checkpoint, growing the index as needed. Returns the bytes
+; replayed; whatever follows them is a torn tail.
+(fn shard_replay_wal ((sh ShardSlot) wal_len wal_path)
+  (let pos (array 8 u8))
+  (let tombs (array 8 u8))
+  (store64 pos 0)
+  (while (== 1 1)
+    (store64 tombs (arrow sh tombs))
+    ; One row short of the load factor at which shard_needs_grow asks for room
+    (let max_used (- (udiv (* (arrow (arrow sh idx) capacity) 3) 4) 1))
+    (let status (storage_wal_replay (arrow sh idx) (arrow (arrow sh idx) wal_buf) wal_len pos tombs max_used))
+    (set (arrow sh tombs) (load64 tombs))
+    (if (== status STORAGE_REPLAY_END) (return (load64 pos)))
+    (if (== status STORAGE_REPLAY_CORRUPT)
+      (do
+        (printf "[strata-lats] FATAL: shard %lld WAL corrupt at byte %lld with valid records after it; refusing to truncate (inspect/restore %s)\n" (arrow sh sid) (load64 pos) wal_path 0)
+        (fflush 0)
+        (exit 1)
+      )
+    )
+    (if (== (shard_maybe_grow sh 1) 0) (fatal_exit "cannot grow shard index during WAL replay (disk full?)"))
+  )
+  (return 0)
+)
+
 (fn main (argc argv)
   ; Ignore SIGPIPE (13) so a client closing its socket mid-pipeline never kills the server
   (signal 13 1)
@@ -5777,42 +5803,8 @@
     (set total_replayed (+ total_replayed (arrow sh wal_base_rec)))
     (if (> rbytes 0)
       (do
-        ; Replay WAL records incrementally, growing the shard table as needed!
-        (set (arrow (arrow sh idx) wal_cap) 0)
-        (let wpos 0)
-        (let rep_s 0)
-        (let wb (arrow (arrow sh idx) wal_buf))
-        (while (<= (+ wpos 32) rbytes)
-          (let rec (+ wb wpos))
-          (if (== (storage_wal_rec_valid rec) 0)
-            (do
-              ; Zero holes are torn (unacked) writes; a non-zero invalid record
-              ; followed by valid ones is mid-log corruption and must not be truncated.
-              (if (== (storage_wal_corrupt_at wb wpos rbytes) 1)
-                (do
-                  (printf "[strata-lats] FATAL: shard %lld WAL corrupt at byte %lld with valid records after it; refusing to truncate (inspect/restore %s)\n" s wpos wpath 0)
-                  (fflush 0)
-                  (exit 1)
-                )
-              )
-              (break)
-            )
-          )
-          (let rop (load32 (+ rec 4)))
-          (let rk (load64 (+ rec 8)))
-          (let rv (load64 (+ rec 16)))
-          (let ra (load64 (+ rec 24)))
-          (if (== rop STORAGE_WAL_OP_UPSERT)
-            (if (|| (== (shard_maybe_grow sh 1) 0) (< (hash_upsert_raw (arrow sh idx) rk rv ra 0 0) 0))
-              (fatal_exit "cannot grow shard index during WAL replay (disk full?)")
-            )
-            (if (> (hash_delete_raw (arrow sh idx) rk 0) 0) (set (arrow sh tombs) (+ (arrow sh tombs) 1)))
-          )
-          (set rep_s (+ rep_s 1))
-          (set wpos (+ wpos 32))
-        )
-        (set (arrow (arrow sh idx) wal_cap) SHARD_WAL_CAP)
-        (let valid_bytes (* rep_s 32))
+        (let valid_bytes (shard_replay_wal sh rbytes wpath))
+        (let rep_s (udiv valid_bytes 32))
         ; Clear stale bytes past last valid record so a second crash cannot replay old tail
         (if (< valid_bytes SHARD_WAL_CAP)
           (do
