@@ -103,7 +103,7 @@ SQLite configured for peak speed: `journal_mode=WAL`, `cache_size=64MB`, `mmap_s
 
 ## Building
 
-Requires the [Lattice](https://github.com/PavelFlegr/lattice) compiler (`LATTICE=/path/to/lattice`). `LATTICE` defaults to `lattice/lattice` in a checkout next to this repo (next to the main checkout when run from a git worktree). Linking the optional Ring-0 ELF also needs `boot.S`/`linker.ld` from a sibling checkout of the Odin `strata` repo (`STRATA_KERNEL_DIR`, default `../strata/src/kernel`); without it `make kernel` only builds and checks `build/kernel.o`.
+Requires the [Lattice](https://github.com/PavelFlegr/lattice) compiler (`LATTICE=/path/to/lattice`). `LATTICE` defaults to `lattice/lattice` in a checkout next to this repo (next to the main checkout when run from a git worktree). Linking the optional Ring-0 ELF also needs `boot.S`/`linker.ld`, e.g. from a checkout of the Odin `strata` repo: set `STRATA_KERNEL_DIR` to that directory (there is no default). Without it `make kernel` only builds and checks `build/kernel.o` and deletes any ELF left from an earlier build.
 
 ```bash
 # Build everything (freestanding core, tests, server, CLI, DST, Ring-0 kernel)
@@ -171,14 +171,15 @@ make dst                            # only the deterministic simulation tester
 make regress                        # only the scripts/*_test.py suites
 ```
 
-`make check` runs the embedded library tests (`make lib-test`), then `core_test`, DST and every `scripts/*_test.py` (including short smoke runs of the benchmark programs, for their asserts), so a new script with that suffix needs no registration. The scripts listen on fixed ports, so they run one at a time, and two runs on one host (e.g. from two worktrees) will collide. It prints a pass/fail summary and exits non-zero if anything fails; each test is killed after `STRATA_TEST_TIMEOUT` seconds (default 600).
+`make check` runs the embedded library tests (`make lib-test`), then `core_test`, DST and every `scripts/*_test.py` (including short smoke runs of the benchmark programs, for their asserts), so a new script with that suffix needs no registration. It prints a pass/fail summary and exits non-zero if anything fails; each test is killed after `STRATA_TEST_TIMEOUT` seconds (default 600). The scripts listen on fixed ports, so they run one at a time, and two runs on one host (e.g. from two worktrees) will collide: a suite refuses to start a server on a port that is already in use (`scripts/strata_proc.py`), so a collision or a server left over from a failed run shows up as an error instead of being tested in place of the new server. Server output goes to log files in the test's data directory.
 
 What is not run is listed in the summary as `[SKIP]`:
 
 - Benchmarks in `e2e_test.py` and `full_lats_test.py` are opt-in: `STRATA_BENCH=1`.
-- Interop and comparison with the Odin implementation need its binaries (`STRATA_ODIN_CLI`, `STRATA_ODIN_BIN`; default `../strata/build/` relative to this checkout).
 - `--uring` cases are skipped where the kernel refuses io_uring (e.g. most containers).
 - The Ring-0 ELF is linked only if `STRATA_KERNEL_DIR` has `boot.S`. `kernel_boot_test.py` boots it when it was linked and `qemu-system-x86_64` is installed.
+
+No test runs the Odin implementation: `odin_parity_test.py` checks this server's versions of features ported from it.
 
 GitHub Actions (`.github/workflows/test.yml`) runs `make check` on every push and pull request, building the current `main` of the Lattice compiler.
 
