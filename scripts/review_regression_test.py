@@ -330,9 +330,16 @@ def test_replication(td):
     print("  [PASS] REPL_PULL covers every shard; positions survive rotation + restart")
 
 
-BLOB_MAGIC = 0x3330424F4C425453
-TTL_MAGIC = 0x333030544C545453
+BLOB_MAGIC = 0x3430424F4C425453
+TTL_MAGIC = 0x343030544C545453
 COUPLED_UPSERT, COUPLED_DELETE = 1, 2
+
+
+def meta_record(key, value, lsn1=0, k1=0, k2=0, kind=0, data=b""):
+    """One blob/TTL log record (value: blob length or expiry) with its CRC."""
+    head = struct.pack("<qqqqqI", key, value, lsn1, k1, k2, kind)
+    crc = zlib.crc32(head + struct.pack("<I", zlib.crc32(data)))
+    return head + struct.pack("<I", crc) + data
 
 
 def test_torn_blob_writes_undone(td):
@@ -345,8 +352,8 @@ def test_torn_blob_writes_undone(td):
     c.close()
     kill(p)
     far = 10 ** 12  # a WAL position that never became durable
-    torn_up = struct.pack("<qqqqqq", 6000, 6, far, 9, 9, COUPLED_UPSERT) + b"tornnn"
-    torn_del = struct.pack("<qqqqqq", 6001, 0, far, 0, 0, COUPLED_DELETE)
+    torn_up = meta_record(6000, 6, far, 9, 9, COUPLED_UPSERT, b"tornnn")
+    torn_del = meta_record(6001, 0, far, 0, 0, COUPLED_DELETE)
     with open(data + ".blobs", "ab") as f:
         f.write(torn_up + torn_del)
     p = start_srv(port, data)
@@ -449,12 +456,13 @@ def test_udp_healthz_rbac_shutdown(td):
     rep = b""
     for _ in range(10):  # the UDP thread binds asynchronously after startup
         u.sendto(frame(OP_MUTATE, 1, mutate_pay(1, 1)), ("127.0.0.1", port))
+        u.sendto(frame(OP_PING, 2), ("127.0.0.1", port))
         try:
             rep = u.recv(2048)
             break
         except TimeoutError:
             continue
-    assert rep[3] == OP_ERR and err_code(rep[12:]) == 403, "UDP accepted a write"
+    assert rep[3] == OP_OK and rep[4:8] == struct.pack(">I", 2), "UDP answered a write"
     u.close()
     for _ in range(50):
         try:
@@ -567,16 +575,19 @@ def test_distinct_write_error_codes(td):
             break
     assert code == 507, f"full blob arena reported {code}, want 507"
     op, pay = c.rpc(OP_MUTATE, mutate_pay(-1, 1))
-    assert op == OP_ERR and err_code(pay) == 409
+    assert op == OP_ERR and err_code(pay) == 400
 
-    # Two open TXs with 256 writes each use all 512 MVCC version slots
-    tids = [tx_begin(c) for _ in range(3)]
-    for n, t in enumerate(tids[:2]):
+    # Two open TXs with 256 writes each use all 512 MVCC version slots (one
+    # connection may hold only half of them, so each TX has its own)
+    conns = [c, Conn(port), Conn(port)]
+    tids = [tx_begin(conn) for conn in conns]
+    for n, (conn, t) in enumerate(zip(conns[:2], tids)):
         for k in range(256):
-            assert c.rpc(OP_TX_WRITE, struct.pack(">qqqq", t, 20000 + n * 256 + k, 1, 0))[0] == OP_OK
-    op, pay = c.rpc(OP_TX_WRITE, struct.pack(">qqqq", tids[2], 30000, 1, 0))
+            assert conn.rpc(OP_TX_WRITE, struct.pack(">qqqq", t, 20000 + n * 256 + k, 1, 0))[0] == OP_OK
+    op, pay = conns[2].rpc(OP_TX_WRITE, struct.pack(">qqqq", tids[2], 30000, 1, 0))
     assert op == OP_ERR and err_code(pay) == 503, f"out of MVCC version slots reported {err_code(pay)}, want 503"
-    c.close()
+    for conn in conns:
+        conn.close()
     kill(p)
     print("  [PASS] MUTATE reports a full blob arena as 507; TX_WRITE out of version slots as 503")
 

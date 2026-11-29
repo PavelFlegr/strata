@@ -1,0 +1,378 @@
+#!/usr/bin/env python3
+"""Regression tests for the networking review findings: UDP reply loops, GET vs blob
+deletion, io_uring counter wrap, command-line validation, /healthz starvation,
+SUBSCRIBE after USE_DB, resending after a send timeout, connection limits and large
+batches to subscribers."""
+import hashlib
+import hmac
+import itertools
+import os
+import shutil
+import socket
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+
+from review_regression_test import (OP_CREATE_DB, OP_DELTA, OP_ERR, OP_GET, OP_MUTATE, OP_OK, OP_PING,
+                                    OP_PUT_BATCH, OP_ROW_DATA, OP_SUBSCRIBE, OP_USE_DB, SRV_BIN, Conn,
+                                    err_code, frame, mutate_pay, name_pay, read_frame, server_modes,
+                                    start_srv)
+
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+OP_UNSUBSCRIBE = 0x03
+OP_AUTH = 0x06
+OP_AUTH_CHALLENGE = 0x88
+PORT = 22800
+MPORT = 22801
+SECRET = "net-secret"
+# Tests that start several servers use a new port for each: a killed --uring
+# server's listeners linger for a moment and reset clients of the next one
+FRESH_PORTS = itertools.count(PORT + 10)
+
+
+def stop(p):
+    p.kill()
+    p.wait()
+
+
+def login(c):
+    op, nonce = c.rpc(OP_AUTH)
+    assert op == OP_AUTH_CHALLENGE, op
+    assert c.rpc(OP_AUTH, hmac.new(SECRET.encode(), nonce, hashlib.sha256).digest())[0] == OP_OK
+
+
+def get_pay(key):
+    return struct.pack(">Iq", 0, key)
+
+
+def put_batch_pay(rows):
+    return struct.pack(">II", 0, len(rows)) + b"".join(struct.pack(">qqq", *r) for r in rows)
+
+
+def closed_by_server(c, timeout):
+    c.s.settimeout(timeout)
+    try:
+        return c.s.recv(1) == b""
+    except ConnectionResetError:
+        return True
+    except socket.timeout:
+        return False
+
+
+def admitted(c):
+    try:
+        return c.rpc(OP_PING)[0] == OP_OK
+    except (ConnectionError, OSError):
+        return False
+
+
+def test_udp_only_answers_reads(td):
+    p = start_srv(PORT, os.path.join(td, "udp.img"), extra=("--udp",))
+    try:
+        u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        u.settimeout(0.5)
+        for _ in range(20):  # the UDP thread binds asynchronously after startup
+            u.sendto(frame(OP_PING, 1), ("127.0.0.1", PORT))
+            try:
+                assert u.recv(2048)[3] == OP_OK
+                break
+            except socket.timeout:
+                pass
+        # Replies (OP_OK, OP_ERR, rows), writes and unknown ops must all be ignored
+        for n, op in enumerate([OP_ERR, OP_OK, OP_ROW_DATA, OP_MUTATE, OP_SUBSCRIBE, 0x7F, 0xFF]):
+            u.sendto(frame(op, 100 + n, mutate_pay(1, 1)), ("127.0.0.1", PORT))
+        u.sendto(frame(OP_GET, 2, get_pay(1)), ("127.0.0.1", PORT))
+        reply = u.recv(2048)
+        assert reply[4:8] == struct.pack(">I", 2), f"UDP answered a non-read datagram: {reply!r}"
+        assert reply[3] == OP_ERR and err_code(reply[12:]) == 404, "UDP ran a write"
+        u.close()
+    finally:
+        stop(p)
+    print("  [PASS] UDP answers PING/GET only, so error replies can't loop between servers")
+
+
+def test_get_never_returns_blobless_row(td):
+    """Every write of the key carries a blob, so a row without one never existed."""
+    key, blob = 16, b"x" * 64
+    for n, (mode, auth) in enumerate([(m, a) for m in server_modes() for a in (False, True)]):
+        extra = mode + (("--auth-secret", SECRET) if auth else ())
+        port = next(FRESH_PORTS)
+        p = start_srv(port, os.path.join(td, f"torn{n}.img"), extra=extra)
+        try:
+            def conn():
+                c = Conn(port)
+                if auth:
+                    login(c)
+                return c
+
+            done = threading.Event()
+            seen = [0, 0]  # rows, rows without their blob
+
+            def writer():
+                c = conn()
+                while not done.is_set():
+                    c.rpc(OP_MUTATE, mutate_pay(key, 1, blob=blob))
+                    c.rpc(OP_MUTATE, mutate_pay(key, 0, kind=3))  # removes the only blob
+
+            def reader():
+                c = conn()
+                while not done.is_set():
+                    c.s.sendall(frame(OP_GET, 1, get_pay(key)) * 64)
+                    for _ in range(64):
+                        op, _, pay = read_frame(c.s)
+                        if op == OP_ROW_DATA:
+                            seen[0] += 1
+                            seen[1] += len(pay) != 26 + len(blob)
+
+            threads = [threading.Thread(target=writer)] + [threading.Thread(target=reader) for _ in range(3)]
+            for t in threads:
+                t.start()
+            time.sleep(2)
+            done.set()
+            for t in threads:
+                t.join()
+            assert seen[0] > 0 and seen[1] == 0, f"{seen[1]} of {seen[0]} rows lacked their blob ({extra})"
+        finally:
+            stop(p)
+    print("  [PASS] GET never returns a row without the blob it was written with")
+
+
+def test_uring_counter_wrap(td):
+    lattice = os.environ.get("LATTICE")
+    if not lattice:
+        common = subprocess.run(["git", "-C", ROOT, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                                capture_output=True, text=True).stdout.strip()
+        main_checkout = os.path.dirname(common) if common else ROOT
+        lattice = os.path.join(main_checkout, "..", "lattice", "lattice")
+    if not shutil.which(lattice):
+        print("[SKIP] Lattice compiler not found (set LATTICE): io_uring counter wrap test not run")
+        return
+    exe = os.path.join(td, "uring_seq_test")
+    subprocess.run([lattice, "compile", "src/test/uring_seq_test.lats", "-o", exe], cwd=ROOT, check=True,
+                   capture_output=True)
+    r = subprocess.run([exe], capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stdout
+    print("  [PASS] io_uring head/tail arithmetic survives the 2^32 wrap")
+
+
+def test_command_line_is_validated(td):
+    data = os.path.join(td, "args.img")
+    bad = [["--auth-secert", "s"], ["--auth-secret"], ["--auth-secret", ""], ["--auth-secret", "--uring"],
+           ["--auth-secret=s"], ["stray"], ["--data"], ["--max-connections", "0"],
+           ["--max-connections", "many"], ["--unauth-timeout", "-1"]]
+    for extra in bad:
+        r = subprocess.run([SRV_BIN, "--port", str(PORT), "--data", data, *extra],
+                           capture_output=True, text=True, timeout=5)
+        assert r.returncode == 2, (extra, r.returncode, r.stdout)
+    p = start_srv(PORT, data, extra=("--no-sync", "--metrics-port", str(MPORT), "--max-connections", "9",
+                                     "--unauth-timeout", "0", "--auth-secret", SECRET,
+                                     "--user", "bob:pw:reader", "--raft-snapshot-every", "50",
+                                     "--raft-id", "0", "--raft-peers", f"127.0.0.1:{PORT}"))
+    stop(p)
+    print("  [PASS] Unknown, valueless or empty flags stop the server instead of disabling auth")
+
+
+def healthz():
+    start = time.monotonic()
+    s = socket.create_connection(("127.0.0.1", MPORT), timeout=5)
+    s.sendall(b"GET /healthz HTTP/1.1\r\n\r\n")
+    status = s.recv(100)[:15]
+    s.close()
+    return status, time.monotonic() - start
+
+
+def test_healthz_not_starved(td):
+    p = start_srv(PORT, os.path.join(td, "hz.img"), extra=("--metrics-port", str(MPORT)))
+    try:
+        time.sleep(0.2)
+        for silent in (30, 100):  # fewer and more than the server serves at once
+            idle = [socket.create_connection(("127.0.0.1", MPORT), timeout=5) for _ in range(silent)]
+            status, took = healthz()
+            assert status == b"HTTP/1.1 200 OK" and took < 0.5, (silent, status, took)
+            for s in idle:
+                s.close()
+        # A silent client is still dropped after its deadline
+        s = socket.create_connection(("127.0.0.1", MPORT), timeout=5)
+        assert s.recv(100).startswith(b"HTTP/1.1 404")
+        s.close()
+    finally:
+        stop(p)
+    print("  [PASS] Silent /healthz clients don't delay other probes")
+
+
+def next_delta(c, timeout=5):
+    c.s.settimeout(timeout)
+    op, _, pay = read_frame(c.s)
+    assert op == OP_DELTA, f"expected a delta, got {op:#x}"
+    return struct.unpack(">qqqq", pay[12:44])  # key, k1, k2, weight
+
+
+def test_subscribe_follows_use_db(td):
+    p = start_srv(PORT, os.path.join(td, "sub.img"))
+    try:
+        admin = Conn(PORT)
+        for name in (b"aaa", b"bbb"):
+            assert admin.rpc(OP_CREATE_DB, name_pay(name))[0] == OP_OK
+        writers = {}
+        for name in (b"aaa", b"bbb"):
+            writers[name] = Conn(PORT)
+            assert writers[name].rpc(OP_USE_DB, name_pay(name))[0] == OP_OK
+        sub = Conn(PORT)
+        for name, other, key in ((b"aaa", b"bbb", 1), (b"bbb", b"aaa", 2), (b"aaa", b"bbb", 3)):
+            assert sub.rpc(OP_USE_DB, name_pay(name))[0] == OP_OK
+            assert sub.rpc(OP_SUBSCRIBE)[0] == OP_OK
+            assert sub.rpc(OP_SUBSCRIBE)[0] == OP_OK  # repeating it changes nothing
+            assert writers[other].rpc(OP_MUTATE, mutate_pay(100 + key, 5))[0] == OP_OK
+            assert writers[name].rpc(OP_MUTATE, mutate_pay(key, 7))[0] == OP_OK
+            assert next_delta(sub) == (key, 7, 0, 1), f"wrong delta after switching to {name}"
+        assert sub.rpc(OP_UNSUBSCRIBE)[0] == OP_OK
+        assert sub.rpc(OP_SUBSCRIBE)[0] == OP_OK
+        assert writers[b"aaa"].rpc(OP_MUTATE, mutate_pay(4, 8))[0] == OP_OK
+        assert next_delta(sub) == (4, 8, 0, 1)
+        sub.close()
+    finally:
+        stop(p)
+    print("  [PASS] SUBSCRIBE moves the stream to the database selected by USE_DB")
+
+
+def test_send_timeout_never_resends(td):
+    p = start_srv(PORT, os.path.join(td, "dup.img"))
+    try:
+        assert Conn(PORT).rpc(OP_MUTATE, mutate_pay(16, 1, blob=b"x" * 60000))[0] == OP_OK
+        s = socket.socket()
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+        s.connect(("127.0.0.1", PORT))
+        s.settimeout(10)
+        s.sendall(frame(OP_SUBSCRIBE, 0))  # subscribers have a send timeout
+        assert read_frame(s)[0] == OP_OK
+        s.sendall(b"".join(frame(OP_GET, i, get_pay(16)) for i in range(400)))
+        time.sleep(6.5)  # stop reading until the server's send gives up
+        data = bytearray()
+        while True:
+            try:
+                chunk = s.recv(1 << 20)
+            except ConnectionResetError:
+                break
+            if not chunk:
+                break
+            data += chunk
+        pos = count = 0
+        while pos + 12 <= len(data):
+            magic, _, _, rid, plen = struct.unpack(">HBBII", data[pos:pos + 12])
+            assert magic == 0x5354 and rid == count, f"stream corrupted at byte {pos}: reply {rid} after {count}"
+            pos += 12 + plen
+            count += 1
+        assert 0 < count < 400, f"the send never timed out ({count} replies)"
+        s.close()
+    finally:
+        stop(p)
+    print("  [PASS] A send timeout mid-pipeline ends the connection without resending")
+
+
+def test_large_batch_reaches_subscriber(td):
+    p = start_srv(PORT, os.path.join(td, "batch.img"))
+    try:
+        sub = Conn(PORT)
+        sub.s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
+        assert sub.rpc(OP_SUBSCRIBE)[0] == OP_OK
+        w = Conn(PORT)
+        rows = 2500
+        for value in (1, 2):  # inserts, then the largest case: 2 deltas per row
+            assert w.rpc(OP_PUT_BATCH, put_batch_pay([(k, value, 0) for k in range(rows)]))[0] == OP_OK
+            time.sleep(0.3)  # most of it has to wait on the server for the reader
+            sub.s.sendall(frame(OP_PING, 55))  # its reply must not land inside a delta
+            deltas, pinged = 0, False
+            sub.s.settimeout(5)
+            while deltas < rows * value or not pinged:
+                op, rid, _ = read_frame(sub.s)
+                if op == OP_DELTA:
+                    deltas += 1
+                else:
+                    assert (op, rid) == (OP_OK, 55)
+                    pinged = True
+            assert deltas == rows * value
+        # A subscriber that never reads is still cut off once its queue overflows
+        for value in range(3, 40):
+            assert w.rpc(OP_PUT_BATCH, put_batch_pay([(k, value, 0) for k in range(rows)]))[0] == OP_OK
+        sub.s.settimeout(5)
+        total = 0
+        while True:
+            try:
+                chunk = sub.s.recv(1 << 20)
+            except ConnectionResetError:
+                break
+            if not chunk:
+                break
+            total += len(chunk)
+        assert total < 37 * rows * 2 * 56
+        sub.close()
+    finally:
+        stop(p)
+    print("  [PASS] A full PUT_BATCH reaches a subscriber; one that stops reading is still dropped")
+
+
+def test_connection_limit(td):
+    for n, mode in enumerate(server_modes()):
+        port = next(FRESH_PORTS)
+        p = start_srv(port, os.path.join(td, f"limit{n}.img"), extra=mode + ("--max-connections", "4"))
+        try:
+            time.sleep(0.2)  # let the start-up probe connection go away
+            held = [Conn(port) for _ in range(4)]
+            assert all(admitted(c) for c in held), mode
+            assert not admitted(Conn(port)), f"a 5th connection was served ({mode})"
+            held.pop().close()
+            time.sleep(0.2)
+            assert admitted(Conn(port)), f"a closed connection did not free its place ({mode})"
+        finally:
+            stop(p)
+    # Cluster mode keeps room above the limit for connections from peer addresses
+    port = next(FRESH_PORTS)
+    p = start_srv(port, os.path.join(td, "peers.img"),
+                  extra=("--max-connections", "2", "--raft-id", "0", "--raft-peers", f"127.0.0.1:{port}"))
+    try:
+        time.sleep(0.2)
+        held = [Conn(port) for _ in range(18)]
+        assert all(admitted(c) for c in held), "peer reserve missing"
+        assert not admitted(Conn(port)), "peer reserve is unbounded"
+    finally:
+        stop(p)
+    print("  [PASS] --max-connections bounds clients and leaves room for Raft peers")
+
+
+def test_unauthenticated_idle_timeout(td):
+    for n, mode in enumerate(server_modes()):
+        port = next(FRESH_PORTS)
+        p = start_srv(port, os.path.join(td, f"idle{n}.img"),
+                      extra=mode + ("--auth-secret", SECRET, "--unauth-timeout", "1"))
+        try:
+            authed, subscriber, silent, partial = (Conn(port) for _ in range(4))
+            login(authed)
+            login(subscriber)
+            if not mode:
+                assert subscriber.rpc(OP_SUBSCRIBE)[0] == OP_OK
+            partial.s.sendall(frame(OP_PING, 1)[:5])
+            assert admitted(Conn(port))
+            assert closed_by_server(silent, 4), f"idle unauthenticated connection kept ({mode})"
+            assert closed_by_server(partial, 4), f"half-sent frame kept the connection ({mode})"
+            time.sleep(1.5)
+            assert admitted(authed) and admitted(subscriber), f"authenticated connection dropped ({mode})"
+        finally:
+            stop(p)
+    print("  [PASS] Idle unauthenticated connections are closed; authenticated ones are kept")
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix="strata_net_") as td:
+        for test in (test_udp_only_answers_reads, test_get_never_returns_blobless_row,
+                     test_uring_counter_wrap, test_command_line_is_validated, test_healthz_not_starved,
+                     test_subscribe_follows_use_db, test_send_timeout_never_resends,
+                     test_large_batch_reaches_subscriber, test_connection_limit,
+                     test_unauthenticated_idle_timeout):
+            test(td)
+    print("ALL NET REGRESSION TESTS PASSED!")
+
+
+if __name__ == "__main__":
+    main()

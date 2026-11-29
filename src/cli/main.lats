@@ -182,7 +182,15 @@
     (if (== rop OP_STATS_DATA)
       (print_stats pay)
       (if (== rop OP_VERIFY_DATA)
-        (printf "VERIFY checked=%lld corrupted=%lld\n" (wire_read_u32 pay 0) (wire_read_u32 pay 4) 0 0)
+        (do
+          (printf "VERIFY checked=%lld corrupted=%lld\n" (wire_read_u32 pay 0) (wire_read_u32 pay 4) 0 0)
+          (if (> (wire_read_u32 pay 4) 0)
+            (do
+              (close fd)
+              (exit 1)
+            )
+          )
+        )
         (if (== rop OP_VIEW_LIST)
           (printf "VIEWS count=%lld\n" (wire_read_u16 pay 0) 0 0 0)
           (do

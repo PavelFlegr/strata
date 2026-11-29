@@ -1,0 +1,54 @@
+; io_uring head/tail counters across the 2^32 wrap, on a hand-made ring (no
+; kernel involved). Run by scripts/net_regression_test.py.
+
+(import "../server/io_uring.lats")
+
+(extern printf (fmt a b c d))
+(extern exit (code))
+
+(fn check (ok what)
+  (if (== ok 0)
+    (do
+      (printf "[FAIL] %s\n" what 0 0 0)
+      (exit 1)
+    )
+  )
+  (return 0)
+)
+
+(fn main ()
+  ; The reaping loop: from just below the wrap, head must reach a wrapped tail
+  (let word (array 8 u8))
+  (store32 word 2)
+  (let tail (load32 word))
+  (let head 0xFFFFFFFE)
+  (let reaped 0)
+  (while (&& (!= head tail) (< reaped 100))
+    (set head (uring_seq_add head 1))
+    (set reaped (+ reaped 1))
+  )
+  (check (== reaped 4) "completion loop did not stop at the wrapped tail")
+  (check (== (uring_seq_distance 2 0xFFFFFFFE) 4) "distance across the wrap")
+
+  ; A full 4-entry SQ whose tail has wrapped while its head has not
+  (let sq_head (array 8 u8))
+  (let sq_tail (array 8 u8))
+  (let sq_array (array 16 u8))
+  (let sqes (array 256 u8))
+  (store32 sq_head 0xFFFFFFFE)
+  (store32 sq_tail 2)
+  (let u (struct IoUring))
+  (memset u 0 (sizeof IoUring))
+  (set (arrow u ring_fd) -1)
+  (set (arrow u sq_head) sq_head)
+  (set (arrow u sq_tail) sq_tail)
+  (set (arrow u sq_mask) 3)
+  (set (arrow u sq_array) sq_array)
+  (set (arrow u sqes) sqes)
+  (check (== (uring_get_sqe u) 0) "a full SQ handed out an entry after the tail wrapped")
+  (store32 sq_head 0xFFFFFFFF)
+  (check (!= (uring_get_sqe u) 0) "no entry although one slot is free")
+  (check (== (uring_get_sqe u) 0) "pending entry not counted across the wrap")
+  (printf "[PASS] io_uring counters wrap at 2^32\n" 0 0 0 0)
+  (return 0)
+)

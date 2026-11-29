@@ -1,0 +1,467 @@
+#!/usr/bin/env python3
+"""Regression tests for the storage/durability fixes: exclusive data directory lock,
+TX_BATCH intent replay on a full blob store, room freed by a not-yet-durable delete,
+zero-filled and damaged blob/TTL log tails, upgrade of logs without CRCs, startup
+fsync, PUT_BATCH and MUTATE over a key expiring while they wait, and blob/TTL log compaction.
+Cases that need disk faults use scripts/faultinject/faultfs.c (needs gcc)."""
+import os
+import select
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import zlib
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from review_regression_test import (  # noqa: E402
+    BLOB_MAGIC, COUPLED_DELETE, COUPLED_UPSERT, OP_ERR, OP_MUTATE, OP_OK, OP_PING, OP_PUT_BATCH,
+    OP_SET_TTL, OP_TX_BATCH, OP_TX_COMMIT, OP_TX_WRITE, SRV_BIN, TTL_MAGIC, Conn, err_code, frame,
+    fts, get_row, kill, meta_record, mutate_pay, read_frame, server_modes, tx_begin)
+
+SHIM_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "faultinject", "faultfs.c")
+OLD_BLOB_MAGIC = 0x3330424F4C425453
+OLD_TTL_MAGIC = 0x333030544C545453
+ARENA_BYTES = 32 * 1024 * 1024
+BIG = 65535
+FULL_KEYS = ARENA_BYTES // BIG  # 512 big blobs leave 512 bytes of the arena free
+SHIM = None
+
+
+class Server:
+    """A server with fsync on, optionally under the fault shim."""
+
+    def __init__(self, port, data, extra=(), rules=None, arm=False):
+        self.port, self.data = port, data
+        directory = os.path.dirname(data)
+        self.log = data + ".log"
+        self.trace = data + ".trace"
+        self.arm_file = data + ".arm"
+        for path in (self.trace, self.arm_file):
+            if os.path.exists(path):
+                os.unlink(path)
+        env = dict(os.environ)
+        if rules is not None or arm:
+            env.update(LD_PRELOAD=SHIM, FAULTFS_DIR=directory, FAULTFS_TRACE=self.trace)
+            if rules is not None:
+                env["FAULTFS_RULES"] = rules
+            if arm:
+                env["FAULTFS_ARM"] = self.arm_file
+        with open(self.log, "wb") as out:
+            self.proc = subprocess.Popen([SRV_BIN, "--port", str(port), "--data", data, *extra],
+                                         stdout=out, stderr=out, env=env)
+
+    def start(self):
+        for _ in range(600):
+            assert self.proc.poll() is None, f"server exited: {self.output()}"
+            if "listening on" in self.output():
+                try:
+                    c = Conn(self.port)
+                    c.rpc(OP_PING)
+                    c.close()
+                    return self
+                except OSError:
+                    pass
+            time.sleep(0.025)
+        raise AssertionError("server did not start: " + self.output())
+
+    def refuses_to_start(self, why):
+        try:
+            rc = self.proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            kill(self.proc)
+            raise AssertionError(f"server started although it should refuse ({why})")
+        assert rc != 0 and why in self.output(), (rc, self.output())
+
+    def arm(self, rules):
+        with open(self.arm_file + ".tmp", "w") as f:
+            f.write(rules)
+        os.rename(self.arm_file + ".tmp", self.arm_file)
+
+    def output(self):
+        with open(self.log, "rb") as f:
+            return f.read().decode(errors="replace")
+
+    def stop(self):
+        kill(self.proc)
+
+
+def fresh(td, name):
+    os.mkdir(os.path.join(td, name))
+    return os.path.join(td, name, "d.img")
+
+
+def ok(c, op, pay):
+    reply_op, reply = c.rpc(op, pay)
+    assert reply_op != OP_ERR, (op, err_code(reply))
+    return reply
+
+
+def put(c, key, k1, blob=b""):
+    ok(c, OP_MUTATE, mutate_pay(key, k1, 0, blob))
+
+
+def delete(c, key):
+    ok(c, OP_MUTATE, mutate_pay(key, 0, kind=3))
+
+
+def set_ttl(c, key, ms):
+    ok(c, OP_SET_TTL, struct.pack(">Iqq", 0, key, ms))
+
+
+def tx_batch(frames):
+    return struct.pack(">H", len(frames)) + b"".join(struct.pack(">H", len(f)) + f for f in frames)
+
+
+def fill_arena(c):
+    for k in range(1, FULL_KEYS + 1):
+        put(c, k, 1, b"x" * BIG)
+
+
+def write_batch_intent(data, payload):
+    body = struct.pack("<qq", 0, len(payload)) + payload
+    with open(data + ".txlog", "wb") as f:
+        f.write(struct.pack("<Q", 0x4843544258415453) + body + struct.pack("<Q", zlib.crc32(body)))
+
+
+def test_data_dir_lock(td):
+    for i, mode in enumerate(server_modes()):
+        data = fresh(td, f"lock{i}")
+        a = Server(17520, data, mode).start()
+        c = Conn(17520)
+        put(c, 1, 1, b"mine")
+        # Same port (SO_REUSEPORT would accept it with --uring) and another one
+        for port in (17520, 17521):
+            Server(port, data, mode).refuses_to_start("data directory is locked")
+        put(c, 2, 2)
+        c.close()
+        a.stop()
+        b = Server(17521, data, mode).start()
+        c = Conn(17521)
+        assert get_row(c, 1)[2] == b"mine" and get_row(c, 2) is not None
+        c.close()
+        b.stop()
+    print("  [PASS] A second server on the same data directory refuses to start")
+
+
+def test_tx_batch_replay_on_full_store(td):
+    data = fresh(td, "txbatch")
+    # Die between the batch's WAL flush and the retiring of its intent record
+    s = Server(17522, data, rules="pwrite:d.img.txlog:2:kill").start()
+    c = Conn(17522)
+    for k in range(1, FULL_KEYS):
+        put(c, k, 1, b"x" * BIG)
+    try:
+        ok(c, OP_TX_BATCH, tx_batch([mutate_pay(5000, 7, 0, b"y" * 60000)]))
+        raise AssertionError("the batch was not interrupted")
+    except (ConnectionError, OSError):
+        pass
+    s.proc.wait(timeout=10)
+    s = Server(17522, data).start()
+    c = Conn(17522)
+    assert get_row(c, 5000)[2] == b"y" * 60000 and get_row(c, 1)[2] == b"x" * BIG
+    # The same key twice, and a delete followed by a re-insert of the same blob,
+    # replayed although the store already holds the outcome
+    delete(c, 1)
+    delete(c, 2)
+    delete(c, 5000)
+    final = [mutate_pay(6000, 1, 0, b"a" * 60000), mutate_pay(6000, 2, 0, b"b" * 60000),
+             mutate_pay(6001, 1, 0, b"c" * 50000), mutate_pay(6001, 0, kind=3),
+             mutate_pay(6001, 2, 0, b"d" * 50000)]
+    for frames in (final[:2], final[2:]):
+        ok(c, OP_TX_BATCH, tx_batch(frames))
+    room = ARENA_BYTES - (FULL_KEYS - 3) * BIG - 110000
+    for k in range(7000, 7000 + room // BIG):
+        put(c, k, 1, b"f" * BIG)
+    put(c, 7999, 1, b"f" * (room % BIG))
+    c.close()
+    s.stop()
+    for frames, check in ((final[:2], (6000, 2, b"b" * 60000)), (final[2:], (6001, 2, b"d" * 50000))):
+        write_batch_intent(data, tx_batch(frames))
+        for _ in range(2):
+            s = Server(17522, data).start()
+            c = Conn(17522)
+            key, k1, blob = check
+            assert get_row(c, key) == (k1, 0, blob), key
+            c.close()
+            s.stop()
+    print("  [PASS] TX_BATCH intent replay on a full blob store counts only what is still missing")
+
+
+def readable(c, seconds):
+    return bool(select.select([c.s], [], [], seconds)[0])
+
+
+def test_freed_room_waits_for_durable_delete(td):
+    data = fresh(td, "pending")
+    s = Server(17523, data, arm=True).start()
+    c = Conn(17523)
+    fill_arena(c)
+    op, pay = c.rpc(OP_MUTATE, mutate_pay(1000, 1, 0, b"z" * 60000))
+    assert op == OP_ERR and err_code(pay) == 507
+    shutil.copytree(os.path.dirname(data), os.path.join(td, "pending_full"))
+    # The delete of key 1 (shard 1) stalls in its WAL write; a write on shard 8 that
+    # needs its room must not be acknowledged before the delete is durable
+    s.arm("pwrite:d.img.s1.wal:1:stall")
+    deleter, writer = Conn(17523), Conn(17523)
+    deleter.s.sendall(frame(OP_MUTATE, 1, mutate_pay(1, 0, kind=3)))
+    time.sleep(0.3)
+    writer.s.sendall(frame(OP_MUTATE, 2, mutate_pay(1000, 1, 0, b"z" * 60000)))
+    assert not readable(writer, 0.6), "write used room freed by a delete that is not durable"
+    s.stop()
+    s = Server(17523, data).start()
+    c = Conn(17523)
+    assert get_row(c, 1)[2] == b"x" * BIG and get_row(c, 1000) is None
+    # Once the delete is durable the room is usable, and the result recovers
+    delete(c, 1)
+    put(c, 1000, 1, b"z" * 60000)
+    c.close()
+    s.stop()
+    s = Server(17523, data).start()
+    c = Conn(17523)
+    assert get_row(c, 1) is None and get_row(c, 1000)[2] == b"z" * 60000
+    c.close()
+    s.stop()
+    # A state that replay cannot hold (as older servers could leave behind: the
+    # delete lost, the later write kept) refuses to start rather than drop a blob
+    wal = data + ".s1.wal"
+    with open(wal, "r+b") as f:
+        raw = f.read()
+        last = max(i for i in range(0, len(raw), 32) if raw[i:i + 32] != bytes(32))
+        f.seek(last)
+        f.write(bytes(32))
+    Server(17523, data).refuses_to_start("blob store full while replaying")
+    print("  [PASS] Room freed by a delete is reused only once the delete is durable")
+
+
+def log_bytes(data, name):
+    with open(data + name, "rb") as f:
+        return f.read()
+
+
+def restart_and(data, port, check):
+    s = Server(port, data).start()
+    c = Conn(port)
+    try:
+        check(c)
+    finally:
+        c.close()
+        s.stop()
+
+
+def test_zero_tails_and_damage(td):
+    data = fresh(td, "zero")
+    s = Server(17524, data).start()
+    c = Conn(17524)
+    put(c, 0, 1, b"precious-blob-of-key-0")
+    put(c, 16, 1, b"second")
+    set_ttl(c, 0, 3000)
+    deadline = time.time() + 3.0
+    c.close()
+    s.stop()
+    sizes = {name: os.path.getsize(data + name) for name in (".blobs", ".ttls")}
+
+    def both_there(c):
+        assert get_row(c, 0)[2] == b"precious-blob-of-key-0", "zero tail deleted key 0's blob"
+        assert get_row(c, 16)[2] == b"second"
+
+    for length in (48, 480, 70000):
+        for name in sizes:
+            with open(data + name, "ab") as f:
+                f.write(bytes(length))
+        restart_and(data, 17524, both_there)
+        assert {n: os.path.getsize(data + n) for n in sizes} == sizes, "zero tail not truncated"
+    # A torn append: header persisted, data still zeros
+    with open(data + ".blobs", "ab") as f:
+        f.write(meta_record(16, 100, data=b"q" * 100)[:48] + bytes(100))
+    restart_and(data, 17524, both_there)
+    assert os.path.getsize(data + ".blobs") == sizes[".blobs"], "torn record not truncated"
+    time.sleep(max(0, deadline - time.time()) + 0.1)
+    restart_and(data, 17524, lambda c: None if get_row(c, 0) is None else sys.exit("zero tail dropped a TTL"))
+    # A damaged record in front of an intact one is corruption, not a torn tail
+    with open(data + ".blobs", "r+b") as f:
+        f.seek(16 + 48)
+        f.write(b"!")
+    before = log_bytes(data, ".blobs")
+    Server(17524, data).refuses_to_start("corrupt at byte 16")
+    assert log_bytes(data, ".blobs") == before
+    print("  [PASS] Zero-filled/torn log tails are truncated; damage before intact records is fatal")
+
+
+def test_upgrade_logs_without_crc(td):
+    data = fresh(td, "upgrade")
+    s = Server(17525, data).start()
+    c = Conn(17525)
+    for k in (0, 16, 32):
+        put(c, k, 1)
+    c.close()
+    s.stop()
+
+    def old(key, value, lsn1=0, kind=0, blob=b""):
+        return struct.pack("<qqqqqq", key, value, lsn1, 0, 0, kind) + blob
+
+    far = 10 ** 12
+    with open(data + ".blobs", "wb") as f:
+        f.write(struct.pack("<qq", OLD_BLOB_MAGIC, 0) + old(0, 4, blob=b"gone") + old(16, 4, blob=b"kept")
+                + old(0, 0)  # an old standalone delete of key 0 is all zeros
+                + old(32, 3, blob=b"two") + old(32, 0, far, COUPLED_DELETE)
+                + old(16, 3, far, COUPLED_UPSERT, b"new") + bytes(96))
+    with open(data + ".ttls", "wb") as f:
+        f.write(struct.pack("<qq", OLD_TTL_MAGIC, 0) + old(16, 2 ** 62) + bytes(48))
+
+    def check(c):
+        assert get_row(c, 0) == (1, 0, b""), "old delete record ignored"
+        assert get_row(c, 16)[2] == b"kept" and get_row(c, 32)[2] == b"two"
+
+    for _ in range(2):
+        restart_and(data, 17525, check)
+        assert struct.unpack("<q", log_bytes(data, ".blobs")[:8])[0] == BLOB_MAGIC
+        assert struct.unpack("<q", log_bytes(data, ".ttls")[:8])[0] == TTL_MAGIC
+        assert len(log_bytes(data, ".ttls")) == 16 + 48
+    print("  [PASS] Logs without record CRCs load and are upgraded")
+
+
+def test_startup_fsync(td):
+    data = fresh(td, "fsync")
+    s = Server(17526, data).start()
+    c = Conn(17526)
+    put(c, 1, 1, b"blob")
+    c.close()
+    s.stop()
+    s = Server(17526, data, rules="").start()
+    with open(s.trace) as f:
+        synced = {line.split()[1] for line in f if line.startswith("fsync ")}
+    s.stop()
+    want = {"d.img.dbs", "d.img.catalog", "d.img.seqs", "d.img.blobs", "d.img.ttls", "d.img.replbase",
+            "d.img.s0.wal", "d.img.s0.idx", "d.img.txlog", "@dir"}
+    assert want <= synced, f"not fsynced at startup: {sorted(want - synced)}"
+    print("  [PASS] State files and the data directory are fsynced at startup")
+
+
+def test_put_batch_key_expiring_while_waiting(td):
+    data = fresh(td, "putbatch")
+    s = Server(17527, data, arm=True).start()
+    c = Conn(17527)
+    put(c, 32, 1, b"old-blob")
+    tx_conn = Conn(17527)
+    tid = tx_begin(tx_conn)
+    ok(tx_conn, OP_TX_WRITE, struct.pack(">qqqq", tid, 16, 5, 0))
+    set_ttl(c, 32, 700)
+    # The commit holds the batch lock and shard 0 while its WAL write stalls (2 s)
+    s.arm("pwrite:d.img.s0.wal:1:stall")
+    tx_conn.s.sendall(frame(OP_TX_COMMIT, 1, struct.pack(">q", tid)))
+    time.sleep(0.2)
+    ok(c, OP_PUT_BATCH, struct.pack(">IIqqq", 0, 1, 32, 2, 0))
+    assert read_frame(tx_conn.s)[0] == OP_OK
+    assert get_row(c, 32) == (2, 0, b""), get_row(c, 32)
+    c.close()
+    tx_conn.close()
+    s.stop()
+    print("  [PASS] PUT_BATCH does not hand an expired row's blob to the new row")
+
+
+def test_mutate_key_expiring_while_waiting(td):
+    data = fresh(td, "mutexp")
+    s = Server(17530, data, arm=True).start()
+    c = Conn(17530)
+    put(c, 32, 1, b"old-blob")
+    tx_conn = Conn(17530)
+    tid = tx_begin(tx_conn)
+    ok(tx_conn, OP_TX_WRITE, struct.pack(">qqqq", tid, 16, 5, 0))
+    set_ttl(c, 32, 700)
+    # The commit holds shard 0 while its WAL write stalls (2 s); the upsert waits for it
+    s.arm("pwrite:d.img.s0.wal:1:stall")
+    tx_conn.s.sendall(frame(OP_TX_COMMIT, 1, struct.pack(">q", tid)))
+    time.sleep(0.2)
+    put(c, 32, 2)
+    assert read_frame(tx_conn.s)[0] == OP_OK
+    assert get_row(c, 32) == (2, 0, b""), get_row(c, 32)
+    c.close()
+    tx_conn.close()
+    s.stop()
+    print("  [PASS] MUTATE does not hand an expired row's blob to the new row")
+
+
+def test_log_compaction(td):
+    data = fresh(td, "compact")
+    s = Server(17528, data, ("--no-fsync",)).start()
+    c = Conn(17528)
+    put(c, 7, 1, b"searchable needle")
+    put(c, 8, 1, b"deleted")
+    delete(c, 8)
+    set_ttl(c, 7, 3_600_000)
+    for i in range(400):
+        put(c, 100 + i % 4, i, bytes([65 + i % 26]) * 60000)
+    assert os.path.getsize(data + ".blobs") < 10 * 1024 * 1024, "blob log not compacted while running"
+    ttl_pay = struct.pack(">Iqq", 0, 100, 3_600_000)
+    for _ in range(25):
+        c.s.sendall(b"".join(frame(OP_SET_TTL, i, ttl_pay) for i in range(1000)))
+        for _ in range(1000):
+            assert read_frame(c.s)[0] == OP_OK
+    assert os.path.getsize(data + ".ttls") < 1100 * 1024, "TTL log not compacted while running"
+    c.close()
+    s.stop()
+    assert "compacted" in s.output()
+
+    def check(c):
+        for k in range(4):
+            i = 396 + k
+            assert get_row(c, 100 + k) == (i, 0, bytes([65 + i % 26]) * 60000), k
+        assert get_row(c, 7)[2] == b"searchable needle" and fts(c, b"needle") == [7]
+        assert get_row(c, 8) is None and fts(c, b"deleted") == []
+
+    restart_and(data, 17528, check)
+    print("  [PASS] Blob and TTL logs are compacted while running and recover intact")
+
+
+def test_compaction_is_crash_atomic(td):
+    for i, rule in enumerate(("rename:d.img.blobs:1:kill", "rename:d.img.blobs:1:killafter",
+                              "pwrite:d.img.blobs.new:2:torn", "rename:d.img.blobs:1:err")):
+        data = fresh(td, f"atomic{i}")
+        s = Server(17529, data, ("--no-fsync",), rules=rule).start()
+        c = Conn(17529)
+        acked = {}
+        try:
+            for n in range(200):
+                put(c, n % 3 + 1, n, bytes([65 + n % 26]) * 60000)
+                acked[n % 3 + 1] = n
+            assert rule.endswith("err") and s.proc.poll() is None, "the compaction fault never fired"
+        except (ConnectionError, OSError):
+            assert not rule.endswith("err"), "a failed compaction took the server down"
+        c.close()
+        with open(s.trace) as f:
+            assert "FIRED" in f.read()
+        s.stop()
+
+        def check(c):
+            for key, n in acked.items():
+                row = get_row(c, key)
+                # the write in flight at the crash may or may not have landed
+                assert row[0] in (n, n + 3) and row[2] == bytes([65 + row[0] % 26]) * 60000, (rule, key)
+
+        restart_and(data, 17529, check)
+    print("  [PASS] A crash or error during compaction leaves a complete log")
+
+
+def main():
+    global SHIM
+    with tempfile.TemporaryDirectory(prefix="strata_storage_") as td:
+        SHIM = os.path.join(td, "faultfs.so")
+        subprocess.run(["gcc", "-shared", "-fPIC", "-O1", "-o", SHIM, SHIM_SRC, "-ldl", "-lpthread"], check=True)
+        test_data_dir_lock(td)
+        test_tx_batch_replay_on_full_store(td)
+        test_freed_room_waits_for_durable_delete(td)
+        test_zero_tails_and_damage(td)
+        test_upgrade_logs_without_crc(td)
+        test_startup_fsync(td)
+        test_put_batch_key_expiring_while_waiting(td)
+        test_mutate_key_expiring_while_waiting(td)
+        test_log_compaction(td)
+        test_compaction_is_crash_atomic(td)
+    print("ALL STORAGE REGRESSION TESTS PASSED!")
+
+
+if __name__ == "__main__":
+    main()

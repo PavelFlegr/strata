@@ -23,9 +23,13 @@
 ;            durable state files (shard checkpoints + WALs, blob/TTL logs, catalog,
 ;            dbs, seqs, replbase) to <data>.snap.* at a known index and compacts the
 ;            log. A follower that needs compacted entries receives those files
-;            (OP_RAFT_SNAPSHOT), and re-executes itself to load them at startup.
+;            (OP_RAFT_SNAPSHOT), verifies them against the snapshot's manifest, and
+;            re-executes itself to load them at startup. While a snapshot is being
+;            transferred the leader takes no new one, which would replace its files.
 ;   Threads  one ticker (election timeout, check-quorum, restart), one per peer
-;            (votes, appends/heartbeats, snapshots), one apply thread.
+;            (votes, appends/heartbeats, snapshots), one apply thread, and on a
+;            follower one that syncs and verifies a received snapshot. With --uring,
+;            each inbound peer connection is moved off its ring to its own thread.
 ;
 ; Lock order: META_MTX -> shard locks -> SNAP_MTX; RAFT_SYNC_MTX -> RAFT_MTX.
 ; RAFT_MTX guards SRV_RAFT and the log index and is never held while taking
@@ -33,6 +37,10 @@
 
 (extern connect (fd addr addrlen) -> i32)
 (extern execv (path argv) -> i32)
+; glibc's errno is thread-local, reached through this pointer
+(extern __errno_location ())
+
+(const ERRNO_ENOENT 2)
 
 (const CLOCK_MONOTONIC 1)
 
@@ -73,9 +81,17 @@
 (const RLOG_REC_HDR 32)
 (const RAFT_APPLY_REC 40)
 
-(const SNAP_META_MAGIC 0x31544D50414E5353)
-(const SNAP_META_BYTES 32)
 (const SNAP_FILE_COUNT 38)
+; Manifest: [length i64][crc32 i64] of each snapshot file. A snapshot's info is
+; [index][term][manifest]; its meta file is [magic][info][crc32 of all before].
+(const SNAP_SUM_BYTES 16)
+(const SNAP_MANIFEST_BYTES 608)
+(const SNAP_INFO_BYTES 624)
+(const SNAP_META_MAGIC 0x32544D50414E5353)
+(const SNAP_META_BYTES 640)
+; raft_open_existing results besides an fd
+(const SNAP_FILE_MISSING -1)
+(const SNAP_OPEN_FAILED -2)
 (const SNAP_CHUNK 65536)
 (const SNAP_REQ_HDR 41)
 (const SNAP_FLAG_FILE_END 1)
@@ -83,6 +99,22 @@
 (const SNAP_LIVE 0)
 (const SNAP_OWN 1)
 (const SNAP_STAGED 2)
+; Progress of a snapshot being received (SRV_SNAPIN_PHASE)
+(const SNAPIN_RECEIVING 0)
+(const SNAPIN_VERIFYING 1)
+(const SNAPIN_INSTALLED 2)
+; Results of sending (part of) a snapshot to a peer
+(const SNAP_SEND_IO -1)
+(const SNAP_SEND_STOP 0)
+(const SNAP_SEND_OK 1)
+(const SNAP_SEND_INSTALLED 2)
+; A transfer (or the catch-up after it) that makes no progress for this long no
+; longer holds back new snapshots
+(const RAFT_SNAP_PIN_TIMEOUT_US 10000000)
+; Compaction keeps the entries a follower heard from this recently still needs
+(const RAFT_FOLLOWER_LIVE_US 600000)
+; Long enough for the leader's next poll to learn the snapshot is installed
+(const RAFT_RESTART_DELAY_US 300000)
 
 (global SRV_RAFT_ON 8)
 (global RAFT_MTX 64)
@@ -115,20 +147,30 @@
 ; While the apply thread runs an entry: the leader's clock when it was proposed
 (global SRV_APPLY_TIME_MS 8)
 (global SRV_RAFT_SNAP_EVERY 8)
-; Own snapshot (<data>.snap.*), the one sent to lagging followers
+; Own snapshot (<data>.snap.*), the one sent to lagging followers; under SNAP_MTX
 (global SRV_SNAP_INDEX 8)
 (global SRV_SNAP_TERM 8)
+(global SRV_SNAP_MANIFEST 608)
+; Per peer: last progress of a snapshot transfer and the catch-up after it, 0 if none
+(global SRV_SNAP_PIN_US 40)
 ; Snapshot being received from the leader (<data>.snapin.*)
 (global SRV_SNAPIN_INDEX 8)
 (global SRV_SNAPIN_TERM 8)
 (global SRV_SNAPIN_NEXT_FILE 8)
 (global SRV_SNAPIN_NEXT_OFF 8)
 (global SRV_SNAPIN_FD 8)
+(global SRV_SNAPIN_PHASE 8)
+(global SRV_SNAPIN_MANIFEST 608)
 ; A snapshot installed at startup, finished once the log is loaded
 (global SRV_INSTALLED_INDEX 8)
 (global SRV_INSTALLED_TERM 8)
 (global SRV_RAFT_INSTALLING 8)
+; Log index being applied (0 outside raft_apply_entry), and the redo record file
+(global SRV_APPLY_INDEX 8)
+(global SRV_RAFT_REDO_FD 8)
 (global SRV_RAFT_RESTART_AT_US 8)
+; Set by the apply thread once it will touch no more state before the restart
+(global SRV_RAFT_APPLY_IDLE 8)
 (global SRV_ARGV 8)
 
 (fn mono_us ()
@@ -140,6 +182,22 @@
 (fn raft_file_path (buf suffix)
   (snprintf buf 512 "%s.%s" (load64 SRV_DATA_PATH) suffix 0)
   (return buf)
+)
+
+; Like a failed WAL fsync: if a rename or new file may not survive power loss,
+; nothing that depends on it can be acknowledged.
+(fn raft_fsync_dir_or_die ()
+  (if (== (fsync_data_dir) 0) (fatal_exit "cannot fsync the data directory"))
+  (return 1)
+)
+
+; Opens path read-only. Only ENOENT means there is no such file: any other failure
+; (out of descriptors, permissions, I/O) must never pass for an empty file.
+(fn raft_open_existing (path)
+  (let fd (open path 0 0))
+  (if (>= fd 0) (return fd))
+  (if (== (load32 (__errno_location)) ERRNO_ENOENT) (return SNAP_FILE_MISSING))
+  (return SNAP_OPEN_FAILED)
 )
 
 ; The clock SET_TTL computes expiry from. While applying a log entry it is the
@@ -326,7 +384,7 @@
   (if (== size 0)
     (do
       ; New file: make its directory entry durable before any vote is persisted in it
-      (fsync_data_dir)
+      (raft_fsync_dir_or_die)
       (return 0)
     )
   )
@@ -544,7 +602,7 @@
   (free chunk)
   (if (&& (!= (load64 SRV_SYNC_IO) 0) (!= (fdatasync nfd) 0)) (fatal_exit "cannot sync the compacted Raft log"))
   (if (!= (rename tmp path) 0) (fatal_exit "cannot replace the Raft log"))
-  (fsync_data_dir)
+  (raft_fsync_dir_or_die)
   (close old_fd)
   (store64 SRV_RLOG_FD nfd)
   (if keep
@@ -609,12 +667,13 @@
   (if (< fd 0) (fatal_exit "cannot open .raftlog"))
   (store64 SRV_RLOG_FD fd)
   (let size (lseek fd 0 2))
+  (if (< size 0) (fatal_exit "cannot size .raftlog"))
   (if (< size RLOG_HDR)
     (do
       (if (> size 0) (fatal_exit "corrupt .raftlog header"))
       (rlog_write_header fd 0 0)
       (if (&& (!= (load64 SRV_SYNC_IO) 0) (!= (fdatasync fd) 0)) (fatal_exit "cannot sync .raftlog"))
-      (fsync_data_dir)
+      (raft_fsync_dir_or_die)
       (store64 SRV_RLOG_END RLOG_HDR)
       (return 0)
     )
@@ -668,6 +727,9 @@
   )
   (free rec)
   (store64 SRV_RLOG_END off)
+  ; Recovered records may only be in the page cache (the previous process died
+  ; before syncing them): sync before they count as durable
+  (if (&& (!= (load64 SRV_SYNC_IO) 0) (!= (fdatasync fd) 0)) (fatal_exit "cannot sync .raftlog"))
   (store64 SRV_RLOG_SYNCED (arrow SRV_RAFT last_index))
   (return 0)
 )
@@ -682,7 +744,8 @@
 ; last_applied, or of last_applied + 1 too, and only that one entry is re-applied.
 ; Re-applying it is a no-op for every replicated op because each writes absolute
 ; values (upserts, deletes, TTLs computed from the entry's own clock, create-if-absent
-; DBs/relations) or fails the same way again. The exception is RESERVE_IDS, a counter
+; DBs/relations; a PATCH through its redo record, below) or fails the same way again.
+; The exception is RESERVE_IDS, a counter
 ; increment: before running one, reserve_* records which counter it moves and its
 ; value, and startup counts the entry as applied if that counter has changed.
 
@@ -710,7 +773,7 @@
   (let r (pread fd rec RAFT_APPLY_REC 0))
   (if (== r 0)
     (do
-      (fsync_data_dir)
+      (raft_fsync_dir_or_die)
       (return 0)
     )
   )
@@ -732,6 +795,64 @@
   (let soff (* (+ (* db_id CATALOG_SEQS_PER_DB) seq_id) 8))
   (raft_apply_state_write (- index 1) index soff (load64 (+ SRV_DB_SEQS soff)))
   (return 1)
+)
+
+; --- Redo record (<data>.raftredo) -------------------------------------------
+; [log index][len][request payload][crc32 of everything before]
+;
+; A MUTATE or TX_BATCH with a PATCH is not idempotent: an ADD re-run against its own
+; result adds twice. So before such an entry changes anything, the apply thread makes
+; durable here the absolute-valued request it resolved to. If the entry is re-applied
+; (see raft_apply_state_write), that request runs instead of the logged one. A torn
+; record means the crash came before the entry changed anything.
+
+; No-op outside the apply thread. Fatal on failure, like the other Raft files.
+(fn raft_redo_save (payload len)
+  (let index (load64 SRV_APPLY_INDEX))
+  (if (== index 0) (return 0))
+  (let buf (calloc 1 (+ len 24)))
+  (if (== buf 0) (fatal_exit "out of memory writing .raftredo"))
+  (store64 buf index)
+  (store64 (+ buf 8) len)
+  (memcpy (+ buf 16) payload len)
+  (store64 (+ buf 16 len) (crc32_ieee buf (+ 16 len)))
+  (let fd (load64 SRV_RAFT_REDO_FD))
+  (if (== (pwrite_all fd buf (+ len 24) 0) 0) (fatal_exit "cannot write .raftredo"))
+  (if (&& (!= (load64 SRV_SYNC_IO) 0) (!= (fdatasync fd) 0)) (fatal_exit "fdatasync of .raftredo failed"))
+  (free buf)
+  (return 1)
+)
+
+; The request saved for log entry index (caller frees; its length is stored at
+; out_len), or 0 if there is none.
+(fn raft_redo_load (index out_len)
+  (let fd (load64 SRV_RAFT_REDO_FD))
+  (let hdr (array 16 u8))
+  (if (|| (!= (pread_or_die fd hdr 16 0) 16) (!= (load64 hdr) index)) (return 0))
+  (let len (load64 (+ hdr 8)))
+  (if (|| (<= len 0) (> len MAX_FRAME_LEN)) (return 0))
+  (let buf (calloc 1 (+ len 24)))
+  (if (== buf 0) (fatal_exit "out of memory reading .raftredo"))
+  (if (|| (!= (pread_or_die fd buf (+ len 24) 0) (+ len 24))
+          (!= (load64 (+ buf 16 len)) (crc32_ieee buf (+ 16 len))))
+    (do
+      (free buf)
+      (return 0)
+    )
+  )
+  (memmove buf (+ buf 16) len)
+  (store64 out_len len)
+  (return buf)
+)
+
+(fn raft_redo_open ()
+  (let path (array 512 u8))
+  (raft_file_path path "raftredo")
+  (let fd (open path O_RDWR_CREAT FILE_MODE))
+  (if (< fd 0) (fatal_exit "cannot open .raftredo"))
+  (store64 SRV_RAFT_REDO_FD fd)
+  (fsync_data_dir)
+  (return 0)
 )
 
 ; --- Snapshots ---------------------------------------------------------------
@@ -762,6 +883,25 @@
   (return buf)
 )
 
+; Each file's length and CRC are recorded in the snapshot's manifest when it is
+; written, and checked again by whoever receives or installs the files.
+
+; crc32_ieee continued over another n bytes (start from 0).
+(fn crc32_extend (crc data n)
+  (let c (^ crc 0xFFFFFFFF))
+  (let i 0)
+  (while (< i n)
+    (let slot (& (^ c (load8 (+ data i))) 0xFF))
+    (set c (& (^ (>>> c 8) (idx CRC32_TABLE slot)) 0xFFFFFFFF))
+    (set i (+ i 1))
+  )
+  (return (& (^ c 0xFFFFFFFF) 0xFFFFFFFF))
+)
+
+(fn snap_manifest_entry (manifest file_no)
+  (return (+ manifest (* file_no SNAP_SUM_BYTES)))
+)
+
 (fn write_file_synced (path data n)
   (let fd (open path O_RDWR_CREAT_TRUNC FILE_MODE))
   (if (< fd 0) (return 0))
@@ -772,40 +912,78 @@
   (return ok)
 )
 
-; Copies src to dst (a missing src gives an empty dst) and syncs dst.
-(fn copy_file_synced (src dst)
-  (let dfd (open dst O_RDWR_CREAT_TRUNC FILE_MODE))
-  (if (< dfd 0) (return 0))
+; Reads sfd to its end, copying it to dfd unless that is -1, and stores its
+; [length][crc32] at sum. Returns 0 on a read or write error.
+(fn raft_stream_file (sfd dfd sum)
+  (let buf (calloc 1 65536))
+  (if (== buf 0) (return 0))
   (let ok 1)
-  (let sfd (open src 0 0))
-  (if (>= sfd 0)
-    (do
-      (let buf (calloc 1 65536))
-      (if (== buf 0) (set ok 0))
-      (let off 0)
-      (while (!= ok 0)
-        (let n (pread sfd buf 65536 off))
-        (if (< n 0) (set ok 0))
-        (if (<= n 0) (break))
-        (if (== (pwrite_all dfd buf n off) 0) (set ok 0))
-        (set off (+ off n))
-      )
-      (free buf)
-      (close sfd)
-    )
+  (let off 0)
+  (let crc 0)
+  (while (!= ok 0)
+    (let n (pread sfd buf 65536 off))
+    (if (< n 0) (set ok 0))
+    (if (<= n 0) (break))
+    (if (&& (>= dfd 0) (== (pwrite_all dfd buf n off) 0)) (set ok 0))
+    (set crc (crc32_extend crc buf n))
+    (set off (+ off n))
   )
-  (if (&& (!= ok 0) (!= (load64 SRV_SYNC_IO) 0) (!= (fdatasync dfd) 0)) (set ok 0))
-  (close dfd)
+  (free buf)
+  (store64 sum off)
+  (store64 (+ sum 8) crc)
   (return ok)
 )
 
-; [magic][index][term][crc32], written to a temp file and renamed into place.
-(fn snap_meta_write (path index term)
-  (let rec (array 32 u8))
+; Copies src to dst, syncs dst and stores what was copied at sum. A src that does
+; not exist (a state file never created) gives an empty dst; any other error fails.
+(fn copy_file_synced (src dst sum)
+  (store64 sum 0)
+  (store64 (+ sum 8) 0)
+  (let sfd (raft_open_existing src))
+  (if (== sfd SNAP_OPEN_FAILED) (return 0))
+  (let dfd (open dst O_RDWR_CREAT_TRUNC FILE_MODE))
+  (let ok (>= dfd 0))
+  (if (&& ok (>= sfd 0)) (set ok (raft_stream_file sfd dfd sum)))
+  (if (&& (!= ok 0) (!= (load64 SRV_SYNC_IO) 0) (!= (fdatasync dfd) 0)) (set ok 0))
+  (if (>= dfd 0) (close dfd))
+  (if (>= sfd 0) (close sfd))
+  (return ok)
+)
+
+; 1 if every snapshot file of this kind exists with the manifest's length and CRC.
+; With sync, also makes each one durable (fatal on failure, as for the WAL).
+(fn snap_files_match (kind manifest sync)
+  (let path (array 512 u8))
+  (let sum (array 16 u8))
+  (let f 0)
+  (while (< f SNAP_FILE_COUNT)
+    (snap_file_path path kind f)
+    (let want (snap_manifest_entry manifest f))
+    (let fd (open path 0 0))
+    (let ok (>= fd 0))
+    (if ok (set ok (raft_stream_file fd -1 sum)))
+    (if (&& (!= ok 0) (!= sync 0) (!= (load64 SRV_SYNC_IO) 0) (!= (fdatasync fd) 0))
+      (fatal_exit "cannot sync a received snapshot file")
+    )
+    (if (>= fd 0) (close fd))
+    (if (|| (== ok 0) (!= (load64 sum) (load64 want)) (!= (load64 (+ sum 8)) (load64 (+ want 8))))
+      (do
+        (printf "[strata-lats] raft: snapshot file %s is unreadable or does not match the manifest\n" path 0 0 0)
+        (fflush 0)
+        (return 0)
+      )
+    )
+    (set f (+ f 1))
+  )
+  (return 1)
+)
+
+; Writes info ([index][term][manifest]) to a temp file and renames it into place.
+(fn snap_meta_write (path info)
+  (let rec (array 640 u8))
   (store64 rec SNAP_META_MAGIC)
-  (store64 (+ rec 8) index)
-  (store64 (+ rec 16) term)
-  (store64 (+ rec 24) (crc32_ieee rec 24))
+  (memcpy (+ rec 8) info SNAP_INFO_BYTES)
+  (store64 (+ rec 8 SNAP_INFO_BYTES) (crc32_ieee rec (+ 8 SNAP_INFO_BYTES)))
   (let tmp (array 520 u8))
   (snprintf tmp 520 "%s.new" path 0 0)
   (if (== (write_file_synced tmp rec SNAP_META_BYTES) 0) (return 0))
@@ -813,80 +991,160 @@
   (return (fsync_data_dir))
 )
 
-; Reads a snapshot meta file into out[0] = index, out[1] = term. Returns 1 if valid.
-(fn snap_meta_read (path out)
-  (let fd (open path 0 0))
-  (if (< fd 0) (return 0))
-  (let rec (array 32 u8))
+; Reads a snapshot meta file into info. Returns 1 if valid, 0 if there is none,
+; -1 if its content is not a valid meta record. Failing to read it is fatal.
+(fn snap_meta_read (path info)
+  (let fd (raft_open_existing path))
+  (if (== fd SNAP_FILE_MISSING) (return 0))
+  (if (< fd 0) (fatal_exit "cannot open a Raft snapshot meta file"))
+  (let rec (array 640 u8))
   (let r (pread fd rec SNAP_META_BYTES 0))
   (close fd)
-  (if (|| (!= r SNAP_META_BYTES) (!= (load64 rec) SNAP_META_MAGIC) (!= (load64 (+ rec 24)) (crc32_ieee rec 24)))
-    (return 0)
+  (if (< r 0) (fatal_exit "cannot read a Raft snapshot meta file"))
+  (if (|| (!= r SNAP_META_BYTES) (!= (load64 rec) SNAP_META_MAGIC)
+          (!= (load64 (+ rec 8 SNAP_INFO_BYTES)) (crc32_ieee rec (+ 8 SNAP_INFO_BYTES))))
+    (return -1)
   )
-  (store64 out (load64 (+ rec 8)))
-  (store64 (+ out 8) (load64 (+ rec 16)))
+  (memcpy info (+ rec 8) SNAP_INFO_BYTES)
   (return 1)
 )
 
-; Apply thread, right after applying entry index: copies the state at that index to
-; <data>.snap.* and compacts the log through it. META_MTX and every shard wrlock keep
-; all writers out (in cluster mode they all run on this thread anyway, except a
-; local CHECKPOINT); SNAP_MTX keeps peer threads from sending a half-written set.
-; The meta file goes first (unlinked) and last (written), so a crash in between
-; leaves no snapshot rather than a mixed one.
-(fn raft_create_snapshot (index term)
+; Keeps every writer of the state files out. Lock order: META_MTX, then shards.
+(fn raft_lock_state ()
   (pthread_mutex_lock META_MTX)
   (let s 0)
   (while (< s NUM_SHARDS)
-    (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) s))
-    (pthread_rwlock_wrlock (arrow sh rwlock))
-    (shard_commit_wal s (arrow (arrow sh idx) wal_len))
+    (pthread_rwlock_wrlock (arrow (idx (arrow SHARDS_T slots) s) rwlock))
     (set s (+ s 1))
   )
-  (meta_sync)
-  (pthread_mutex_lock SNAP_MTX)
-  (let meta_path (array 512 u8))
-  (raft_file_path meta_path "snap.meta")
-  (unlink meta_path)
-  (fsync_data_dir)
+  (return 0)
+)
+
+(fn raft_unlock_state ()
+  (let s NUM_SHARDS)
+  (while (> s 0)
+    (set s (- s 1))
+    (pthread_rwlock_unlock (arrow (idx (arrow SHARDS_T slots) s) rwlock))
+  )
+  (pthread_mutex_unlock META_MTX)
+  (return 0)
+)
+
+; 1 while some follower is being sent our snapshot, or catching up after it:
+; replacing the snapshot or compacting further would make it start over.
+(fn raft_snapshot_pinned ()
+  (if (!= (arrow SRV_RAFT role) RAFT_LEADER) (return 0))
+  (let now (mono_us))
+  (let p 0)
+  (while (< p (arrow SRV_RAFT cluster_size))
+    (let pin (load64 (+ SRV_SNAP_PIN_US (* p 8))))
+    (if (&& (!= pin 0) (< (- now pin) RAFT_SNAP_PIN_TIMEOUT_US)) (return 1))
+    (set p (+ p 1))
+  )
+  (return 0)
+)
+
+; The index to compact the log through after a snapshot at `index`. A leader keeps
+; the entries a live follower is about to need (at most --raft-snapshot-every of
+; them), so that one slightly behind is not sent a whole snapshot. Caller holds
+; RAFT_MTX.
+(fn raft_compaction_base (index)
+  (let base index)
+  (if (== (arrow SRV_RAFT role) RAFT_LEADER)
+    (do
+      (let live_since (- (mono_us) RAFT_FOLLOWER_LIVE_US))
+      (let p 0)
+      (while (< p (arrow SRV_RAFT cluster_size))
+        (let match (load64 (+ (arrow SRV_RAFT match_index) (* p 8))))
+        (if (&& (!= p (arrow SRV_RAFT id)) (> (load64 (+ SRV_RAFT_ACK_SENT_US (* p 8))) live_since)
+                (< match base) (<= (- index match) (load64 SRV_RAFT_SNAP_EVERY)))
+          (set base match)
+        )
+        (set p (+ p 1))
+      )
+    )
+  )
+  (if (< base (arrow SRV_RAFT snap_index)) (set base (arrow SRV_RAFT snap_index)))
+  (return base)
+)
+
+; Writes the set of <data>.snap.* files for the current state and fills in their
+; manifest. Caller holds the state locks and SNAP_MTX. Returns 0 on failure.
+(fn raft_write_snapshot_files (manifest)
   (let path (array 512 u8))
   (let src (array 512 u8))
   (let ok 1)
   (let f 0)
   (while (&& (!= ok 0) (< f SNAP_FILE_COUNT))
     (snap_file_path path SNAP_OWN f)
+    (let sum (snap_manifest_entry manifest f))
     (if (&& (>= f NUM_SHARDS) (< f (* 2 NUM_SHARDS)))
       (do
         (let wsh (struct ShardSlot) (idx (arrow SHARDS_T slots) (- f NUM_SHARDS)))
-        (set ok (write_file_synced path (arrow (arrow wsh idx) wal_buf) (arrow (arrow wsh idx) wal_len)))
+        (let wal (arrow (arrow wsh idx) wal_buf))
+        (let wal_len (arrow (arrow wsh idx) wal_len))
+        (store64 sum wal_len)
+        (store64 (+ sum 8) (crc32_ieee wal wal_len))
+        (set ok (write_file_synced path wal wal_len))
       )
-      (set ok (copy_file_synced (snap_file_path src SNAP_LIVE f) path))
+      (set ok (copy_file_synced (snap_file_path src SNAP_LIVE f) path sum))
     )
     (set f (+ f 1))
   )
-  (if (&& (!= ok 0) (== (fsync_data_dir) 0)) (set ok 0))
-  (if (&& (!= ok 0) (== (snap_meta_write meta_path index term) 0)) (set ok 0))
+  (return ok)
+)
+
+; Apply thread, right after applying entry index: copies the state at that index to
+; <data>.snap.* and compacts the log. The state locks keep all writers out (in
+; cluster mode they all run on this thread anyway, except a local CHECKPOINT);
+; SNAP_MTX keeps peer threads from sending a half-written set. The meta file goes
+; first (unlinked) and last (written), so a crash in between leaves no snapshot
+; rather than a mixed one.
+(fn raft_create_snapshot (index term)
+  (raft_lock_state)
+  (pthread_mutex_lock SNAP_MTX)
+  ; A transfer may have started since the caller looked
+  (if (raft_snapshot_pinned)
+    (do
+      (pthread_mutex_unlock SNAP_MTX)
+      (raft_unlock_state)
+      (return 0)
+    )
+  )
+  (let s 0)
+  (while (< s NUM_SHARDS)
+    (shard_commit_wal s (arrow (arrow (idx (arrow SHARDS_T slots) s) idx) wal_len))
+    (set s (+ s 1))
+  )
+  (meta_sync)
+  (let meta_path (array 512 u8))
+  (raft_file_path meta_path "snap.meta")
+  (unlink meta_path)
+  (raft_fsync_dir_or_die)
+  (let info (array 624 u8))
+  (store64 info index)
+  (store64 (+ info 8) term)
+  (let ok (raft_write_snapshot_files (+ info 16)))
+  (if (!= ok 0) (raft_fsync_dir_or_die))
+  (if (&& (!= ok 0) (== (snap_meta_write meta_path info) 0)) (set ok 0))
   (if (!= ok 0)
     (do
       (store64 SRV_SNAP_INDEX index)
       (store64 SRV_SNAP_TERM term)
+      (memcpy SRV_SNAP_MANIFEST (+ info 16) SNAP_MANIFEST_BYTES)
     )
   )
   (pthread_mutex_unlock SNAP_MTX)
-  (set s NUM_SHARDS)
-  (while (> s 0)
-    (set s (- s 1))
-    (pthread_rwlock_unlock (arrow (idx (arrow SHARDS_T slots) s) rwlock))
-  )
-  (pthread_mutex_unlock META_MTX)
+  (raft_unlock_state)
   ; Like a failed WAL fsync: the disk can no longer be trusted
   (if (== ok 0) (fatal_exit "cannot write the Raft snapshot"))
   (pthread_mutex_lock RAFT_SYNC_MTX)
   (pthread_mutex_lock RAFT_MTX)
-  (rlog_rewrite index term)
+  (let base (raft_compaction_base index))
+  (if (> base (arrow SRV_RAFT snap_index)) (rlog_rewrite base (raft_entry_term SRV_RAFT base)))
   (pthread_mutex_unlock RAFT_MTX)
   (pthread_mutex_unlock RAFT_SYNC_MTX)
-  (printf "[strata-lats] raft: snapshot at index %lld (term %lld); log compacted\n" index term 0 0)
+  (printf "[strata-lats] raft: snapshot at index %lld (term %lld); log compacted through %lld\n" index term base 0)
   (fflush 0)
   (return 1)
 )
@@ -901,46 +1159,58 @@
   (pthread_mutex_unlock RAFT_MTX)
   (let own (load64 SRV_SNAP_INDEX))
   (if (<= applied own) (return 0))
-  (if (|| (>= (- applied own) (load64 SRV_RAFT_SNAP_EVERY)) (< own log_base))
+  (if (&& (|| (>= (- applied own) (load64 SRV_RAFT_SNAP_EVERY)) (< own log_base)) (! (raft_snapshot_pinned)))
     (return (raft_create_snapshot applied term))
   )
   (return 0)
 )
 
+; --- Receiving a snapshot ----------------------------------------------------
+
+(fn snapin_matches (snap_index snap_term)
+  (return (&& (== (load64 SRV_SNAPIN_INDEX) snap_index) (== (load64 SRV_SNAPIN_TERM) snap_term)))
+)
+
+; File 0 at offset 0 starts a new transfer. Caller holds RAFT_MTX.
+(fn snapin_start (snap_index snap_term)
+  (if (>= (load64 SRV_SNAPIN_FD) 0) (close (load64 SRV_SNAPIN_FD)))
+  (store64 SRV_SNAPIN_FD -1)
+  (store64 SRV_SNAPIN_INDEX snap_index)
+  (store64 SRV_SNAPIN_TERM snap_term)
+  (store64 SRV_SNAPIN_NEXT_FILE 0)
+  (store64 SRV_SNAPIN_NEXT_OFF 0)
+  (return 0)
+)
+
+; All files have arrived and data is the leader's manifest: verify and sync them on
+; another thread, as that can take longer than an RPC may. Caller holds RAFT_MTX.
+(fn snapin_begin_verify (data dlen)
+  (if (|| (!= (load64 SRV_SNAPIN_NEXT_FILE) SNAP_FILE_COUNT) (!= dlen SNAP_MANIFEST_BYTES)) (return 0))
+  (let off 0)
+  (while (< off SNAP_MANIFEST_BYTES)
+    (store64 (+ SRV_SNAPIN_MANIFEST off) (wire_read_i64 data off))
+    (set off (+ off 8))
+  )
+  (store64 SRV_SNAPIN_PHASE SNAPIN_VERIFYING)
+  (raft_start_thread (fn_addr snapin_finish_worker) 0)
+  (return 1)
+)
+
 ; Follower: stores one chunk of the leader's snapshot in <data>.snapin.*. Files are
-; sent in order, each in sequential chunks; file 0 at offset 0 starts a new transfer.
-; The DONE message (after the last file) makes the set durable, records it in the
-; install marker and schedules a restart that loads it. Caller holds RAFT_MTX.
-; Returns 1 if the chunk was accepted.
+; sent in order, each in sequential chunks, then DONE messages until the snapshot
+; is installed. Caller holds RAFT_MTX. Returns 1 if the message was accepted.
 (fn snapin_accept_chunk (snap_index snap_term file_no off flags data dlen)
   (let done (!= (& flags SNAP_FLAG_DONE) 0))
-  (if (&& (! done) (== file_no 0) (== off 0))
-    (do
-      (if (>= (load64 SRV_SNAPIN_FD) 0) (close (load64 SRV_SNAPIN_FD)))
-      (store64 SRV_SNAPIN_FD -1)
-      (store64 SRV_SNAPIN_INDEX snap_index)
-      (store64 SRV_SNAPIN_TERM snap_term)
-      (store64 SRV_SNAPIN_NEXT_FILE 0)
-      (store64 SRV_SNAPIN_NEXT_OFF 0)
-    )
+  ; While verifying, the staged files are frozen: only the leader's polls get through
+  (if (!= (load64 SRV_SNAPIN_PHASE) SNAPIN_RECEIVING)
+    (return (&& done (snapin_matches snap_index snap_term)))
   )
-  (if (|| (!= (load64 SRV_SNAPIN_INDEX) snap_index) (!= (load64 SRV_SNAPIN_TERM) snap_term)) (return 0))
-  (if done
-    (do
-      (if (!= (load64 SRV_SNAPIN_NEXT_FILE) SNAP_FILE_COUNT) (return 0))
-      (fsync_data_dir)
-      (let marker (array 512 u8))
-      (raft_file_path marker "snapin.meta")
-      (if (== (snap_meta_write marker snap_index snap_term) 0) (fatal_exit "cannot record the received Raft snapshot"))
-      ; From now on nothing may be acked: the restart replaces the log and state
-      (store64 SRV_RAFT_INSTALLING 1)
-      (store64 SRV_RAFT_RESTART_AT_US (+ (mono_us) 100000))
-      (printf "[strata-lats] raft: received snapshot at index %lld; restarting to load it\n" snap_index 0 0 0)
-      (fflush 0)
-      (return 1)
-    )
+  (if (&& (! done) (== file_no 0) (== off 0)) (snapin_start snap_index snap_term))
+  (if (! (snapin_matches snap_index snap_term)) (return 0))
+  (if done (return (snapin_begin_verify data dlen)))
+  (if (|| (>= file_no SNAP_FILE_COUNT) (!= file_no (load64 SRV_SNAPIN_NEXT_FILE)) (!= off (load64 SRV_SNAPIN_NEXT_OFF)))
+    (return 0)
   )
-  (if (|| (!= file_no (load64 SRV_SNAPIN_NEXT_FILE)) (!= off (load64 SRV_SNAPIN_NEXT_OFF))) (return 0))
   (if (< (load64 SRV_SNAPIN_FD) 0)
     (do
       (let path (array 512 u8))
@@ -954,7 +1224,6 @@
   (store64 SRV_SNAPIN_NEXT_OFF (+ off dlen))
   (if (!= (& flags SNAP_FLAG_FILE_END) 0)
     (do
-      (if (&& (!= (load64 SRV_SYNC_IO) 0) (!= (fdatasync (load64 SRV_SNAPIN_FD)) 0)) (fatal_exit "cannot sync a received snapshot file"))
       (close (load64 SRV_SNAPIN_FD))
       (store64 SRV_SNAPIN_FD -1)
       (store64 SRV_SNAPIN_NEXT_FILE (+ file_no 1))
@@ -964,6 +1233,44 @@
   (return 1)
 )
 
+; Verifies and syncs the received files, records them in the install marker and
+; schedules the restart that loads them.
+(fn snapin_finish_worker (arg)
+  (let info (array 624 u8))
+  (let snap_index (load64 SRV_SNAPIN_INDEX))
+  (store64 info snap_index)
+  (store64 (+ info 8) (load64 SRV_SNAPIN_TERM))
+  (memcpy (+ info 16) SRV_SNAPIN_MANIFEST SNAP_MANIFEST_BYTES)
+  (let ok (snap_files_match SNAP_STAGED (+ info 16) 1))
+  (if ok (raft_fsync_dir_or_die))
+  (pthread_mutex_lock RAFT_MTX)
+  ; Appends may have taken us past the snapshot meanwhile: installing it now would
+  ; roll the log back behind entries we acked
+  (if (|| (== ok 0) (<= snap_index (arrow SRV_RAFT commit_index)))
+    (do
+      (store64 SRV_SNAPIN_INDEX 0)
+      (store64 SRV_SNAPIN_PHASE SNAPIN_RECEIVING)
+      (pthread_mutex_unlock RAFT_MTX)
+      (return 0)
+    )
+  )
+  ; From now on nothing may be acked: the restart replaces the log and state
+  (store64 SRV_RAFT_INSTALLING 1)
+  (pthread_mutex_unlock RAFT_MTX)
+  (let marker (array 512 u8))
+  (raft_file_path marker "snapin.meta")
+  (if (== (snap_meta_write marker info) 0) (fatal_exit "cannot record the received Raft snapshot"))
+  (printf "[strata-lats] raft: received snapshot at index %lld; restarting to load it\n" snap_index 0 0 0)
+  (fflush 0)
+  (pthread_mutex_lock RAFT_MTX)
+  (store64 SRV_SNAPIN_PHASE SNAPIN_INSTALLED)
+  (store64 SRV_RAFT_RESTART_AT_US (+ (mono_us) RAFT_RESTART_DELAY_US))
+  (pthread_mutex_unlock RAFT_MTX)
+  (return 0)
+)
+
+; --- Installing a received snapshot ------------------------------------------
+
 ; Startup, before any state file is opened: if a received snapshot is marked for
 ; install, it becomes our own snapshot (<data>.snap.*) and is copied over the live
 ; state files. Every step can be redone, so a crash midway just repeats it. The log
@@ -971,32 +1278,39 @@
 (fn raft_install_staged_snapshot ()
   (let marker (array 512 u8))
   (raft_file_path marker "snapin.meta")
-  (let meta (array 16 u8))
-  (if (== (snap_meta_read marker meta) 0) (return 0))
-  (let index (load64 meta))
-  (let term (load64 (+ meta 8)))
+  (let info (array 624 u8))
+  (let state (snap_meta_read marker info))
+  (if (== state 0) (return 0))
+  (if (< state 0) (fatal_exit "corrupt .snapin.meta (or written by an older version)"))
+  (let index (load64 info))
+  (let term (load64 (+ info 8)))
+  (let manifest (+ info 16))
   (let staged (array 512 u8))
   (let own (array 512 u8))
   (let live (array 512 u8))
   (let f 0)
   (while (< f SNAP_FILE_COUNT)
     (snap_file_path staged SNAP_STAGED f)
-    (let probe (open staged 0 0))
-    (if (>= probe 0)
-      (do
-        (close probe)
-        (if (!= (rename staged (snap_file_path own SNAP_OWN f)) 0) (fatal_exit "cannot install the received Raft snapshot"))
-      )
+    (snap_file_path own SNAP_OWN f)
+    ; ENOENT: an earlier attempt already renamed it (verified below)
+    (if (&& (!= (rename staged own) 0) (!= (load32 (__errno_location)) ERRNO_ENOENT))
+      (fatal_exit "cannot install the received Raft snapshot")
     )
     (set f (+ f 1))
   )
-  (fsync_data_dir)
+  (raft_fsync_dir_or_die)
+  ; Nothing live is overwritten unless the whole set is what the leader wrote
+  (if (== (snap_files_match SNAP_OWN manifest 0) 0) (fatal_exit "the received Raft snapshot is damaged"))
   (let own_meta (array 512 u8))
   (raft_file_path own_meta "snap.meta")
-  (if (== (snap_meta_write own_meta index term) 0) (fatal_exit "cannot install the received Raft snapshot"))
+  (if (== (snap_meta_write own_meta info) 0) (fatal_exit "cannot install the received Raft snapshot"))
+  (let sum (array 16 u8))
   (set f 0)
   (while (< f SNAP_FILE_COUNT)
-    (if (== (copy_file_synced (snap_file_path own SNAP_OWN f) (snap_file_path live SNAP_LIVE f)) 0)
+    (let want (snap_manifest_entry manifest f))
+    (snap_file_path own SNAP_OWN f)
+    (snap_file_path live SNAP_LIVE f)
+    (if (|| (== (copy_file_synced own live sum) 0) (!= (load64 sum) (load64 want)) (!= (load64 (+ sum 8)) (load64 (+ want 8))))
       (fatal_exit "cannot install the received Raft snapshot")
     )
     (set f (+ f 1))
@@ -1004,13 +1318,11 @@
   ; No intent record of the replaced state may be replayed over the snapshot
   (let txl (array 512 u8))
   (let tfd (open (raft_file_path txl "txlog") O_RDWR_CREAT_TRUNC FILE_MODE))
-  (if (>= tfd 0)
-    (do
-      (if (!= (load64 SRV_SYNC_IO) 0) (fdatasync tfd))
-      (close tfd)
-    )
+  (if (|| (< tfd 0) (&& (!= (load64 SRV_SYNC_IO) 0) (!= (fdatasync tfd) 0)))
+    (fatal_exit "cannot clear .txlog for the received Raft snapshot")
   )
-  (fsync_data_dir)
+  (close tfd)
+  (raft_fsync_dir_or_die)
   (store64 SRV_INSTALLED_INDEX index)
   (store64 SRV_INSTALLED_TERM term)
   (printf "[strata-lats] raft: installed snapshot at index %lld (term %lld)\n" index term 0 0)
@@ -1033,21 +1345,24 @@
   (close fd)
   (let marker (array 512 u8))
   (unlink (raft_file_path marker "snapin.meta"))
-  (fsync_data_dir)
+  (raft_fsync_dir_or_die)
   (return index)
 )
 
 ; Loading a snapshot means restarting: the same binary and arguments, keeping the
-; pid. Every fd is closed first so the new image can bind the listening port again.
-; RAFT_MTX stays locked until exec, so no Raft handler (or write, which must append
-; to the log) can touch a closed fd meanwhile; the apply thread is already idle.
+; pid. Every fd is closed first so the new image can bind the listening port again,
+; except the data directory lock, which exec itself releases (see lock_data_dir).
+; The apply thread has acknowledged it is idle; the state locks keep a local
+; CHECKPOINT out, and RAFT_MTX stays locked until exec, so no Raft handler (or
+; write, which must append to the log) can touch a closed fd meanwhile.
 (fn raft_reexec ()
   (printf "[strata-lats] raft: restarting to load the received snapshot\n" 0 0 0 0)
   (fflush 0)
+  (raft_lock_state)
   (pthread_mutex_lock RAFT_MTX)
   (let fd 3)
   (while (< fd 4096)
-    (close fd)
+    (if (!= fd (load64 SRV_LOCK_FD)) (close fd))
     (set fd (+ fd 1))
   )
   (execv "/proc/self/exe" (load64 SRV_ARGV))
@@ -1064,6 +1379,8 @@
 ; SNAPSHOT  [term i64][leader u32][snap_index i64][snap_term i64][file u32]
 ;           [offset i64][flags u8][data]
 ;        -> [term i64][follower u32][ok u8][installed u8]
+; The DONE message's data is the manifest (big-endian); it is repeated, answered
+; ok and not yet installed, while the follower verifies the files.
 
 ; Caller holds RAFT_MTX.
 (fn raft_reset_election_deadline ()
@@ -1098,7 +1415,18 @@
   (return 25)
 )
 
-; 1 if count entries frame exactly the bytes after the APPEND header.
+; 1 if an entry is a leader's no-op, or holds a replicated request whose frame
+; length matches the entry's: applying anything else would read past the entry.
+(fn raft_entry_valid (data len)
+  (if (== len RAFT_ENTRY_HDR) (return 1))
+  (if (< len (+ RAFT_ENTRY_HDR WIRE_HDR_SIZE)) (return 0))
+  (let db_id (load64 data))
+  (let frame (+ data RAFT_ENTRY_HDR))
+  (return (&& (>= db_id 0) (< db_id MAX_DBS) (raft_op_replicated (load8 (+ frame 3)))
+              (== (wire_read_u32 frame 8) (- len RAFT_ENTRY_HDR WIRE_HDR_SIZE))))
+)
+
+; 1 if count well-formed entries frame the bytes after the APPEND header.
 (fn raft_append_entries_valid (payload plen count)
   (let pos RAFT_APPEND_HDR)
   (let k 0)
@@ -1106,6 +1434,7 @@
     (if (> (+ pos RAFT_APPEND_ENTRY_HDR) plen) (return 0))
     (let len (wire_read_u32 payload (+ pos 8)))
     (if (|| (> len RAFT_MAX_ENTRY) (> (+ pos RAFT_APPEND_ENTRY_HDR len) plen)) (return 0))
+    (if (== (raft_entry_valid (+ payload pos RAFT_APPEND_ENTRY_HDR) len) 0) (return 0))
     (set pos (+ pos RAFT_APPEND_ENTRY_HDR len))
     (set k (+ k 1))
   )
@@ -1133,7 +1462,6 @@
   (if ok
     (do
       (raft_reset_election_deadline)
-      (let appended 0)
       (let pos RAFT_APPEND_HDR)
       (let k 0)
       (while (< k count)
@@ -1148,18 +1476,14 @@
           )
         )
         (if (== action RAFT_ENTRY_CONFLICT) (rlog_truncate_from idx))
-        (if (!= action RAFT_ENTRY_SKIP)
-          (do
-            (rlog_append_follower eterm (+ payload pos RAFT_APPEND_ENTRY_HDR) len)
-            (set appended 1)
-          )
-        )
+        (if (!= action RAFT_ENTRY_SKIP) (rlog_append_follower eterm (+ payload pos RAFT_APPEND_ENTRY_HDR) len))
         (set verified idx)
         (set pos (+ pos RAFT_APPEND_ENTRY_HDR len))
         (set k (+ k 1))
       )
-      ; Ack only what is on disk
-      (if appended (rlog_sync_locked))
+      ; Ack only what is on disk. Even entries we already had may not be: we may
+      ; have appended them as leader and stepped down before syncing
+      (if ok (rlog_sync_locked))
       (if ok (raft_follower_commit SRV_RAFT leader_commit verified))
     )
   )
@@ -1191,20 +1515,28 @@
   (let old_vote (arrow SRV_RAFT voted_for))
   (let ok 0)
   (let installed 0)
-  ; prev_idx 0 always matches: this only checks the term and adopts the leader
-  (if (&& (== (load64 SRV_RAFT_INSTALLING) 0) (== (raft_follower_begin_append SRV_RAFT term leader 0 0) 1))
-    (do
-      (raft_reset_election_deadline)
-      (if (<= snap_index (arrow SRV_RAFT commit_index))
-        (do
-          ; We already hold everything the snapshot covers
-          (set ok 1)
-          (set installed 1)
-        )
-        (do
+  (if (== (load64 SRV_RAFT_INSTALLING) 0)
+    ; prev_idx 0 always matches: this only checks the term and adopts the leader
+    (if (== (raft_follower_begin_append SRV_RAFT term leader 0 0) 1)
+      (do
+        (if (<= snap_index (arrow SRV_RAFT commit_index))
+          (do
+            ; We already hold everything the snapshot covers
+            (rlog_sync_locked)
+            (set ok 1)
+            (set installed 1)
+          )
           (set ok (snapin_accept_chunk snap_index snap_term file_no off flags (+ payload SNAP_REQ_HDR) (- plen SNAP_REQ_HDR)))
-          (if (&& ok (!= (& flags SNAP_FLAG_DONE) 0)) (set installed 1))
         )
+        ; Afterwards: the time spent on the message is not time without a leader
+        (raft_reset_election_deadline)
+      )
+    )
+    ; About to restart to load a snapshot: tell its sender how far that got
+    (if (&& (== term (arrow SRV_RAFT current_term)) (snapin_matches snap_index snap_term))
+      (do
+        (set ok 1)
+        (set installed (== (load64 SRV_SNAPIN_PHASE) SNAPIN_INSTALLED))
       )
     )
   )
@@ -1299,6 +1631,7 @@
 ; commit with it (§5.4.2) and read-index has a current-term commit to wait for.
 (fn raft_on_become_leader ()
   (memset SRV_RAFT_ACK_SENT_US 0 40)
+  (memset SRV_SNAP_PIN_US 0 40)
   (store64 SRV_RAFT_LEADER_SINCE_US (mono_us))
   (let noop (array 16 u8))
   (store64 noop 0)
@@ -1355,114 +1688,210 @@
   (return 0)
 )
 
+; One transfer of our snapshot to a peer
+(struct SnapSend
+  (peer i64)
+  (fd i64)
+  (req ptr)
+  (resp ptr)
+  (term i64)
+  (index i64)
+  (snap_term i64)
+  (manifest (array SNAP_MANIFEST_BYTES u8))
+)
+
+(fn raft_set_snapshot_pin (p value)
+  (store64 (+ SRV_SNAP_PIN_US (* p 8)) value)
+  (return 0)
+)
+
+(fn raft_is_leader_of (term)
+  (pthread_mutex_lock RAFT_MTX)
+  (let still (&& (== (arrow SRV_RAFT role) RAFT_LEADER) (== (arrow SRV_RAFT current_term) term)))
+  (pthread_mutex_unlock RAFT_MTX)
+  (return still)
+)
+
+; Gives up on this attempt: a later one may as well send a newer snapshot.
+(fn peer_snapshot_abandon ((s SnapSend) backoff_us)
+  (raft_set_snapshot_pin (arrow s peer) 0)
+  (usleep backoff_us)
+  (return SNAP_SEND_STOP)
+)
+
+; Sends one OP_RAFT_SNAPSHOT message whose n data bytes are already in place after
+; its header. Returns a SNAP_SEND_* result.
+(fn peer_snapshot_rpc ((s SnapSend) file_no off flags n)
+  (if (|| (! (raft_is_leader_of (arrow s term))) (!= (load64 SRV_SHUTDOWN) 0)) (return SNAP_SEND_STOP))
+  (let pay (+ (arrow s req) WIRE_HDR_SIZE))
+  (wire_put_i64 pay 0 (arrow s term))
+  (wire_put_u32 pay 8 (arrow SRV_RAFT id))
+  (wire_put_i64 pay 12 (arrow s index))
+  (wire_put_i64 pay 20 (arrow s snap_term))
+  (wire_put_u32 pay 28 file_no)
+  (wire_put_i64 pay 32 off)
+  (store8 (+ pay 40) flags)
+  (let sent_us (mono_us))
+  (let resp (arrow s resp))
+  (if (!= (peer_rpc (arrow s fd) OP_RAFT_SNAPSHOT (arrow s req) (+ SNAP_REQ_HDR n) resp 64) OP_RAFT_SNAPSHOT_RESP)
+    (return SNAP_SEND_IO)
+  )
+  (let rterm (wire_read_i64 resp 12))
+  (if (> rterm (arrow s term))
+    (do
+      (pthread_mutex_lock RAFT_MTX)
+      (let old_term (arrow SRV_RAFT current_term))
+      (let old_vote (arrow SRV_RAFT voted_for))
+      (raft_step_down SRV_RAFT rterm)
+      (raft_sync_if_changed old_term old_vote)
+      (pthread_mutex_unlock RAFT_MTX)
+      (return SNAP_SEND_STOP)
+    )
+  )
+  ; Refused (e.g. the follower is busy with another snapshot): back off instead of
+  ; restarting the transfer in a tight loop
+  (if (== (load8 (+ resp 24)) 0) (return (peer_snapshot_abandon s RAFT_HEARTBEAT_US)))
+  ; An accepted message confirms our leadership like an append ack, so a long
+  ; transfer doesn't trip check-quorum (or stall read-index)
+  (raft_note_peer_ack (arrow s peer) (arrow s term) sent_us)
+  (raft_set_snapshot_pin (arrow s peer) (mono_us))
+  (if (!= (load8 (+ resp 25)) 0) (return SNAP_SEND_INSTALLED))
+  (return SNAP_SEND_OK)
+)
+
+; Reads exactly n bytes at off unless the file ends or fails first. Returns the count.
+(fn raft_pread_full (fd buf n off)
+  (let got 0)
+  (while (< got n)
+    (let r (pread fd (+ buf got) (- n got) (+ off got)))
+    (if (<= r 0) (break))
+    (set got (+ got r))
+  )
+  (return got)
+)
+
+; Sends one snapshot file in chunks, exactly as long as the manifest says.
+(fn peer_send_snapshot_file ((s SnapSend) file_no)
+  (let path (array 512 u8))
+  (snap_file_path path SNAP_OWN file_no)
+  ; A snapshot has all its files: failing to open one never means "send it empty"
+  (let sfd (open path 0 0))
+  (if (< sfd 0)
+    (do
+      (printf "[strata-lats] raft: cannot open %s; snapshot transfer aborted\n" path 0 0 0)
+      (fflush 0)
+      (return (peer_snapshot_abandon s RAFT_RECONNECT_US))
+    )
+  )
+  (let len (load64 (snap_manifest_entry (arrow s manifest) file_no)))
+  (let data (+ (arrow s req) WIRE_HDR_SIZE SNAP_REQ_HDR))
+  (let off 0)
+  (let result SNAP_SEND_OK)
+  (while (== result SNAP_SEND_OK)
+    (let want (- len off))
+    (if (> want SNAP_CHUNK) (set want SNAP_CHUNK))
+    (pthread_mutex_lock SNAP_MTX)
+    (let same (== (load64 SRV_SNAP_INDEX) (arrow s index)))
+    (let got 0)
+    (if same (set got (raft_pread_full sfd data want off)))
+    (pthread_mutex_unlock SNAP_MTX)
+    (if (|| (! same) (!= got want))
+      (do
+        (if same
+          (do
+            (printf "[strata-lats] raft: cannot read %s; snapshot transfer aborted\n" path 0 0 0)
+            (fflush 0)
+          )
+        )
+        (set result (peer_snapshot_abandon s RAFT_RECONNECT_US))
+        (break)
+      )
+    )
+    (let flags 0)
+    (if (== (+ off want) len) (set flags SNAP_FLAG_FILE_END))
+    (set result (peer_snapshot_rpc s file_no off flags want))
+    (set off (+ off want))
+    (if (!= flags 0) (break))
+  )
+  (close sfd)
+  (return result)
+)
+
+; Sends DONE with the manifest until the follower has verified and installed the
+; files; the repeats double as heartbeats while it does.
+(fn peer_send_snapshot_done ((s SnapSend))
+  (let data (+ (arrow s req) WIRE_HDR_SIZE SNAP_REQ_HDR))
+  (let off 0)
+  (while (< off SNAP_MANIFEST_BYTES)
+    (wire_put_i64 data off (load64 (+ (arrow s manifest) off)))
+    (set off (+ off 8))
+  )
+  (let result SNAP_SEND_OK)
+  (while (== result SNAP_SEND_OK)
+    (set result (peer_snapshot_rpc s SNAP_FILE_COUNT 0 SNAP_FLAG_DONE SNAP_MANIFEST_BYTES))
+    (if (== result SNAP_SEND_OK) (usleep RAFT_HEARTBEAT_US))
+  )
+  (return result)
+)
+
 ; Leader: streams our snapshot to peer p (whose next entries were compacted). Returns
 ; 0 when done or to retry later, -1 on I/O error.
 (fn peer_send_snapshot (p fd req resp)
+  (let s (struct SnapSend))
+  (set (arrow s peer) p)
+  (set (arrow s fd) fd)
+  (set (arrow s req) req)
+  (set (arrow s resp) resp)
+  (pthread_mutex_lock RAFT_MTX)
+  (let leader (== (arrow SRV_RAFT role) RAFT_LEADER))
+  (set (arrow s term) (arrow SRV_RAFT current_term))
+  (pthread_mutex_unlock RAFT_MTX)
+  (if (! leader) (return 0))
+  ; Pinned in the same critical section as reading which snapshot we send
   (pthread_mutex_lock SNAP_MTX)
-  (let snap_index (load64 SRV_SNAP_INDEX))
-  (let snap_term (load64 SRV_SNAP_TERM))
+  (set (arrow s index) (load64 SRV_SNAP_INDEX))
+  (set (arrow s snap_term) (load64 SRV_SNAP_TERM))
+  (memcpy (arrow s manifest) SRV_SNAP_MANIFEST SNAP_MANIFEST_BYTES)
+  (if (!= (arrow s index) 0) (raft_set_snapshot_pin p (mono_us)))
   (pthread_mutex_unlock SNAP_MTX)
   ; The snapshot for the compacted log is still being written (or was lost)
-  (if (== snap_index 0)
+  (if (== (arrow s index) 0)
     (do
       (usleep 10000)
       (return 0)
     )
   )
-  (pthread_mutex_lock RAFT_MTX)
-  (let term (arrow SRV_RAFT current_term))
-  (let my_id (arrow SRV_RAFT id))
-  (let leader (== (arrow SRV_RAFT role) RAFT_LEADER))
-  (pthread_mutex_unlock RAFT_MTX)
-  (if (! leader) (return 0))
-  (let pay (+ req WIRE_HDR_SIZE))
-  (let path (array 512 u8))
-  (let installed 0)
+  (let result SNAP_SEND_OK)
   (let f 0)
-  (while (<= f SNAP_FILE_COUNT)
-    (let sfd -1)
-    (if (< f SNAP_FILE_COUNT) (set sfd (open (snap_file_path path SNAP_OWN f) 0 0)))
-    (let off 0)
-    (let file_done 0)
-    (while (== file_done 0)
-      (let n 0)
-      (let flags SNAP_FLAG_DONE)
-      (if (< f SNAP_FILE_COUNT)
-        (do
-          (pthread_mutex_lock SNAP_MTX)
-          (let same (== (load64 SRV_SNAP_INDEX) snap_index))
-          (if (&& same (>= sfd 0)) (set n (pread sfd (+ pay SNAP_REQ_HDR) SNAP_CHUNK off)))
-          (pthread_mutex_unlock SNAP_MTX)
-          ; A newer snapshot replaced the files: start over with it next round
-          (if (|| (! same) (< n 0))
-            (do
-              (if (>= sfd 0) (close sfd))
-              (return 0)
-            )
-          )
-          (set flags 0)
-          (if (< n SNAP_CHUNK) (set flags SNAP_FLAG_FILE_END))
-        )
-      )
-      (wire_put_i64 pay 0 term)
-      (wire_put_u32 pay 8 my_id)
-      (wire_put_i64 pay 12 snap_index)
-      (wire_put_i64 pay 20 snap_term)
-      (wire_put_u32 pay 28 f)
-      (wire_put_i64 pay 32 off)
-      (store8 (+ pay 40) flags)
-      (let sent_us (mono_us))
-      (if (!= (peer_rpc fd OP_RAFT_SNAPSHOT req (+ SNAP_REQ_HDR n) resp 64) OP_RAFT_SNAPSHOT_RESP)
-        (do
-          (if (>= sfd 0) (close sfd))
-          (return -1)
-        )
-      )
-      (let rterm (wire_read_i64 resp 12))
-      (let ok (load8 (+ resp 24)))
-      (set installed (load8 (+ resp 25)))
-      (if (> rterm term)
-        (do
-          (pthread_mutex_lock RAFT_MTX)
-          (let old_term (arrow SRV_RAFT current_term))
-          (let old_vote (arrow SRV_RAFT voted_for))
-          (raft_step_down SRV_RAFT rterm)
-          (raft_sync_if_changed old_term old_vote)
-          (pthread_mutex_unlock RAFT_MTX)
-          (set ok 0)
-        )
-      )
-      ; An accepted chunk confirms our leadership like an append ack, so a long
-      ; transfer doesn't trip check-quorum (or stall read-index)
-      (if (!= ok 0) (raft_note_peer_ack p term sent_us))
-      (if (|| (== ok 0) installed)
-        (do
-          (if (>= sfd 0) (close sfd))
-          (if (== ok 0)
-            (do
-              ; Refused (e.g. the follower is restarting to load a snapshot): back
-              ; off instead of restarting the transfer in a tight loop
-              (usleep RAFT_HEARTBEAT_US)
-              (return 0)
-            )
-          )
-          (set f SNAP_FILE_COUNT)
-          (break)
-        )
-      )
-      (set off (+ off n))
-      (if (!= flags 0) (set file_done 1))
-    )
-    (if (&& (>= sfd 0) (! installed)) (close sfd))
+  (while (&& (== result SNAP_SEND_OK) (< f SNAP_FILE_COUNT))
+    (set result (peer_send_snapshot_file s f))
     (set f (+ f 1))
   )
-  (if installed
+  (if (== result SNAP_SEND_OK) (set result (peer_send_snapshot_done s)))
+  (if (== result SNAP_SEND_INSTALLED)
     (do
       (pthread_mutex_lock RAFT_MTX)
-      (raft_leader_ack SRV_RAFT term p snap_index)
+      (raft_leader_ack SRV_RAFT (arrow s term) p (arrow s index))
       (pthread_mutex_unlock RAFT_MTX)
-      (printf "[strata-lats] raft: node %lld has our snapshot at index %lld\n" p snap_index 0 0)
+      (printf "[strata-lats] raft: node %lld has our snapshot at index %lld\n" p (arrow s index) 0 0)
       (fflush 0)
+      ; If it is about to restart it refuses appends, which would bring us straight
+      ; back here: don't spin until it has
+      (usleep RAFT_HEARTBEAT_US)
+    )
+  )
+  (if (== result SNAP_SEND_IO) (return -1))
+  (return 0)
+)
+
+; A follower sent a snapshot keeps compaction held back until it has replicated up
+; to the commit index, so the next snapshot doesn't leave it behind again. Caller
+; holds RAFT_MTX.
+(fn raft_track_catch_up (p match_idx sent_commit)
+  (if (!= (load64 (+ SRV_SNAP_PIN_US (* p 8))) 0)
+    (if (>= match_idx sent_commit)
+      (raft_set_snapshot_pin p 0)
+      (raft_set_snapshot_pin p (mono_us))
     )
   )
   (return 0)
@@ -1507,7 +1936,8 @@
   (wire_put_u32 pay 8 (arrow SRV_RAFT id))
   (wire_put_i64 pay 12 prev)
   (wire_put_i64 pay 20 (raft_entry_term SRV_RAFT prev))
-  (wire_put_i64 pay 28 (arrow SRV_RAFT commit_index))
+  (let sent_commit (arrow SRV_RAFT commit_index))
+  (wire_put_i64 pay 28 sent_commit)
   (wire_put_u32 pay 36 count)
   (pthread_mutex_unlock RAFT_MTX)
   (let sent_us (mono_us))
@@ -1522,7 +1952,12 @@
   (if (!= success 0)
     (do
       (raft_leader_ack SRV_RAFT rterm p match_idx)
-      (if (== rterm term) (raft_record_peer_ack p term sent_us))
+      (if (== rterm term)
+        (do
+          (raft_record_peer_ack p term sent_us)
+          (raft_track_catch_up p match_idx sent_commit)
+        )
+      )
     )
     (raft_leader_handle_reject SRV_RAFT rterm p follower_last)
   )
@@ -1610,7 +2045,7 @@
     (usleep 10000)
     (let now (mono_us))
     (let restart_at (load64 SRV_RAFT_RESTART_AT_US))
-    (if (&& (> restart_at 0) (>= now restart_at)) (raft_reexec))
+    (if (&& (> restart_at 0) (>= now restart_at) (!= (load64 SRV_RAFT_APPLY_IDLE) 0)) (raft_reexec))
     (pthread_mutex_lock RAFT_MTX)
     (if (!= (arrow SRV_RAFT role) RAFT_LEADER)
       (if (&& (>= now (load64 SRV_RAFT_DEADLINE_US)) (== (load64 SRV_RAFT_INSTALLING) 0))
@@ -1625,14 +2060,18 @@
           (if (== won 1) (raft_on_become_leader))
         )
       )
-      (if (&& (> (arrow SRV_RAFT cluster_size) 1)
-              (> (- now (load64 SRV_RAFT_LEADER_SINCE_US)) (+ RAFT_ELECTION_MIN_US RAFT_ELECTION_SPREAD_US))
-              (< (raft_recent_quorum_count (- now RAFT_ELECTION_MIN_US)) (raft_quorum SRV_RAFT)))
-        (do
-          (printf "[strata-lats] raft: node %lld lost contact with a quorum; stepping down\n" (arrow SRV_RAFT id) 0 0 0)
-          (fflush 0)
-          (raft_abdicate SRV_RAFT)
-          (raft_reset_election_deadline)
+      (do
+        ; Kept in the future while we lead, so that however we step down, we wait
+        ; a full election timeout before campaigning instead of doing so at once
+        (raft_reset_election_deadline)
+        (if (&& (> (arrow SRV_RAFT cluster_size) 1)
+                (> (- now (load64 SRV_RAFT_LEADER_SINCE_US)) (+ RAFT_ELECTION_MIN_US RAFT_ELECTION_SPREAD_US))
+                (< (raft_recent_quorum_count (- now RAFT_ELECTION_MIN_US)) (raft_quorum SRV_RAFT)))
+          (do
+            (printf "[strata-lats] raft: node %lld lost contact with a quorum; stepping down\n" (arrow SRV_RAFT id) 0 0 0)
+            (fflush 0)
+            (raft_abdicate SRV_RAFT)
+          )
         )
       )
     )
@@ -1688,7 +2127,15 @@
 ; connection using the entry's database. Returns the reply length.
 (fn raft_apply_entry (index data dlen rep)
   ; The leader's no-op
-  (if (<= dlen RAFT_ENTRY_HDR) (return 0))
+  (if (== dlen RAFT_ENTRY_HDR) (return 0))
+  ; Every node skips the same malformed entry, so they stay identical
+  (if (== (raft_entry_valid data dlen) 0)
+    (do
+      (printf "[strata-lats] raft: skipping malformed log entry %lld\n" index 0 0 0)
+      (fflush 0)
+      (return (wire_build_err rep 0 400))
+    )
+  )
   (let db_id (load64 data))
   (let frame (+ data RAFT_ENTRY_HDR))
   (let op (load8 (+ frame 3)))
@@ -1701,9 +2148,26 @@
   (store64 authed RBAC_ADMIN)
   (store64 conn_db db_id)
   (if (== op OP_RESERVE_IDS) (raft_guard_reserve_ids index db_id (+ frame WIRE_HDR_SIZE) plen))
+  (let payload (+ frame WIRE_HDR_SIZE))
+  (let redo 0)
+  (if (|| (== op OP_MUTATE) (== op OP_TX_BATCH))
+    (do
+      (let redo_len (array 8 u8))
+      (set redo (raft_redo_load index redo_len))
+      (if (!= redo 0)
+        (do
+          (set payload redo)
+          (set plen (load64 redo_len))
+        )
+      )
+    )
+  )
+  (store64 SRV_APPLY_INDEX index)
   (store64 SRV_APPLY_TIME_MS (load64 (+ data 8)))
-  (let rlen (execute_op op req_id (+ frame WIRE_HDR_SIZE) plen rep nonce authed conn_db))
+  (let rlen (execute_op op req_id payload plen rep nonce authed conn_db))
   (store64 SRV_APPLY_TIME_MS 0)
+  (store64 SRV_APPLY_INDEX 0)
+  (if (!= redo 0) (free redo))
   (return rlen)
 )
 
@@ -1712,6 +2176,14 @@
   (let scratch (calloc 1 TX_BUF_CAP))
   (if (|| (== entry 0) (== scratch 0)) (fatal_exit "out of memory starting the Raft apply thread"))
   (while (== 1 1)
+    ; A received snapshot is about to replace the state: stop here and say so
+    (if (&& (!= (load64 SRV_RAFT_INSTALLING) 0) (== (load64 SRV_SHUTDOWN) 0))
+      (do
+        (store64 SRV_RAFT_APPLY_IDLE 1)
+        (usleep 1000)
+        (continue)
+      )
+    )
     (raft_maybe_snapshot)
     ; Counted in-flight like a request, so shutdown waits for a running entry
     (atomic_add64 SRV_INFLIGHT 1)
@@ -1723,7 +2195,10 @@
     )
     (pthread_mutex_lock RAFT_MTX)
     (let next (+ (arrow SRV_RAFT last_applied) 1))
-    (if (|| (> next (arrow SRV_RAFT commit_index)) (!= (load64 SRV_RAFT_INSTALLING) 0))
+    ; A quorum without us can commit an entry before our own copy is durable, and
+    ; applied state must never be ahead of the log a restart would find
+    (if (|| (> next (arrow SRV_RAFT commit_index)) (> next (load64 SRV_RLOG_SYNCED))
+            (!= (load64 SRV_RAFT_INSTALLING) 0))
       (do
         (pthread_mutex_unlock RAFT_MTX)
         (atomic_add64 SRV_INFLIGHT -1)
@@ -1739,6 +2214,8 @@
     (if (>= slot 0) (set rep (load64 (+ (raft_pending_slot slot) 16))))
     (let rlen (raft_apply_entry next entry dlen rep))
     (raft_apply_state_write next 0 0 0)
+    ; Followers see no client requests, which is what triggers compaction elsewhere
+    (meta_maybe_compact)
     (pthread_mutex_lock RAFT_MTX)
     (set (arrow SRV_RAFT last_applied) next)
     (if (>= slot 0)
@@ -1932,6 +2409,98 @@
   (return -1)
 )
 
+; --- Peer connections accepted by an io_uring ring ----------------------------
+; A ring thread waits for its clients' writes and read barriers, for up to the
+; client timeout, which would hold up the heartbeats, appends and votes of a peer
+; connection on the same ring. So that connection moves to a thread of its own.
+
+(struct RaftPeerConn
+  (fd i64)
+  (have i64)
+  (rx ptr)
+  (nonce (array 16 u8))
+  (authed (array 8 u8))
+  (db_id (array 8 u8))
+)
+
+; 1 if a ring should hand the connection that sent this request to its own thread.
+(fn raft_is_peer_request (op authed)
+  (if (== (load64 SRV_RAFT_ON) 0) (return 0))
+  (if (&& (!= (load64 SRV_AUTH_SECRET) 0) (!= (load64 authed) RBAC_ADMIN)) (return 0))
+  (return (|| (== op OP_RAFT_VOTE) (== op OP_RAFT_APPEND) (== op OP_RAFT_SNAPSHOT)))
+)
+
+; Serves the connection's requests in order, starting with the bytes already read.
+(fn raft_peer_conn_worker (arg)
+  (let pc (struct RaftPeerConn) arg)
+  (let fd (arrow pc fd))
+  (let rx (arrow pc rx))
+  (let have (arrow pc have))
+  (let tx (calloc 1 TX_BUF_CAP))
+  (while (&& (!= tx 0) (== (load64 SRV_SHUTDOWN) 0))
+    (if (>= have WIRE_HDR_SIZE)
+      (do
+        (let plen (wire_read_u32 rx 8))
+        (if (|| (!= (wire_read_u16 rx 0) WIRE_MAGIC) (!= (load8 (+ rx 2)) WIRE_VERSION) (> plen MAX_FRAME_LEN))
+          (break)
+        )
+        (let frame_len (+ WIRE_HDR_SIZE plen))
+        (if (>= have frame_len)
+          (do
+            (let rlen (handle_wire (load8 (+ rx 3)) (wire_read_u32 rx 4) (+ rx WIRE_HDR_SIZE) plen tx
+                                   (arrow pc nonce) (arrow pc authed) (arrow pc db_id)))
+            (if (== (send_exact fd tx rlen) 0) (break))
+            (set have (- have frame_len))
+            (if (> have 0) (memmove rx (+ rx frame_len) have))
+            (continue)
+          )
+        )
+      )
+    )
+    (let r (recv fd (+ rx have) (- RX_BUF_CAP have) 0))
+    (if (<= r 0) (break))
+    (set have (+ have r))
+  )
+  (close fd)
+  ; The ring counted this connection when it accepted it
+  (conn_release)
+  (free tx)
+  (free rx)
+  (free pc)
+  (return 0)
+)
+
+; Takes over a ring's connection (the have bytes at buffered not yet handled).
+; Returns 1 if a thread now owns fd; otherwise the caller still does.
+(fn raft_adopt_peer_conn (fd buffered have nonce authed db_id)
+  (let pc (struct RaftPeerConn) (calloc 1 (sizeof RaftPeerConn)))
+  (let rx (calloc 1 RX_BUF_CAP))
+  (if (|| (== pc 0) (== rx 0))
+    (do
+      (free pc)
+      (free rx)
+      (return 0)
+    )
+  )
+  (memcpy rx buffered have)
+  (set (arrow pc fd) fd)
+  (set (arrow pc have) have)
+  (set (arrow pc rx) rx)
+  (memcpy (arrow pc nonce) nonce 16)
+  (store64 (arrow pc authed) (load64 authed))
+  (store64 (arrow pc db_id) (load64 db_id))
+  (let tid (array 8 u8))
+  (if (!= (pthread_create tid 0 (fn_addr raft_peer_conn_worker) pc) 0)
+    (do
+      (free rx)
+      (free pc)
+      (return 0)
+    )
+  )
+  (pthread_detach (load64 tid))
+  (return 1)
+)
+
 ; --- Status (STATS, /healthz) --------------------------------------------------
 
 ; Role code in STATS: 0 standalone, 1 follower, 2 candidate, 3 leader
@@ -1985,6 +2554,64 @@
   (return 0)
 )
 
+; 1 if anything was ever written to the recovered state.
+(fn raft_state_has_data ()
+  (if (|| (> (total_post_count) 0) (> (load64 SRV_EPOCH) 0)) (return 1))
+  (if (|| (> (arrow SRV_DBS next_id) 1) (!= (arrow SRV_CAT next_rel_id) 3)) (return 1))
+  (let i 0)
+  (while (< i MAX_CATALOG_RELS)
+    (if (!= (arrow (idx (arrow SRV_CAT rels) i) used) 0) (return 1))
+    (set i (+ i 1))
+  )
+  (set i 0)
+  (while (< i (* MAX_DBS CATALOG_SEQS_PER_DB))
+    (if (!= (load64 (+ SRV_DB_SEQS (* i 8))) 0) (return 1))
+    (set i (+ i 1))
+  )
+  (return 0)
+)
+
+; Data written standalone is in no log entry and (until the first snapshot) in no
+; snapshot, so followers would never receive it: refuse to turn such a directory
+; into a cluster member. A directory that was ever a member has <data>.raft.
+(fn raft_refuse_standalone_data ()
+  (let path (array 512 u8))
+  (let fd (raft_open_existing (raft_file_path path "raft")))
+  (if (== fd SNAP_OPEN_FAILED) (fatal_exit "cannot open .raft"))
+  (if (>= fd 0)
+    (do
+      (close fd)
+      (return 0)
+    )
+  )
+  (if (raft_state_has_data)
+    (fatal_exit "the data directory holds standalone data, which followers would never receive; start the cluster on empty data directories and load the data into it as new writes")
+  )
+  (return 0)
+)
+
+; The snapshot we can send, if its meta file is intact. Without one, the next
+; raft_maybe_snapshot writes a new one if the log needs it.
+(fn raft_load_own_snapshot ()
+  (let path (array 512 u8))
+  (let info (array 624 u8))
+  (let state (snap_meta_read (raft_file_path path "snap.meta") info))
+  (if (< state 0)
+    (do
+      (printf "[strata-lats] raft: ignoring an unreadable .snap.meta (damaged or from an older version)\n" 0 0 0 0)
+      (fflush 0)
+    )
+  )
+  (if (== state 1)
+    (do
+      (store64 SRV_SNAP_INDEX (load64 info))
+      (store64 SRV_SNAP_TERM (load64 (+ info 8)))
+      (memcpy SRV_SNAP_MANIFEST (+ info 16) SNAP_MANIFEST_BYTES)
+    )
+  )
+  (return 0)
+)
+
 ; Called once the state files are recovered: loads the Raft state and starts the
 ; Raft threads.
 (fn raft_cluster_start (data_path)
@@ -1998,18 +2625,13 @@
   (if (!= (raft_init SRV_RAFT (load64 SRV_RAFT_ID_ARG) (load64 SRV_RAFT_PEER_COUNT) terms RAFT_INITIAL_LOG_CAP) 0)
     (fatal_exit "invalid Raft node id / cluster size")
   )
+  (raft_refuse_standalone_data)
   (raft_load_hard_state data_path)
   (rlog_recover)
   (raft_finish_install)
-  (let meta (array 16 u8))
-  (let meta_path (array 512 u8))
-  (if (== (snap_meta_read (raft_file_path meta_path "snap.meta") meta) 1)
-    (do
-      (store64 SRV_SNAP_INDEX (load64 meta))
-      (store64 SRV_SNAP_TERM (load64 (+ meta 8)))
-    )
-  )
+  (raft_load_own_snapshot)
   (let applied (raft_apply_state_load))
+  (raft_redo_open)
   (if (< applied (arrow SRV_RAFT snap_index)) (set applied (arrow SRV_RAFT snap_index)))
   ; Applied entries were committed and fsynced before they were applied
   (if (> applied (arrow SRV_RAFT last_index)) (fatal_exit ".raftapply is ahead of .raftlog (log lost?)"))

@@ -117,6 +117,15 @@ def mutate_pay(key, k1=0, k2=0, blob=b"", kind=1):
             + struct.pack(">H", len(blob)) + blob)
 
 
+PATCH_SET, PATCH_ADD = 0, 1
+
+
+def patch_pay(key, cols, blob=b""):
+    """MUTATE kind 2. cols: (column, op, value) entries."""
+    return (struct.pack(">BIqH", 2, 0, key, len(cols)) + b"".join(struct.pack(">HBq", *c) for c in cols)
+            + struct.pack(">H", len(blob)) + blob)
+
+
 def batch_pay(frames):
     return struct.pack(">H", len(frames)) + b"".join(struct.pack(">H", len(f)) + f for f in frames)
 
@@ -321,6 +330,18 @@ def match(v, op, val):
     return {0: True, 1: v == val, 2: v != val, 3: v > val, 4: v >= val, 5: v < val, 6: v <= val}.get(op, True)
 
 
+def merge_patch(row, cols):
+    """(k1, k2) of row after the PATCH entries, or None if an ADD overflows."""
+    values = {1: row[0], 2: row[1]}
+    for col, op, val in cols:
+        if op == PATCH_ADD:
+            val += values[col]
+            if not I64_MIN <= val <= I64_MAX:
+                return None
+        values[col] = val
+    return values[1], values[2]
+
+
 def column(key, row, col):
     return row[0] if col == 1 else row[1] if col == 2 else key
 
@@ -358,6 +379,7 @@ class Seq:
         self.txs = []
         self.commit_seq = 0
         self.key_commit = {}
+        self.changes = Counter()  # (db, key) -> times the row's presence or values changed
         self.subs = {}     # db -> Subscriber
         self.step = 0
         self.stats = Counter()
@@ -404,7 +426,7 @@ class Seq:
     def reap(self, db, key):
         row = self.rows[db].get(key)
         if row is not None and row.expired:
-            del self.rows[db][key]
+            self.apply_delete(db, key)
 
     def violates(self, db, key, k1, k2):
         return any(d == db and not match(column(key, (k1, k2), col), op, val) for d, col, op, val in self.cons)
@@ -420,10 +442,13 @@ class Seq:
     def apply_upsert(self, db, key, k1, k2, blob=b""):
         self.reap(db, key)  # an expired row is absent: nothing of it survives
         old = self.rows[db].get(key)
+        if old is None or (old.k1, old.k2) != (k1, k2):
+            self.changes[db, key] += 1
         self.rows[db][key] = Row(k1, k2, blob or (old.blob if old else b""))
 
     def apply_delete(self, db, key):
-        self.rows[db].pop(key, None)
+        if self.rows[db].pop(key, None) is not None:
+            self.changes[db, key] += 1
 
     def check_get(self, cl, key):
         got = get(cl.c, key)
@@ -441,32 +466,70 @@ class Seq:
         self.check_get(cl, key)
 
     def mutate_args(self, db):
+        """(kind, key, k1, k2, blob, cols): cols is only used by PATCH (kind 2)."""
         key = self.rng.choice(BAD_KEYS) if self.rng.random() < 0.04 else self.key()
         kind = 3 if self.rng.random() < 0.2 else self.rng.choice([1, 1, 1, 2])
         if kind == 3:
-            return kind, key, 0, 0, b"", 400 if key in BAD_KEYS else None
+            return kind, key, 0, 0, b"", ()
         k1 = self.rng.choice([-1, I64_MIN]) if self.rng.random() < 0.04 else self.k1()
         k2 = self.k2()
-        return kind, key, k1, k2, self.blob(), self.check_row(db, key, k1, k2)
+        cols = ()
+        if kind == 2:
+            cols = tuple((col, self.rng.choice([PATCH_SET, PATCH_ADD]),
+                          self.rng.choice([k1 if col == 1 else k2, -1, 0, 1]))
+                         for col in (self.rng.choice([1, 2]) for _ in range(self.rng.randrange(0, 4))))
+        return kind, key, k1, k2, self.blob(), cols
 
-    def apply_mutation(self, db, kind, key, k1, k2, blob):
+    @staticmethod
+    def mutation_pay(m):
+        kind, key, k1, k2, blob, cols = m
+        return patch_pay(key, cols, blob) if kind == 2 else mutate_pay(key, k1, k2, blob, kind)
+
+    def static_error(self, db, m):
+        """Error found by looking at the request alone (a PATCH's values need the row)."""
+        kind, key, k1, k2, _, _ = m
+        if kind == 1:
+            return self.check_row(db, key, k1, k2)
+        return 400 if key in BAD_KEYS else None
+
+    def resolve(self, db, m, row):
+        """(error, resulting (k1, k2) or None) of applying m to row ((k1, k2) or None)."""
+        kind, key, k1, k2, _, cols = m
+        if kind == 1:
+            return None, (k1, k2)
+        if kind == 3:
+            return None, None
+        if row is None:
+            return 404, None
+        merged = merge_patch(row, cols)
+        if merged is None or merged[0] < 0 or self.violates(db, key, *merged):
+            return 409, None
+        return None, merged
+
+    def stored(self, db, key):
+        row = self.live(db, key)
+        return None if row is None else (row.k1, row.k2)
+
+    def apply_mutation(self, db, kind, key, values, blob):
         if kind == 3:
             self.apply_delete(db, key)
         else:
-            self.apply_upsert(db, key, k1, k2, blob)
+            self.apply_upsert(db, key, *values, blob)
 
     def op_mutate(self, cl):
-        kind, key, k1, k2, blob, err = self.mutate_args(cl.db)
-        self.log(f"MUTATE db={cl.db} kind={kind} key={key} k1={k1} k2={k2} blob={len(blob)} -> {err}")
-        got = code(cl.c.rpc(OP_MUTATE, mutate_pay(key, k1, k2, blob, kind)))
-        if err == 400 and got == 409:
-            # KNOWN: the README promises 400 for an out-of-domain key; a single MUTATE
-            # answers 409, which review_regression_test.py asserts. Contract to be decided.
-            self.stats["KNOWN_FAIL_mutate_bad_key_409"] += 1
-            return
-        assert got == err, f"MUTATE key={key} k1={k1}: got {got} want {err}"
+        m = self.mutate_args(cl.db)
+        kind, key, _, _, blob, cols = m
+        err, values = self.static_error(cl.db, m), None
         if err is None:
-            self.apply_mutation(cl.db, kind, key, k1, k2, blob)
+            if kind != 3:
+                self.reap(cl.db, key)  # an expired row is deleted even if the write then fails
+            err, values = self.resolve(cl.db, m, self.stored(cl.db, key))
+        self.log(f"MUTATE db={cl.db} kind={kind} key={key} cols={cols} values={values} blob={len(blob)} -> {err}")
+        got = code(cl.c.rpc(OP_MUTATE, self.mutation_pay(m)))
+        assert got == err, f"MUTATE kind={kind} key={key} {m[2:4]} cols={cols}: got {got} want {err}"
+        if err is None:
+            self.apply_mutation(cl.db, kind, key, values, blob)
+            self.stats["patch_ok"] += kind == 2
 
     def op_put_batch(self, cl):
         rows = []
@@ -486,23 +549,37 @@ class Seq:
 
     def op_tx_batch(self, cl):
         muts = [self.mutate_args(cl.db) for _ in range(self.rng.randrange(1, 6))]
-        # A sub-frame has a u16 length (39 bytes + blob), and the frame is capped at 128 KiB
+        # A sub-frame has a u16 length (at most 70 bytes + blob, also once a PATCH is
+        # re-encoded), and the frame is capped at 128 KiB
         room = 125_000
         for i, m in enumerate(muts):
-            blob = m[4][:min(65535 - 39, max(room, 0))]
+            blob = m[4][:min(65535 - 70, max(room, 0))]
             room -= len(blob)
             muts[i] = (*m[:4], blob, m[5])
-        err = next((m[5] for m in muts if m[5] is not None), None)
-        self.log(f"TX_BATCH db={cl.db} {[(m[0], m[1], len(m[4])) for m in muts]} -> {err}")
-        pay = batch_pay([mutate_pay(m[1], m[2], m[3], m[4], m[0]) for m in muts])
-        got = code(cl.c.rpc(OP_TX_BATCH, pay))
+        err = next(filter(None, (self.static_error(cl.db, m) for m in muts)), None)
+        planned = []
+        if err is None:
+            # Expired rows are reaped before any PATCH is resolved or frame applied
+            for m in muts:
+                if m[0] != 3:
+                    self.reap(cl.db, m[1])
+            batch_rows = {}
+            for m in muts:
+                key = m[1]
+                row = batch_rows[key] if key in batch_rows else self.stored(cl.db, key)
+                # Only a PATCH depends on the row
+                err, batch_rows[key] = self.resolve(cl.db, m, row)
+                if err is not None:
+                    break
+                planned.append((m[0], key, batch_rows[key], m[4]))
+        self.log(f"TX_BATCH db={cl.db} {[(m[0], m[1], m[5], len(m[4])) for m in muts]} -> {err}")
+        got = code(cl.c.rpc(OP_TX_BATCH, batch_pay([self.mutation_pay(m) for m in muts])))
         assert got == err, f"TX_BATCH: got {got} want {err}"
         if err is None:
-            # Expired rows are reaped before the batch applies any of its frames
             for m in muts:
                 self.reap(cl.db, m[1])
-            for m in muts:
-                self.apply_mutation(cl.db, *m[:5])
+            for p in planned:
+                self.apply_mutation(cl.db, *p)
 
     def op_set_ttl(self, cl):
         key = self.rng.choice(BAD_KEYS) if self.rng.random() < 0.05 else self.key()
@@ -733,9 +810,12 @@ class Seq:
             return
         else:
             self.reap(cl.db, key)
-            row = self.rows[cl.db].get(key)
-            want = None if row is None else (row.k1, row.k2)
-            t.images.setdefault(k, want)
+            want = self.stored(cl.db, key)
+            image = (want is not None, self.changes[k])
+            if t.images.setdefault(k, image) != image:
+                assert code(r) == 409, f"re-read of a changed row {k}: {r}"
+                self.stats["reread_409"] += 1
+                return
         if want is None:
             assert code(r) == 404, (k, r)
         else:
@@ -766,8 +846,7 @@ class Seq:
             self.reap(db, key)
         stale = []
         for (db, key), image in t.images.items():
-            row = self.rows[db].get(key)
-            if (None if row is None else (row.k1, row.k2)) != image:
+            if (self.live(db, key) is not None, self.changes[db, key]) != image:
                 stale.append((db, key))
         overlap = any(
             set(t.writes) & (o.reads | set(o.writes)) or t.reads & set(o.writes)
@@ -1299,22 +1378,16 @@ def bulk_phase(srv, seed):
     return Counter(rows=len(want))
 
 
-def known_large_batch_subscriber(srv):
-    """KNOWN FAILURE: one PUT_BATCH with more deltas than the 1170-entry subscriber
-    queue disconnects every subscriber, however fast it reads (the queue is only
-    flushed after the whole batch is durable). Fixing it needs a queueing/
-    backpressure design decision, so it is reported here, not asserted away."""
+def large_batch_subscriber(srv):
+    """A PUT_BATCH far larger than a socket buffer reaches a subscriber that keeps
+    reading, although its deltas are only sent once the whole batch is durable."""
     c = srv.conn()
     assert c.rpc(OP_CREATE_DB, name_pay(b"bigsub"))[0] == OP_OK
     use_db(c, b"bigsub")
     sub = Subscriber(srv.sock, b"bigsub")
     rows = [(i, 1, 2) for i in range(2000)]
     assert code(c.rpc(OP_PUT_BATCH, put_batch_pay(rows))) is None
-    try:
-        sub.expect({i: (1, 2) for i in range(2000)}, timeout=5)
-        print("  XPASS: subscriber survived a 2000-row PUT_BATCH; turn this into an assertion")
-    except AssertionError as e:
-        print(f"  KNOWN-FAIL subscriber + 2000-row PUT_BATCH: got {sub.count} deltas ({str(e)[:70]}...)")
+    sub.expect({i: (1, 2) for i in range(2000)}, timeout=5)
     sub.close()
     c.close()
 
@@ -1354,7 +1427,7 @@ def main():
                         stats = linear_phase(srv, seed, False)
                         stats += linear_phase(srv, seed, True)
                         if seed == seeds[0]:
-                            known_large_batch_subscriber(srv)
+                            large_batch_subscriber(srv)
                     elif phase == "crash":
                         stats = crash_phase(srv, seed)
                     else:

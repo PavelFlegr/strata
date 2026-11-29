@@ -16,6 +16,7 @@
 (const IOSQE_IO_LINK 4)
 (const IOSQE_CQE_SKIP_SUCCESS 64)
 (const IORING_OP_FSYNC 3)
+(const IORING_OP_TIMEOUT 11)
 (const IORING_OP_ACCEPT 13)
 (const IORING_OP_WRITE 23)
 (const IORING_OP_SEND 26)
@@ -82,15 +83,21 @@
   (return 1)
 )
 
+; SQ/CQ heads and tails are free-running u32 counters shared with the kernel, so
+; all arithmetic on them is modulo 2^32 (i64 results would never match again, or
+; go negative, once a counter wraps).
+(fn uring_seq_add (seq n) (return (& (+ seq n) 0xFFFFFFFF)))
+(fn uring_seq_distance (newer older) (return (& (- newer older) 0xFFFFFFFF)))
+
 (fn uring_get_sqe ((u IoUring))
   (let tail (load32 (arrow u sq_tail)))
   (let head (load32 (arrow u sq_head)))
-  (if (> (- (+ tail (arrow u pending_sq)) head) (arrow u sq_mask))
+  (if (> (uring_seq_distance (+ tail (arrow u pending_sq)) head) (arrow u sq_mask))
     (do
       (uring_submit_and_wait u 0)
       (set tail (load32 (arrow u sq_tail)))
       (set head (load32 (arrow u sq_head)))
-      (if (> (- (+ tail (arrow u pending_sq)) head) (arrow u sq_mask)) (return 0))
+      (if (> (uring_seq_distance (+ tail (arrow u pending_sq)) head) (arrow u sq_mask)) (return 0))
     )
   )
   (let next_idx (& (+ tail (arrow u pending_sq)) (arrow u sq_mask)))
@@ -139,6 +146,19 @@
   (return 1)
 )
 
+; Completes after the relative time in ts ([sec i64][nsec i64]), which must stay
+; valid until the SQE is submitted.
+(fn uring_prep_timeout ((u IoUring) ts user_data)
+  (let sqe (uring_get_sqe u))
+  (if (== sqe 0) (return 0))
+  (store8 (+ sqe 0) IORING_OP_TIMEOUT)
+  (store32 (+ sqe 4) -1)
+  (store64 (+ sqe 16) ts)
+  (store32 (+ sqe 24) 1)
+  (store64 (+ sqe 32) user_data)
+  (return 1)
+)
+
 (fn uring_prep_send_linked ((u IoUring) fd buf len user_data)
   (let sqe (uring_get_sqe u))
   (if (== sqe 0) (return 0))
@@ -160,13 +180,13 @@
 (fn uring_submit_and_wait ((u IoUring) min_complete)
   (if (> (arrow u pending_sq) 0)
     (do
-      (let new_tail (+ (load32 (arrow u sq_tail)) (arrow u pending_sq)))
+      (let new_tail (uring_seq_add (load32 (arrow u sq_tail)) (arrow u pending_sq)))
       (mfence)
       (store32 (arrow u sq_tail) new_tail)
       (set (arrow u pending_sq) 0)
     )
   )
-  (let unsubmitted (& (- (load32 (arrow u sq_tail)) (load32 (arrow u sq_head))) 0xFFFFFFFF))
+  (let unsubmitted (uring_seq_distance (load32 (arrow u sq_tail)) (load32 (arrow u sq_head))))
   (let flags 0)
   (if (> min_complete 0) (set flags IORING_ENTER_GETEVENTS))
   (return (syscall SYS_IO_URING_ENTER (arrow u ring_fd) unsubmitted min_complete flags 0 0))

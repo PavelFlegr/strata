@@ -8,17 +8,30 @@ A fast, multi-database key-value & relational storage server written in [Lattice
 - **Native Storage Core (`src/core/storage.lats`):** Open-addressed hash index with CRC-32 WAL (covering op + key + val + aux) + crash recovery, variable-length blob arena (`32 MiB`), TTL index, and sorted binary-search range scan.
 - **16-Shard `mmap` + Seqlock Engine (`src/server/lats_server.lats`):**
   - 16 independent in-memory shards with transparent 2× dynamic auto-grow, automatic WAL checkpoint/rotation, and pre-allocated `<data>.sN.wal` logs. `<data>.s0.idx`..`s15.idx` are checkpoints, written only at WAL rotation (to a temp file, synced, then atomically renamed) and never modified in place, so after a crash recovery is always checkpoint + durable WAL.
-  - Lock-free x86-TSO Seqlock `OP_GET` read path with local `LgIndexState` snapshot validation.
-  - Pipelined TCP framing, `AF_UNIX` (`--unix`), opt-in UDP (`--udp`, read-only: `PING`/`GET` only, replies capped at 1400 bytes because datagram sources are spoofable), and Linux `io_uring` (`--uring`, 16 `SO_REUSEPORT` rings).
+  - Lock-free x86-TSO Seqlock `OP_GET` read path with local `LgIndexState` snapshot validation. It applies until the server has seen its first blob; from then on (until restart) `GET` reads row and blob under the shard read lock.
+  - Pipelined TCP framing, `AF_UNIX` (`--unix`), opt-in UDP (`--udp`, read-only: only `PING`/`GET` are answered, every other datagram is dropped silently, so two servers can't be made to bounce errors at each other; replies capped at 1400 bytes because datagram sources are spoofable), and Linux `io_uring` (`--uring`, 16 `SO_REUSEPORT` rings).
   - Shard deletes write a tombstone (`-1`) so only the deleted key's slot changes in the crash-exposed `mmap` index; tombstones count toward the 75% load factor, so delete churn triggers a same-size rehash that drops them. The in-memory TTL and blob tables use tombstone-free backward-shift deletes.
 - **PostgreSQL-Style Shared Multi-Database Isolation:**
   - `OP_CREATE_DB` (`0x0B`), `OP_USE_DB` (`0x0C`), `OP_LIST_DBS` (`0x0D`) persisted in `<data>.dbs`.
   - All databases (including `default`) enforce a strict 48-bit non-negative key domain (`0..2^48-1`, returning `400` otherwise) so namespaces are strictly disjoint.
 - **Features:** SSI MVCC write-skew detection (`409`) with slot/version GC, HMAC-SHA256 `AUTH` with one-time challenge nonces, RBAC users (`--user`), TTL expiration, full-text search (`FTS_SEARCH`), per-DB views and `CHECK` constraints, opt-in Raft cluster mode (see [Cluster mode](#cluster-mode-raft)), PITR segments, per-shard replication (`REPL_PULL`), `/healthz`, deterministic simulation testing (`src/dst/main.lats`), and CLI (`src/cli/main.lats`).
+- **`MUTATE`** (`[kind u8][rel_id u32][key i64][col_count u16]` + `col_count` × `[col u16][op u8][value i64]`, then optionally `[blob_len u16][blob]`):
+  - Kind `1` upserts the row (columns 1 and 2; an absent one becomes 0), kind `3` deletes it.
+  - Kind `2` patches an existing row: only the listed columns (1 or 2) change, in frame order, with op `0` = set or `1` = add. A missing or expired row gives `404`; an `ADD` that overflows, or a merged row with negative `k1` or violating a `CHECK` constraint, gives `409`. A non-empty blob replaces the row's blob, otherwise it is kept. As with every write, the row's TTL is cleared. The merge happens under the shard write lock, so concurrent `ADD`s are not lost.
+  - `400`: truncated frame, unknown kind or column op, out-of-domain key, `ADD` outside a patch, or a patch of another column. `409`: negative `k1` or `CHECK` violation.
+  - Inside `TX_BATCH`, a patch sees the batch's earlier frames, and any failure rejects the whole batch. The batch is logged with patches resolved to absolute values, so replaying it never adds twice.
+- **Queries:**
+  - `EVAL_PLAN` and `READ_VIEW` return a snapshot: all shard read locks are held together while the rows are copied (writers wait meanwhile). Rows are ordered by key. `EVAL_PLAN` returns at most 4096 rows per page.
+  - `DEFINE_VIEW` takes `[name][col u8][op u8][value i64]`, the filter part being optional; a column above 2, an unknown op or a partial filter gives `400`.
+  - `FTS_SEARCH` returns rows whose blob contains every word of the query (words are alphanumeric runs of 2+ characters; queries over 1024 bytes get `400`), at most 64 per reply, ordered by key; expired rows don't count towards the cap.
+  - Truncation: a `READ_VIEW` (1000 rows) or `FTS_SEARCH` (64 hits) reply that left results out ends with one extra byte `1` after the `count` entries; complete replies carry no extra byte. To fetch the next page, append `[last key i64]` to the request. Pages are separate requests, so they are not one snapshot.
+  - `VERIFY` replies `checked` = WAL records whose CRC was verified (rows already checkpointed have none) and `corrupted`; `strata-lats-cli verify` exits non-zero if `corrupted` > 0.
 - **Transactions:**
-  - `TX_READ` records the shard value it saw; `TX_COMMIT` returns `409` if a plain `MUTATE`/`PUT_BATCH` changed it since, so transactions never silently overwrite newer non-transactional writes.
+  - `TX_READ` records whether the row existed and its change counter; `TX_COMMIT` returns `409` if the row was changed since (also if it was changed back) or has expired, so transactions never silently overwrite newer non-transactional writes. Reading a key again after it changed returns `409`, so reads are repeatable.
+  - `CHECK` constraints are checked at `TX_WRITE` and again at `TX_COMMIT`.
+  - Limits: 64 transaction slots and 512 uncommitted or still-needed versions server-wide; one connection may have 8 transactions open and 256 uncommitted versions (`503` beyond either). Rewriting a key within a transaction reuses its version. A committed transaction that read or wrote something keeps its slot while an older transaction is open.
   - Commits are atomic across shards: a CRC-protected intent record (`<data>.txlog`) is made durable before any row is applied and replayed at startup if a crash interrupts the commit.
-  - Transactions idle for 30 s are aborted so an abandoned client can't pin version GC.
+  - Transactions idle for 30 s, or open for 60 s, are aborted so one client can't pin version GC (checked when another `TX_BEGIN` or `TX_WRITE` arrives).
 - **Batches:**
   - `PUT_BATCH` reserves WAL room and index capacity on every touched shard and writes a `.txlog` intent record before applying any row, so it is all-or-nothing across crashes too (a live intent record is replayed at startup).
   - `TX_BATCH` validates every sub-frame, reserves shard and blob space, and logs the raw batch as a durable intent record, so it is all-or-nothing even across a crash.
@@ -26,11 +39,15 @@ A fast, multi-database key-value & relational storage server written in [Lattice
   - A torn WAL tail is truncated. A corrupt record followed by valid ones (mid-log corruption) stops startup with an error instead of silently discarding the later records.
   - Blob and TTL log records written as part of a row write carry that row's WAL position and post-write values. They are made durable no later than the row's WAL record. At startup, a record whose row write never happened is undone and cancelled in place, so a crash can't pair a row with the wrong blob or TTL.
   - Blob/TTL entries left without a row are purged at startup, and the FTS index is rebuilt from the stored blobs.
-  - Blob/TTL logs from older versions are migrated automatically on first start.
+  - Every blob/TTL record carries a CRC. A zero-filled or torn tail is truncated; a damaged record followed by intact ones stops startup. Room freed by a delete or replacement is not reused until that row write is durable, so everything a crash can leave behind fits again at startup; if a replayed blob or TTL ever doesn't fit, the server refuses to start instead of dropping it.
+  - Blob/TTL logs from older versions are migrated automatically on first start (older servers cannot read the new format).
+  - State files and the data directory are fsynced at startup, so nothing recovered from the page cache is served before it is on disk.
+- **Data directory lock:** a server holds an exclusive `flock` on `<data>.lock` for its whole life; a second server on the same `--data` exits immediately.
+- **Log compaction:** `<data>.blobs` and `<data>.ttls` are rewritten from the live entries (new file, fsync, atomic rename) once a log is larger than 8 MiB (blobs) / 1 MiB (TTLs) and more than twice its live size, at startup or after a request. Writes wait while it runs; reads don't.
 
 ## Benchmarks
 
-Measured on the same Linux x86-64 host (localhost, 30,000-row table; PostgreSQL 17.11 with `shared_buffers=256MB`, `synchronous_commit=off`, prepared statements; reproducible via `bench/pg_pipe_bench.go`, `bench/pipe_bench.go`, and `src/bench/fast_client.lats`):
+Measured on the same Linux x86-64 host (localhost, 30,000-row table; PostgreSQL 17.11 with `shared_buffers=256MB`, `synchronous_commit=off`, prepared statements; benchmark programs: `bench/pg_pipe_bench.go`, `bench/pipe_bench.go`, and `src/bench/fast_client.lats`; see the caveats for what they do not cover):
 
 | Workload | Strata (`.lats`) | PostgreSQL 17.11 | Speedup |
 | :--- | ---: | ---: | ---: |
@@ -39,7 +56,7 @@ Measured on the same Linux x86-64 host (localhost, 30,000-row table; PostgreSQL 
 | Unpipelined `GET` (`AF_INET` TCP, 16 clients) | **274,507 ops/s** *(Go client)* | 109,969 ops/s *(Go pgx prepared)* | **2.5×** |
 | Single-client async `MUTATE` (`--no-fsync` vs `sync_commit=off`) | **25,610 ops/s** *(Go client)* | 13,798 ops/s *(Go pgx prepared)* | **1.9×** |
 
-*Caveats: PostgreSQL is a full SQL RDBMS while Strata is a specialized binary-protocol point-lookup/KV engine. The pipelined rows compare a native `.lats` client (checking each reply's opcode byte) against Go `pgx` (decoding full rows); `--no-fsync` skips fsync while PostgreSQL's `synchronous_commit=off` still flushes WAL periodically. The unpipelined (2.5×) and single-client write (1.9×) figures are more representative of typical application workloads. Upgrading from pre-`8325f96` data directories (which used the old WAL layout or unrestricted default-DB keys) requires `.stbk` export/import.*
+*Caveats: PostgreSQL is a full SQL RDBMS while Strata is a specialized binary-protocol point-lookup/KV engine. The pipelined rows compare a native `.lats` client against Go `pgx` (decoding full rows). They were recorded when `fast_client` checked only each reply's opcode byte; it now verifies every field of every reply, and the figures have not been re-measured since. They also measure only the server's inline `GET` fast path, which requires no `--auth-secret`, no cluster mode, and no TTL or blob anywhere on the server; otherwise `GET`s take the general handler, for which no figure is given. The 25,610 `MUTATE` figure has no producing program among the three cited above, so it cannot be reproduced from them. `--no-fsync` skips fsync while PostgreSQL's `synchronous_commit=off` still flushes WAL periodically. The unpipelined (2.5×) and single-client write (1.9×) figures are more representative of typical application workloads. Upgrading from pre-`8325f96` data directories (which used the old WAL layout or unrestricted default-DB keys) requires `.stbk` export/import.*
 
 ## Building
 
@@ -66,7 +83,7 @@ make dst                            # only the deterministic simulation tester
 make regress                        # only the scripts/*_test.py suites
 ```
 
-`make check` runs `core_test`, DST and then every `scripts/*_test.py`, so a new script with that suffix needs no registration. The scripts listen on fixed ports, so they run one at a time, and two runs on one host (e.g. from two worktrees) will collide. It prints a pass/fail summary and exits non-zero if anything fails; each test is killed after `STRATA_TEST_TIMEOUT` seconds (default 600).
+`make check` runs `core_test`, DST and then every `scripts/*_test.py` (including short smoke runs of the benchmark programs, for their asserts), so a new script with that suffix needs no registration. The scripts listen on fixed ports, so they run one at a time, and two runs on one host (e.g. from two worktrees) will collide. It prints a pass/fail summary and exits non-zero if anything fails; each test is killed after `STRATA_TEST_TIMEOUT` seconds (default 600).
 
 What is not run is listed in the summary as `[SKIP]`:
 
@@ -75,7 +92,7 @@ What is not run is listed in the summary as `[SKIP]`:
 - `--uring` cases are skipped where the kernel refuses io_uring (e.g. most containers).
 - The Ring-0 ELF is linked only if `STRATA_KERNEL_DIR` has `boot.S`. No test boots it, so QEMU is not needed.
 
-GitHub Actions (`.github/workflows/test.yml`) runs `make check` on every push, building the current `main` of the Lattice compiler.
+GitHub Actions (`.github/workflows/test.yml`) runs `make check` on every push and pull request, building the current `main` of the Lattice compiler.
 
 On Ubuntu and other toolchains that enable `_FORTIFY_SOURCE` by default, the compiler currently aborts with `buffer overflow detected`; build it with `make CC="gcc -U_FORTIFY_SOURCE"`.
 
@@ -93,6 +110,15 @@ On Ubuntu and other toolchains that enable `_FORTIFY_SOURCE` by default, the com
 ./build/strata-lats-server --unix /run/strata.sock --data /var/lib/strata-shared/data.img
 ```
 
+The command line is strict: an unknown argument, a flag without its value, an invalid limit or an empty `--auth-secret` makes the server exit with status 2 instead of starting (possibly without authentication).
+
+Connections:
+
+- `--max-connections N` (default 512) bounds open TCP, Unix socket and io_uring client connections; further ones are closed right after being accepted. In cluster mode, connections from a `--raft-peers` address may exceed it by 16, so clients can't keep a node's peers out.
+- `--unauth-timeout SECONDS` (default 10, `0` disables): with `--auth-secret`, a connection that has not authenticated is closed once it stays idle that long. It is an idle timeout, not a deadline: a client that keeps sending (for example `PING`) stays connected.
+
+Subscriptions: `OP_SUBSCRIBE` streams the deltas of the connection's current database. Sending it again after `OP_USE_DB` moves the subscription: deltas before its reply belong to the old database, deltas after it to the new one. A subscriber that falls behind has its deltas queued (512 KiB, enough for the largest `PUT_BATCH`, plus what is in flight) and is disconnected when the queue overflows; writers never wait for it.
+
 Users for `OP_USER_AUTH` (role `reader`, `writer` or `admin`; repeatable). Passwords are stored as HMAC-SHA256 keyed by the user name:
 
 ```bash
@@ -107,7 +133,7 @@ Users for `OP_USER_AUTH` (role `reader`, `writer` or `admin`; repeatable). Passw
 
 Replication: `OP_REPL_PULL` takes `[from i64][shard u32]` and returns that shard's raw 32-byte WAL records starting at absolute record number `from`. It returns `410` if the records were already rotated away and `416` if `from` is ahead of the shard. Positions survive WAL rotation and restarts (`<data>.replbase`), so a replica pulls each of the 16 shards.
 
-Health & metrics (`GET /healthz` returns `200`, or `503` while shutting down; other paths return `404`):
+Health & metrics (`GET /healthz` returns `200`, or `503` while shutting down; other paths return `404`). Up to 64 clients are served concurrently, each given 1 s to send its request; beyond that the longest-waiting one is dropped:
 
 ```bash
 curl http://127.0.0.1:9430/healthz
@@ -129,8 +155,9 @@ PEERS=10.0.0.1:7430,10.0.0.2:7430,10.0.0.3:7430   # every member, including this
 - With `--auth-secret`, nodes authenticate to each other with the `OP_AUTH` challenge, so every member needs the same secret. Without it any client can send Raft RPCs.
 - `--raft-snapshot-every N` (default 10000): applied entries between snapshots / log compactions.
 - `--no-fsync` applies to the Raft files too.
+- A data directory with data written standalone can't become a cluster member: that data is in no log entry, so followers would never receive it, and the server refuses to start (the directory stays usable standalone). Start the cluster on empty data directories and load the data into it as new writes. A directory counts as a member once it has `<data>.raft`.
 
-**Writes.** The write ops are `MUTATE` (including deletes, `MUTATE` kind 3), `PUT_BATCH`, `TX_BATCH`, `SET_TTL`, `CREATE_DB`, `RESERVE_IDS` and `REGISTER_RELATION`. Sent to the leader, a write is appended to the log as `[db_id][leader clock ms][request frame]`, replicated, and once committed applied on every node, in log order, through the same handler as in standalone mode; the client gets that handler's reply. Request payloads are limited to 130944 bytes (so an entry fits one `APPEND` frame; larger gets `413`). `CHECKPOINT`, `SHUTDOWN`, `VERIFY` and `REPL_PULL` stay local to the node (`REPL_PULL` WAL shipping keeps working on every node).
+**Writes.** The write ops are `MUTATE` (including patches and deletes, `MUTATE` kinds 2 and 3), `PUT_BATCH`, `TX_BATCH`, `SET_TTL`, `CREATE_DB`, `RESERVE_IDS` and `REGISTER_RELATION`. Sent to the leader, a write is appended to the log as `[db_id][leader clock ms][request frame]`, replicated, and once committed applied on every node, in log order, through the same handler as in standalone mode; the client gets that handler's reply. Request payloads are limited to 130944 bytes (so an entry fits one `APPEND` frame; larger gets `413`). `CHECKPOINT`, `SHUTDOWN`, `VERIFY` and `REPL_PULL` stay local to the node (`REPL_PULL` WAL shipping keeps working on every node).
 
 Error codes (in the `OP_ERR` payload's first u32, as for every error):
 
@@ -148,10 +175,10 @@ Error codes (in the `OP_ERR` payload's first u32, as for every error):
 - Expired TTL keys read as absent everywhere, but are not deleted on read in cluster mode (that would be a local write outside the log); they are removed when overwritten or deleted. `SET_TTL` computes the expiry from the leader's clock at proposal time, so every node stores the same value.
 
 **Durability and apply.**
-- `<data>.raftlog` holds the log: a header naming the snapshot it starts after, then CRC-protected records. A follower fsyncs appended entries before acking them and the leader fsyncs its own before counting them toward commit (group commit); conflicting suffixes are truncated durably. At startup a torn tail is truncated, and a damaged record followed by valid ones (mid-log corruption) refuses to start, as for the shard WALs. `<data>.raft` holds the term and vote.
-- Every node applies committed entries in order exactly once. `<data>.raftapply` records the last applied index, fsynced after each entry; every handler has made its effects durable and atomic (WAL with coupled blob/TTL records, `.txlog` intents) before returning, so after a crash the state reflects entries up to that index or one more, and only that one is re-applied. Re-applying is a no-op for every write op (absolute upserts and deletes, TTLs from the entry's clock, create-if-absent databases and relations) except `RESERVE_IDS`, an increment: before running one, the counter it moves and its value are recorded in `.raftapply`, and on restart the entry counts as applied if the counter changed. This avoids making the applied index atomic with each of the many state files.
+- `<data>.raftlog` holds the log: a header naming the snapshot it starts after, then CRC-protected records. A follower fsyncs before every successful ack, and the leader fsyncs its own entries before counting them toward commit (group commit) and before applying them, even if a quorum of followers committed them first; conflicting suffixes are truncated durably, and entries recovered at startup are fsynced before they count as durable. At startup a torn tail is truncated, and a damaged record followed by valid ones (mid-log corruption) refuses to start, as for the shard WALs. A replicated entry whose request frame doesn't match its length is refused (`400`) on receipt. `<data>.raft` holds the term and vote.
+- Every node applies committed entries in order exactly once. `<data>.raftapply` records the last applied index, fsynced after each entry; every handler has made its effects durable and atomic (WAL with coupled blob/TTL records, `.txlog` intents) before returning, so after a crash the state reflects entries up to that index or one more, and only that one is re-applied. Re-applying is a no-op for every write op (absolute upserts and deletes, TTLs from the entry's clock, create-if-absent databases and relations) except `RESERVE_IDS`, an increment: before running one, the counter it moves and its value are recorded in `.raftapply`, and on restart the entry counts as applied if the counter changed. A `MUTATE` or `TX_BATCH` containing a patch is not idempotent either (`ADD`): before it changes anything, the request resolved to absolute values is made durable in `<data>.raftredo`, and a re-apply of that entry runs the recorded request instead. This avoids making the applied index atomic with each of the many state files.
 
-**Snapshots and compaction.** After `--raft-snapshot-every` applied entries a node copies its durable state (shard `.idx` checkpoints and flushed WALs, `.replbase`, blob and TTL logs, `.catalog`, `.dbs`, `.seqs`) to `<data>.snap.*` at that index (`<data>.snap.meta` records index/term and is written last) and compacts the log through it. A follower whose next entry was compacted away receives the snapshot via `OP_RAFT_SNAPSHOT` (64 KiB chunks into `<data>.snapin.*`, fsynced, then an install marker), and re-executes itself (same binary, arguments and pid): startup installs the files before loading state, keeps any log entries after the snapshot that match it, and continues from there.
+**Snapshots and compaction.** After `--raft-snapshot-every` applied entries a node copies its durable state (shard `.idx` checkpoints and flushed WALs, `.replbase`, blob and TTL logs, `.catalog`, `.dbs`, `.seqs`) to `<data>.snap.*` at that index (`<data>.snap.meta` records index, term and each file's length and CRC-32, and is written last) and compacts the log through it; a leader keeps the entries a follower heard from in the last 600 ms still needs, up to `N` of them, so a slightly lagging follower doesn't need a whole snapshot. A follower whose next entry was compacted away receives the snapshot via `OP_RAFT_SNAPSHOT` (64 KiB chunks into `<data>.snapin.*`, then the manifest). It checks every file against the manifest and fsyncs them on a separate thread while the leader repeats the final message, writes an install marker, and re-executes itself (same binary, arguments and pid): startup verifies and installs the files before loading state, keeps any log entries after the snapshot that match it, and continues from there. A leader that can't open or fully read a snapshot file aborts the transfer and retries; only a state file that doesn't exist is snapshotted as empty. While a follower is receiving a snapshot and until it has caught up from the log, the leader takes no new snapshot (which would restart the transfer), so its log keeps growing meanwhile; after 10 s without progress it stops waiting.
 
 **Raft RPCs** (all big-endian; admin role required with `--auth-secret`):
 
@@ -159,12 +186,15 @@ Error codes (in the `OP_ERR` payload's first u32, as for every error):
 | :--- | :--- | :--- |
 | `RAFT_VOTE` `0x30` | `[term i64][candidate u32][last_log_index i64][last_log_term i64]` | `0x8D` `[term i64][voter u32][granted u8]` |
 | `RAFT_APPEND` `0x31` | `[term i64][leader u32][prev_idx i64][prev_term i64][leader_commit i64][count u32]` + count × `[term i64][len u32][entry]` | `0x8E` `[term i64][follower u32][match_idx i64][success u8][last_index i64]` |
-| `RAFT_SNAPSHOT` `0x32` | `[term i64][leader u32][snap_index i64][snap_term i64][file u32][offset i64][flags u8][data]` (flags: 1 last chunk of file, 2 transfer done) | `0x92` `[term i64][follower u32][ok u8][installed u8]` |
+| `RAFT_SNAPSHOT` `0x32` | `[term i64][leader u32][snap_index i64][snap_term i64][file u32][offset i64][flags u8][data]` (flags: 1 last chunk of file, 2 transfer done; the done message's data is 38 × `[length i64][crc32 i64]` and is repeated, answered `ok` and not `installed`, while the follower verifies) | `0x92` `[term i64][follower u32][ok u8][installed u8]` |
 
 **Limitations.**
 - Membership is static: changing `--raft-peers` needs all nodes restarted with the new list (no joint consensus), and peers must be IPv4 literals.
 - No pre-vote: a node cut off from the others keeps starting elections with ever higher terms and disrupts the cluster once it reconnects. A leader that loses contact with a quorum steps down (check-quorum).
 - Client writes block their connection until committed (with `--uring`, the ring thread), so throughput comes from many concurrent connections; each write costs fsyncs of the Raft log, the shard WAL and `.raftapply`.
+- With `--uring`, a connection moves to its own thread at its first Raft RPC, so blocked client writes don't delay heartbeats, appends or votes on it. A peer's *new* connection can still land on a blocked ring and wait (the peer retries until it reaches a free one).
+- After power loss, a batch of not yet fsynced log records can reach the disk out of order, leaving a hole followed by a valid record. That looks exactly like damage to fsynced records, so the node refuses to start as for mid-log corruption, although nothing acked is in the hole. Telling the two apart would need an extra fsync per append to record how far the log was durable.
+- All members must run the same version: the snapshot messages and `.snap.meta` changed, and an older `.snap.meta` is ignored (a new snapshot is written when needed).
 - Snapshots copy the whole state (and a follower re-executes to load one), so very large data sets make them expensive; there is no incremental snapshot.
 - A write that fails on one node for a local resource reason (disk full, out of memory) while it succeeds elsewhere leaves that node diverged; I/O failures are fatal, as in standalone mode.
 
@@ -180,4 +210,4 @@ Error codes (in the `OP_ERR` payload's first u32, as for every error):
 - `src/kernel/kernel.lats` — Freestanding Ring-0 KVM unikernel target.
 - `src/test/core_test.lats` — Self-test suite verifying storage, WAL recovery, range scans, blobs, SSI MVCC, and crypto.
 - `bench/` & `src/bench/fast_client.lats` — Go and native `.lats` throughput benchmarks.
-- `scripts/` — End-to-end and crash-recovery test suites (`raft_cluster_test.py`: 3-node cluster, failover, snapshot catch-up; `fault_injection_test.py`: disk errors, short writes, crashes and power loss at every disk call, using the `LD_PRELOAD` shim in `scripts/faultinject/`, needs gcc; `raft_partition_test.py`: 3- and 5-node clusters under partitions, delays, resets and crashes, linearizability checked, `--seed N` to replay a fault schedule).
+- `scripts/` — End-to-end and crash-recovery test suites (`raft_cluster_test.py`: 3-node cluster, failover, snapshot catch-up; `fault_injection_test.py`: disk errors, short writes, crashes and power loss at every disk call, using the `LD_PRELOAD` shim in `scripts/faultinject/`, needs gcc; `raft_hardening_test.py`: damaged or slow snapshots, durability before apply, malformed entries, standalone conversion, `--uring` peer connections; `raft_partition_test.py`: 3- and 5-node clusters under partitions, delays, resets and crashes, linearizability checked, `--seed N` to replay a fault schedule).

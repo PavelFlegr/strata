@@ -71,6 +71,9 @@
 (const MUT_UPSERT 1)
 (const MUT_PATCH 2)
 (const MUT_DELETE 3)
+; Per-column op of a MUTATE: [col u16][op u8][value i64]
+(const PATCH_SET 0)
+(const PATCH_ADD 1)
 (const TABLE_ORDERS 0)
 (const TABLE_EDGES 2)
 

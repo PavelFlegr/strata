@@ -35,7 +35,7 @@ test: test-bin
 	./build/core_test
 
 # Only the scripts/*_test.py suites, against a live server
-regress: lats-server cli
+regress: lats-server cli bench-client microbench
 	python3 scripts/run_tests.py
 
 server: lats-server
@@ -65,7 +65,7 @@ kernel: build
 		echo "[SKIP] $(KERNEL_LINK_SKIP)"; \
 	fi
 
-# Pipelined GET throughput client: build/fast_client <tcp-port> <unix-socket-path>
+# Pipelined GET throughput client: build/fast_client <tcp-port> <unix-socket-path> [rounds]
 bench-client: build
 	$(LATTICE) compile src/bench/fast_client.lats -o build/fast_client
 

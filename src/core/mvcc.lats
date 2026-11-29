@@ -6,6 +6,10 @@
 (const MAX_MVCC_TX 64)
 (const MAX_MVCC_VERSIONS 512)
 (const MAX_TX_KEYS 256)
+; Per-connection caps, so one client can't take every TX slot or fill the version
+; table on its own (owner 0, used by in-process callers, is exempt)
+(const MAX_OWNER_TXS 8)
+(const MAX_OWNER_VERSIONS 256)
 (const MVCC_FREE 0)
 (const MVCC_ACTIVE 1)
 (const MVCC_COMMITTED 2)
@@ -26,13 +30,15 @@
   (rw_in i64)
   (rw_out i64)
   (last_active_ms i64)
+  (started_ms i64)
   (read_keys (array MAX_TX_KEYS i64))
   (write_keys (array MAX_TX_KEYS i64))
-  ; Shard values observed by TX_READ, indexed like read_keys. Commit re-validates
-  ; them against the shard so non-transactional writes can't be silently overwritten.
+  ; What TX_READ observed in the shard, indexed like read_keys: whether the row
+  ; existed and its change counter. Commit (and every re-read) checks both, so a
+  ; non-transactional write can't be silently overwritten, even one that was later
+  ; reverted to the value first read.
   (read_img_state (array MAX_TX_KEYS i64))
-  (read_img_k1 (array MAX_TX_KEYS i64))
-  (read_img_k2 (array MAX_TX_KEYS i64))
+  (read_img_ver (array MAX_TX_KEYS i64))
 )
 
 (struct MvccVersion
@@ -199,7 +205,39 @@
   (return 0)
 )
 
+(fn mvcc_owner_active_txs ((m MvccStore) owner)
+  (let count 0)
+  (let i 0)
+  (while (< i MAX_MVCC_TX)
+    (let tp (struct MvccTx) (idx (arrow m txs) i))
+    (if (&& (== (arrow tp state) MVCC_ACTIVE) (== (arrow tp owner) owner)) (set count (+ count 1)))
+    (set i (+ i 1))
+  )
+  (return count)
+)
+
+; Uncommitted versions held by all of owner's active TXs together.
+(fn mvcc_owner_pending_versions ((m MvccStore) owner)
+  (let count 0)
+  (let i 0)
+  (while (< i (arrow m version_count))
+    (let vp (struct MvccVersion) (idx (arrow m versions) i))
+    (if (!= (arrow vp used) 0)
+      (do
+        (let tp (struct MvccTx) (mvcc_find_tx m (arrow vp xmin)))
+        (if (&& (!= tp 0) (== (arrow tp state) MVCC_ACTIVE) (== (arrow tp owner) owner))
+          (set count (+ count 1))
+        )
+      )
+    )
+    (set i (+ i 1))
+  )
+  (return count)
+)
+
+; Returns the new TX id, or 0 if no slot is free or owner is at its cap.
 (fn mvcc_begin_owned ((m MvccStore) owner)
+  (if (&& (!= owner 0) (>= (mvcc_owner_active_txs m owner) MAX_OWNER_TXS)) (return 0))
   (let attempt 0)
   (while (< attempt 2)
     (let i 0)
@@ -296,25 +334,24 @@
   (return 0)
 )
 
-; Records the shard value a TX observed for key (first observation wins).
-(fn mvcc_set_read_image ((m MvccStore) tx_id key present k1 k2)
+; Records what a TX observed for key in the shard. The first observation wins;
+; returns 0 if a later one differs from it (the read would not be repeatable).
+(fn mvcc_set_read_image ((m MvccStore) tx_id key present ver)
   (let tp (struct MvccTx) (mvcc_find_tx m tx_id))
   (if (== tp 0) (return 0))
+  (let state READ_IMG_ABSENT)
+  (if (!= present 0) (set state READ_IMG_PRESENT))
   (let i 0)
   (while (< i (arrow tp read_count))
     (if (== (idx (arrow tp read_keys) i) key)
       (do
         (if (== (idx (arrow tp read_img_state) i) READ_IMG_NONE)
           (do
-            (if (!= present 0)
-              (set (idx (arrow tp read_img_state) i) READ_IMG_PRESENT)
-              (set (idx (arrow tp read_img_state) i) READ_IMG_ABSENT)
-            )
-            (set (idx (arrow tp read_img_k1) i) k1)
-            (set (idx (arrow tp read_img_k2) i) k2)
+            (set (idx (arrow tp read_img_state) i) state)
+            (set (idx (arrow tp read_img_ver) i) ver)
           )
         )
-        (return 1)
+        (return (&& (== (idx (arrow tp read_img_state) i) state) (== (idx (arrow tp read_img_ver) i) ver)))
       )
     )
     (set i (+ i 1))
@@ -322,10 +359,35 @@
   (return 0)
 )
 
+; Marks activity on a TX. The first touch (right after begin) also starts its age.
 (fn mvcc_touch ((m MvccStore) tx_id now_ms)
   (let tp (struct MvccTx) (mvcc_find_tx m tx_id))
-  (if (!= tp 0) (set (arrow tp last_active_ms) now_ms))
+  (if (!= tp 0)
+    (do
+      (set (arrow tp last_active_ms) now_ms)
+      (if (== (arrow tp started_ms) 0) (set (arrow tp started_ms) now_ms))
+    )
+  )
   (return 0)
+)
+
+; Aborts ACTIVE TXs begun before cutoff_ms however busy they are: an old snapshot
+; keeps every later commit's slot and versions from being reclaimed. Returns the
+; number aborted.
+(fn mvcc_reap_over_age ((m MvccStore) cutoff_ms)
+  (let reaped 0)
+  (let i 0)
+  (while (< i MAX_MVCC_TX)
+    (let tp (struct MvccTx) (idx (arrow m txs) i))
+    (if (&& (== (arrow tp state) MVCC_ACTIVE) (< (arrow tp started_ms) cutoff_ms))
+      (do
+        (mvcc_abort m (arrow tp id))
+        (set reaped (+ reaped 1))
+      )
+    )
+    (set i (+ i 1))
+  )
+  (return reaped)
 )
 
 ; Aborts ACTIVE TXs idle since before cutoff_ms so one abandoned TX can't pin
@@ -346,7 +408,8 @@
   (return reaped)
 )
 
-; Returns 1 on success, 0 on a write conflict (or inactive TX), -1 if out of version slots.
+; Returns 1 on success, 0 on a write conflict (or inactive TX), -1 if out of version
+; slots (in the table, or under the owner's cap).
 (fn mvcc_write ((m MvccStore) tx_id key k1 k2)
   (let tp (struct MvccTx) (mvcc_find_tx m tx_id))
   (if (|| (== tp 0) (!= (arrow tp state) MVCC_ACTIVE)) (return 0))
@@ -376,6 +439,24 @@
       )
     )
     (set i (- i 1))
+  )
+  ; A rewrite of the TX's own version replaces it in place: one key never takes
+  ; more than one slot per TX, however often it is written
+  (set i (- vc 1))
+  (while (>= i 0)
+    (let vp (struct MvccVersion) (idx (arrow m versions) i))
+    (if (&& (!= (arrow vp used) 0) (== (arrow vp key) key) (== (arrow vp xmin) tx_id) (== (arrow vp xmax) 0))
+      (do
+        (let own_row (struct Row) (arrow vp row))
+        (set (arrow own_row k1) k1)
+        (set (arrow own_row k2) k2)
+        (return 1)
+      )
+    )
+    (set i (- i 1))
+  )
+  (if (&& (!= (arrow tp owner) 0) (>= (mvcc_owner_pending_versions m (arrow tp owner)) MAX_OWNER_VERSIONS))
+    (return -1)
   )
   ; 2. Ensure version capacity BEFORE mutating write_keys or xmax. Out of slots is
   ;    -1, not 0: it is a transient server limit, not a conflict with another TX.
@@ -517,7 +598,13 @@
   (mvcc_commit_apply_flags m tp)
   (set (arrow m commit_clock) (+ (arrow m commit_clock) 1))
   (set (arrow tp commit_ts) (arrow m commit_clock))
-  (set (arrow tp state) MVCC_COMMITTED)
+  ; A TX that neither read nor wrote can't be part of any rw-antidependency, so its
+  ; slot is free at once. Any other committed TX (read-only ones too) must be kept
+  ; while a concurrent TX is still active.
+  (if (&& (== (arrow tp read_count) 0) (== (arrow tp write_count) 0))
+    (set (arrow tp state) MVCC_FREE)
+    (set (arrow tp state) MVCC_COMMITTED)
+  )
   (return 1)
 )
 

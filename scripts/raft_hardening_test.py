@@ -1,0 +1,395 @@
+#!/usr/bin/env python3
+"""Cluster-mode regression tests for hazards around snapshots, durability and
+malformed input:
+  - a snapshot file the leader can't read, or that is damaged, is never installed
+    (and never replaced by an empty one);
+  - snapshot catch-up finishes when the follower's fsync outlasts the RPC timeout,
+    and while writes keep triggering new snapshots;
+  - the leader does not apply entries before its own log is durable;
+  - a deposed leader waits a full election timeout before campaigning;
+  - a replicated entry whose frame length disagrees with the entry is refused;
+  - a standalone data directory can't be turned into a cluster member;
+  - with --uring, blocked client writes don't delay a peer's RPCs.
+
+Ports 18100-18190; data under a temp dir. The slow-disk cases need gcc."""
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from raft_cluster_test import (  # noqa: E402
+    OP_RAFT_VOTE, OP_RAFT_VOTE_RESP, Node, get_row, peers_arg, put, wait_caught_up, wait_for, wait_for_leader)
+from review_regression_test import OP_ERR, OP_MUTATE, OP_OK, Conn, err_code, mutate_pay  # noqa: E402
+from uring_support import uring_available  # noqa: E402
+
+OP_RAFT_APPEND = 0x31
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+KEYS = range(1, 101)
+
+
+def make_cluster(td, name, base_port, extra=(), env=None):
+    ports = [base_port + i for i in range(3)]
+    return [Node(os.path.join(td, name), i, ports[i], base_port + 5 + i, peers_arg(ports), extra) for i in range(3)]
+
+
+def kill_all(nodes):
+    for n in nodes:
+        n.kill()
+
+
+def put_all(node, keys, offset=1000):
+    c = node.conn()
+    for k in keys:
+        put(c, k, offset + k)
+    c.close()
+
+
+def assert_has_all(node, keys, offset=1000):
+    c = node.conn()
+    missing = [k for k in keys if get_row(c, k) != (offset + k, 0, b"")]
+    c.close()
+    assert not missing, f"node {node.nid} is missing or has wrong rows for keys {missing[:10]}"
+
+
+def leave_one_behind(nodes):
+    """Kills a follower and writes until the leader compacted what it missed."""
+    for n in nodes:
+        n.start()
+    leader = wait_for_leader(nodes)
+    lagger = next(n for n in nodes if n is not leader)
+    lagger.kill()
+    # Long enough for the leader to stop keeping log entries for it
+    time.sleep(1)
+    put_all(leader, KEYS)
+    wait_for(lambda: "log compacted" in leader.log_text(), "leader log compaction")
+    time.sleep(0.5)
+    return leader, lagger
+
+
+def test_unreadable_or_damaged_snapshot_file(td):
+    nodes = make_cluster(td, "damaged", 18100, ("--raft-snapshot-every", "20"))
+    try:
+        leader, lagger = leave_one_behind(nodes)
+        files = [leader.data + f".snap.s{i}.wal" for i in range(16)]
+        victim = max(files, key=os.path.getsize)
+        good = open(victim, "rb").read()
+        assert good
+
+        def expect_not_installed(message, node):
+            wait_for(lambda: message in node.log_text(), f"'{message}'")
+            time.sleep(0.5)
+            assert "installed snapshot" not in lagger.log_text(), "a bad snapshot was installed"
+            assert lagger.health()["applied"] < leader.health()["applied"]
+
+        # Unreadable (root ignores the mode bits, so a symlink loop: open fails ELOOP)
+        os.rename(victim, victim + ".bak")
+        os.symlink(victim, victim)
+        lagger.start()
+        expect_not_installed("snapshot transfer aborted", leader)
+        lagger.kill()
+        os.unlink(victim)
+        # Missing altogether
+        lagger.start()
+        time.sleep(1)
+        assert "installed snapshot" not in lagger.log_text(), "a snapshot with a missing file was installed"
+        lagger.kill()
+        # Same length, different content: only the manifest CRC can tell
+        with open(victim, "wb") as f:
+            f.write(bytes([good[0] ^ 0xFF]) + good[1:])
+        lagger.start()
+        expect_not_installed("does not match the manifest", lagger)
+        with open(victim, "wb") as f:
+            f.write(good)
+        os.unlink(victim + ".bak")
+        wait_for(lambda: "installed snapshot" in lagger.log_text(), "install of the repaired snapshot", 20)
+        wait_caught_up(nodes, wait_for_leader(nodes))
+        assert_has_all(lagger, KEYS)
+    finally:
+        kill_all(nodes)
+    print("  [PASS] Unreadable, missing or damaged snapshot files are never installed")
+
+
+def build_slowsync(td):
+    if not shutil.which("gcc"):
+        return None
+    so = os.path.join(td, "slowsync.so")
+    subprocess.run(["gcc", "-shared", "-fPIC", "-O1", "-o", so, os.path.join(SCRIPTS, "faultinject", "slowsync.c"),
+                    "-ldl"], check=True)
+    return so
+
+
+class SlowDisk:
+    """Nodes started inside this get the shim; fdatasync is slow while armed."""
+
+    def __init__(self, td, so, pattern, ms):
+        self.trigger = os.path.join(td, f"slow-{pattern.strip('.')}-{ms}")
+        self.env = {"LD_PRELOAD": so, "SLOW_TRIGGER": self.trigger, "SLOW_PATTERN": pattern, "SLOW_MS": str(ms)}
+
+    def start(self, node):
+        old = {k: os.environ.get(k) for k in self.env}
+        os.environ.update(self.env)
+        try:
+            node.start()
+        finally:
+            for k, v in old.items():
+                os.environ.pop(k) if v is None else os.environ.update({k: v})
+
+    def arm(self):
+        open(self.trigger, "w").close()
+
+    def disarm(self):
+        os.unlink(self.trigger)
+
+
+def transfers(node):
+    return node.log_text().count("raft: received snapshot at index")
+
+
+def test_snapshot_with_slow_follower_fsync(td, so):
+    nodes = make_cluster(td, "slowsnap", 18110, ("--raft-snapshot-every", "20"))
+    disk = SlowDisk(td, so, "snapin.blobs", 1500)
+    try:
+        leader, lagger = leave_one_behind(nodes)
+        disk.arm()
+        disk.start(lagger)
+        wait_for(lambda: "installed snapshot" in lagger.log_text(), "install despite a 1.5 s fsync", 20)
+        wait_caught_up(nodes, wait_for_leader(nodes))
+        assert_has_all(lagger, KEYS)
+        assert transfers(lagger) == 1, lagger.log_text()
+    finally:
+        kill_all(nodes)
+    print("  [PASS] Snapshot catch-up finishes when one fsync takes 3x the RPC timeout")
+
+
+def test_snapshot_under_writes(td, so):
+    nodes = make_cluster(td, "busysnap", 18120, ("--raft-snapshot-every", "20"))
+    disk = SlowDisk(td, so, ".snapin.", 25)
+    stop = threading.Event()
+    try:
+        leader, lagger = leave_one_behind(nodes)
+
+        def writer():
+            # Rewrites the same values; follows the leader should a loaded host cause an election
+            c, k = leader.conn(), 0
+            while not stop.is_set():
+                key = 1 + k % 100
+                try:
+                    ok = c.rpc(OP_MUTATE, mutate_pay(key, 1000 + key))[0] == OP_OK
+                except OSError:
+                    ok = False
+                if not ok:
+                    c.close()
+                    c = wait_for_leader([n for n in nodes if n.alive()]).conn()
+                k += 1
+                time.sleep(0.005)
+            c.close()
+
+        def lag():
+            return wait_for_leader(nodes).health()["applied"] - lagger.health()["applied"]
+
+        def compactions():
+            return sum(n.log_text().count("log compacted") for n in nodes)
+
+        thread = threading.Thread(target=writer, daemon=True)
+        thread.start()
+        disk.arm()
+        disk.start(lagger)
+        wait_for(lambda: "installed snapshot" in lagger.log_text(), "install while writes continue", 20)
+        # It must then keep up from the log instead of needing snapshot after snapshot
+        wait_for(lambda: lag() < 20, "the follower to catch up")
+        before = transfers(lagger)
+        time.sleep(3)
+        # Each election may cost one more transfer; without retained entries there were dozens
+        assert transfers(lagger) - before <= 3, f"{transfers(lagger)} snapshot transfers under steady writes"
+        count = compactions()
+        wait_for(lambda: compactions() > count, "snapshots to go on after the transfer")
+        stop.set()
+        thread.join(10)
+        wait_caught_up(nodes, wait_for_leader(nodes))
+        assert_has_all(lagger, KEYS)
+    finally:
+        stop.set()
+        kill_all(nodes)
+    print("  [PASS] Snapshot catch-up finishes while writes keep triggering snapshots")
+
+
+def test_leader_applies_only_durable_entries(td, so):
+    nodes = make_cluster(td, "durable", 18130)
+    disk = SlowDisk(td, so, ".raftlog", 3000)
+    try:
+        # Only node 0's disk is slow, and it must lead: start it with node 1 first
+        disk.start(nodes[0])
+        nodes[1].start()
+        nodes[2].start()
+        leader = wait_for_leader(nodes)
+        for _ in range(30):
+            if leader is nodes[0]:
+                break
+            other = leader
+            other.kill()
+            leader = wait_for_leader(nodes)
+            other.start()
+            leader = wait_for_leader(nodes)
+        assert leader is nodes[0], "could not make the slow node lead"
+        put_all(leader, [1])
+        wait_caught_up(nodes, leader)
+        before = leader.health()["applied"]
+        disk.arm()
+        replies = []
+        c = leader.conn()
+        thread = threading.Thread(target=lambda: replies.append(c.rpc(OP_MUTATE, mutate_pay(2, 22))), daemon=True)
+        thread.start()
+        wait_for(lambda: leader.health()["commit"] > before, "the followers to commit the entry", 2)
+        time.sleep(0.5)
+        assert leader.health()["applied"] == before and not replies, \
+            f"applied before the leader's log was durable: {leader.health()} {replies}"
+        thread.join(10)
+        assert replies and replies[0][0] == OP_OK, replies
+        disk.disarm()
+        c.close()
+    finally:
+        kill_all(nodes)
+    print("  [PASS] Leader applies (and acks) an entry only once its own log holds it durably")
+
+
+def vote_rpc(conn, term, candidate, last_index=0, last_term=0):
+    op, pay = conn.rpc(OP_RAFT_VOTE, struct.pack(">qIqq", term, candidate, last_index, last_term))
+    assert op == OP_RAFT_VOTE_RESP, (op, pay)
+    return struct.unpack(">qIB", pay[:13])
+
+
+def test_deposed_leader_waits(td):
+    nodes = make_cluster(td, "deposed", 18140)
+    try:
+        for n in nodes:
+            n.start()
+        leader = wait_for_leader(nodes)
+        # Well past the election deadline the leader had when it won
+        time.sleep(1)
+        term = leader.health()["term"]
+        c = leader.conn()
+        # A candidate with a newer term but an empty log: deposes, gets no vote
+        _, _, granted = vote_rpc(c, term + 1, (leader.nid + 1) % 3)
+        assert not granted
+        c.close()
+        time.sleep(0.15)
+        h = leader.health()
+        assert h["term"] == term + 1 and h["role"] == "follower", f"deposed leader campaigned at once: {h}"
+        wait_for_leader(nodes)
+    finally:
+        kill_all(nodes)
+    print("  [PASS] A deposed leader waits a full election timeout before campaigning")
+
+
+def append_with_entry(term, leader_id, entry):
+    return struct.pack(">qIqqqI", term, leader_id, 0, 0, 0, 1) + struct.pack(">qI", term, len(entry)) + entry
+
+
+def test_malformed_entry_refused(td):
+    node = make_cluster(td, "malformed", 18150)[0]
+    try:
+        node.start()
+        prefix = struct.pack("<qq", 0, 0)
+        frame = struct.pack(">HBBII", 0x5354, 1, OP_MUTATE, 1, 100000) + b"x" * 10
+        for entry in (prefix + frame, prefix + frame[:5], prefix[:8]):
+            c = node.conn()
+            op, pay = c.rpc(OP_RAFT_APPEND, append_with_entry(1000, 1, entry))
+            assert op == OP_ERR and err_code(pay) == 400, (op, pay)
+            c.close()
+        assert node.alive() and node.health()["term"] < 1000
+    finally:
+        node.kill()
+    print("  [PASS] APPEND with an entry whose frame length disagrees with it is refused")
+
+
+def test_standalone_data_refused(td):
+    standalone = Node(td, 0, 18160, 18165, None, name="convert")
+    clustered = Node(td, 0, 18160, 18165, peers_arg([18160]), name="convert")
+    try:
+        standalone.start()
+        put_all(standalone, [1])
+        standalone.kill()
+        r = subprocess.run(clustered.args, capture_output=True, text=True, timeout=10)
+        assert r.returncode == 1 and "standalone data" in r.stdout, (r.returncode, r.stdout)
+        assert not os.path.exists(clustered.data + ".raft")
+        standalone.start()
+        assert_has_all(standalone, [1])
+        standalone.kill()
+        # An empty standalone directory holds nothing followers could miss
+        empty = Node(td, 0, 18160, 18165, None, name="empty")
+        empty.start()
+        empty.kill()
+        member = Node(td, 0, 18160, 18165, peers_arg([18160]), name="empty")
+        member.start()
+        wait_for(lambda: member.health()["role"] == "leader", "single node to lead")
+        put_all(member, [1])
+        member.kill()
+        member.start()
+        member.kill()
+    finally:
+        standalone.kill()
+        clustered.kill()
+    print("  [PASS] Cluster mode refuses a directory with standalone data, which stays usable standalone")
+
+
+def test_uring_peer_not_blocked_by_client_writes(td):
+    if not uring_available():
+        print("  [SKIP] --uring peer connections: io_uring is not available")
+        return
+    nodes = make_cluster(td, "uring", 18170, ("--uring",))
+    clients = []
+    try:
+        for n in nodes:
+            n.start()
+        leader = wait_for_leader(nodes)
+        put_all(leader, [1])
+        peer = leader.conn()
+        vote_rpc(peer, 0, (leader.nid + 1) % 3)  # stale term: only makes this a peer connection
+        writers = [leader.conn() for _ in range(64)]
+        for n in nodes:
+            if n is not leader:
+                n.kill()
+        # Without a quorum each write holds its ring thread for the client timeout
+        for i, c in enumerate(writers):
+            c.s.sendall(struct.pack(">HBBII", 0x5354, 1, OP_MUTATE, 1, len(mutate_pay(i + 10, 1))) + mutate_pay(i + 10, 1))
+        clients = writers + [peer]
+        time.sleep(1)
+        start = time.monotonic()
+        for _ in range(5):
+            vote_rpc(peer, 0, (leader.nid + 1) % 3)
+        took = time.monotonic() - start
+        assert took < 1.0, f"peer RPCs waited {took:.1f}s behind blocked client writes"
+    finally:
+        for c in clients:
+            c.close()
+        kill_all(nodes)
+    print("  [PASS] --uring: a peer connection is served while client writes block the rings")
+
+
+def main():
+    td = tempfile.mkdtemp(prefix="strata-raft-hard-")
+    try:
+        test_malformed_entry_refused(td)
+        test_standalone_data_refused(td)
+        test_deposed_leader_waits(td)
+        test_unreadable_or_damaged_snapshot_file(td)
+        so = build_slowsync(td)
+        if so:
+            test_snapshot_with_slow_follower_fsync(td, so)
+            test_snapshot_under_writes(td, so)
+            test_leader_applies_only_durable_entries(td, so)
+        else:
+            print("  [SKIP] slow-disk cases: gcc not found")
+        test_uring_peer_not_blocked_by_client_writes(td)
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+    print("ALL RAFT HARDENING TESTS PASSED!")
+
+
+if __name__ == "__main__":
+    main()

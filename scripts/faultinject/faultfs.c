@@ -18,6 +18,7 @@
  *           kill       die before the call
  *           killafter  die after performing the call
  *           torn       (pwrite) write half, then die
+ *           stall      sleep 2 s before the call; other calls proceed meanwhile
  *
  * Dying: with FAULTFS_POWERLOSS=1 everything not yet durable is discarded first (data
  * written since the file's last successful fsync/fdatasync, renames since the last
@@ -315,6 +316,12 @@ static long fail(int err, long ret) {
 static int injected(const char *action, long fail_ret, long *ret) {
     if (!action) return 0;
     if (!strcmp(action, "kill")) crash(powerloss);
+    if (!strcmp(action, "stall")) {
+        pthread_mutex_unlock(&mtx);
+        sleep(2);
+        pthread_mutex_lock(&mtx);
+        return 0;
+    }
     if (!strcmp(action, "err") || !strcmp(action, "errdrop")) {
         *ret = fail(EIO, fail_ret);
         return 1;

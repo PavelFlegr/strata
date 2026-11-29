@@ -52,6 +52,12 @@
   (return 0)
 )
 
+; Columns are 0 (key), 1 and 2; anything else would silently filter on the key, and
+; an unknown op would match every row.
+(fn view_filter_valid (col op)
+  (return (&& (>= col 0) (<= col 2) (>= op FLT_NONE) (<= op FLT_LE)))
+)
+
 (fn view_eval_filter (k0 k1 k2 col op val)
   (if (== op FLT_NONE) (return 1))
   (let v k0)
@@ -372,12 +378,10 @@
   (return removed)
 )
 
-; Replaces doc_id's postings with those of text. All or nothing: if the index fills
-; up midway the doc's postings are rolled back, so it is never partially searchable.
-; Returns 1 if indexed, 0 if the index is full (the doc is then not searchable).
-(fn fts_index_doc ((f FtsIndex) doc_id text tlen)
-  (fts_remove_doc f doc_id)
-  (let i 0)
+; Start of the next token (alnum run of length >= 2) at or after pos, or -1. Its
+; length is stored at out_len. Documents and queries are split the same way.
+(fn fts_next_token (text tlen pos out_len)
+  (let i pos)
   (while (< i tlen)
     (while (&& (< i tlen) (== (fts_is_alnum (load8 (+ text i))) 0))
       (set i (+ i 1))
@@ -386,18 +390,54 @@
     (while (&& (< i tlen) (!= (fts_is_alnum (load8 (+ text i))) 0))
       (set i (+ i 1))
     )
-    (let wlen (- i start))
-    (if (>= wlen 2)
+    (if (>= (- i start) 2)
       (do
-        (let th (fts_hash_token (+ text start) wlen))
-        (if (== (fts_add_posting f th doc_id) 0)
-          (do
-            (fts_remove_doc f doc_id)
-            (return 0)
-          )
-        )
+        (store64 out_len (- i start))
+        (return start)
       )
     )
+  )
+  (return -1)
+)
+
+; Replaces doc_id's postings with those of text. All or nothing: if the index fills
+; up midway the doc's postings are rolled back, so it is never partially searchable.
+; Returns 1 if indexed, 0 if the index is full (the doc is then not searchable).
+(fn fts_index_doc ((f FtsIndex) doc_id text tlen)
+  (fts_remove_doc f doc_id)
+  (let wlen (array 8 u8))
+  (let start (fts_next_token text tlen 0 wlen))
+  (while (>= start 0)
+    (let th (fts_hash_token (+ text start) (load64 wlen)))
+    (if (== (fts_add_posting f th doc_id) 0)
+      (do
+        (fts_remove_doc f doc_id)
+        (return 0)
+      )
+    )
+    (set start (fts_next_token text tlen (+ start (load64 wlen)) wlen))
+  )
+  (return 1)
+)
+
+(fn fts_doc_has_token ((f FtsIndex) doc_id tok_hash)
+  (let dslot (fts_doc_slot f doc_id))
+  (if (== (idx (arrow f doc_keys) dslot) 0) (return 0))
+  (let posting_idx (idx (arrow f doc_heads) dslot))
+  (while (!= posting_idx FTS_NONE)
+    (let p (struct FtsPosting) (idx (arrow f postings) posting_idx))
+    (if (== (arrow p token) tok_hash) (return 1))
+    (set posting_idx (arrow p next))
+  )
+  (return 0)
+)
+
+(fn fts_doc_has_all_tokens ((f FtsIndex) doc_id query qlen)
+  (let wlen (array 8 u8))
+  (let start (fts_next_token query qlen 0 wlen))
+  (while (>= start 0)
+    (if (== (fts_doc_has_token f doc_id (fts_hash_token (+ query start) (load64 wlen))) 0) (return 0))
+    (set start (fts_next_token query qlen (+ start (load64 wlen)) wlen))
   )
   (return 1)
 )
@@ -406,19 +446,27 @@
   (return (fts_search_term_db f query qlen -1 out_ids max_out))
 )
 
-; db_id -1 matches every doc; otherwise only doc ids whose top 16 bits (the server's
-; DB scope) equal db_id, filtered BEFORE the max_out cap so DBs can't starve each other.
+; Docs containing every token of query (none if it has no token). db_id -1 matches
+; every doc; otherwise only doc ids whose top 16 bits (the server's DB scope) equal
+; db_id, filtered BEFORE the max_out cap so DBs can't starve each other.
 (fn fts_search_term_db ((f FtsIndex) query qlen db_id out_ids max_out)
-  (let th (fts_hash_token query qlen))
+  (let wlen (array 8 u8))
+  (let first (fts_next_token query qlen 0 wlen))
+  (if (< first 0) (return 0))
+  ; A doc has at most one posting per token, so scanning the first token's
+  ; postings yields each candidate once
+  (let th (fts_hash_token (+ query first) (load64 wlen)))
   (let found 0)
   (let i 0)
   (while (&& (< i (arrow f count)) (< found max_out))
     (let p (struct FtsPosting) (idx (arrow f postings) i))
     (if (&& (!= (arrow p used) 0) (== (arrow p token) th))
       (if (|| (< db_id 0) (== (& (>>> (arrow p doc_id) 48) 0xFFFF) db_id))
-        (do
-          (store64 (+ out_ids (* found 8)) (arrow p doc_id))
-          (set found (+ found 1))
+        (if (== (fts_doc_has_all_tokens f (arrow p doc_id) query qlen) 1)
+          (do
+            (store64 (+ out_ids (* found 8)) (arrow p doc_id))
+            (set found (+ found 1))
+          )
         )
       )
     )

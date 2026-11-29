@@ -19,6 +19,7 @@
 (extern pwrite (fd buf count offset))
 (extern fdatasync (fd) -> i32)
 (extern fsync (fd) -> i32)
+(extern flock (fd operation) -> i32)
 (extern usleep (usec) -> i32)
 (extern mmap (addr length prot flags fd offset))
 (extern munmap (addr length) -> i32)
@@ -33,6 +34,8 @@
 (extern recvfrom (fd buf len flags src_addr addrlen))
 (extern sendto (fd buf len flags dst_addr addrlen))
 (extern shutdown (fd how) -> i32)
+(extern poll (fds nfds timeout_ms) -> i32)
+(extern getpeername (fd addr addrlen) -> i32)
 (extern signal (sig handler))
 (extern pthread_create (tid_out attr start_fn arg) -> i32)
 (extern pthread_detach (tid) -> i32)
@@ -70,6 +73,8 @@
 (const SO_BUSY_POLL 46)
 (const O_RDWR_CREAT 66)
 (const O_RDWR_CREAT_TRUNC 578)
+(const O_RDWR_CREAT_CLOEXEC 524354)
+(const LOCK_EX_NB 6)
 (const FILE_MODE 420)
 (const PROT_RW 3)
 (const MAP_SHARED 1)
@@ -90,6 +95,15 @@
 (const SHARD_IDX_BYTES 524288)
 (const BLOBS_CAP 32768)
 (const TTL_CAP 65536)
+; A blob/TTL log is compacted once it is past its floor and twice its live size
+(const BLOB_LOG_COMPACT_MIN 8388608)
+(const TTL_LOG_COMPACT_MIN 1048576)
+; Per shard: [blob bytes][blob slots][TTL slots][1 + newest freeing WAL record]
+(const PENDING_REC 32)
+(const PENDING_BLOB_BYTES 0)
+(const PENDING_BLOB_SLOTS 8)
+(const PENDING_TTL_SLOTS 16)
+(const PENDING_LSN1 24)
 (const BLOB_ARENA_CAP 33554432)
 (const MAX_DBS 64)
 (const DB_KEY_MASK 0x0000FFFFFFFFFFFF)
@@ -98,9 +112,41 @@
 (const TX_BUF_CAP 262144)
 (const MAX_SUBSCRIBERS 16)
 (const SUB_SEND_TIMEOUT_S 2)
-(const SUB_QUEUE_CAP 65536)
+; Must hold every delta of the largest write, PUT_BATCH_MAX_ROWS rewrites at 2
+; deltas of 56 bytes each (280000 bytes), with room for backlog: deltas are only
+; sent once the whole batch is durable.
+(const SUB_QUEUE_CAP 524288)
+; How often an idle subscribed connection looks for deltas left to send
+(const SUB_DRAIN_POLL_MS 20)
+(const MSG_NOSIGNAL 0x4000)
+(const MSG_DONTWAIT 0x40)
+(const POLLIN 1)
+(const POLLOUT 4)
+; poll results that recv() must handle: POLLIN | POLLERR | POLLHUP | POLLNVAL
+(const POLL_READ_EVENTS 57)
+(const SOCK_NONBLOCK 2048)
+; --max-connections / --unauth-timeout defaults. The connection limit leaves room
+; for data files under the common 1024 descriptor limit.
+(const DEFAULT_MAX_CONNECTIONS 512)
+(const DEFAULT_UNAUTH_TIMEOUT_S 10)
+; Connections from Raft peer addresses may exceed the limit by this many, so
+; clients filling it up can't cut a node off from its cluster
+(const RAFT_PEER_CONN_RESERVE 16)
+; /healthz: clients served at once, request buffer, and time allowed per client
+(const HZ_MAX_CLIENTS 64)
+(const HZ_REQ_CAP 1024)
+(const HZ_DEADLINE_MS 1000)
 ; Abandoned TXs are aborted after this much inactivity so they can't pin MVCC GC
 (const TX_IDLE_TIMEOUT_MS 30000)
+; ...and any TX is aborted this long after BEGIN, however busy: an old snapshot pins
+; every later TX's slot and versions
+(const TX_MAX_AGE_MS 60000)
+; Per-key change counters (hashed, so keys may share one: a spurious 409 at worst)
+(const ROW_VERSION_BUCKETS 65536)
+(const VIEW_ROW_LIMIT 1000)
+(const FTS_MAX_HITS 64)
+; Bounds the per-document work of a multi-word search
+(const FTS_MAX_QUERY_BYTES 1024)
 ; UDP is unauthenticated and spoofable: read-only ops only, replies capped to
 ; limit reflection amplification.
 (const UDP_MAX_REPLY 1400)
@@ -199,12 +245,17 @@
 (global SRV_PITR_SEQ 8)
 (global SRV_DATA_PATH 8)
 (global SRV_BLOB_FD 8)
+; 1 from just before the first blob is ever installed (startup replay included),
+; never reset. While 0, GET may answer from the row alone, without locks.
+(global SRV_BLOB_SEEN 8)
 (global SRV_BLOB_WP 8)
 (global SRV_SYNC_IO 8)
 (global SRV_LISTEN_FD 8)
 (global SRV_LISTEN_CLOSED 8)
 (global SRV_SHUTDOWN 8)
 (global SRV_EPOCH 8)
+; ROW_VERSION_BUCKETS i64 counters, in memory only (like the TXs that compare them)
+(global SRV_ROW_VERS 524288)
 (global SRV_SEQ 32)
 (global SRV_AUTH_SECRET 8)
 (global SRV_NONCE_SEQ 8)
@@ -215,15 +266,24 @@
 (global SRV_SUB_LOCKS 1024)
 (global SRV_SUB_QLOCKS 1024)
 (global SRV_SUB_QLEN 128)
-(global SRV_SUB_QBUF 1048576)
+(global SRV_SUB_QBUF 8388608)
 ; Per queued delta (parallel to SRV_SUB_QBUF, 56 bytes per delta): the shard and
-; absolute WAL record number of the row write it describes. 16 bytes x 1170 deltas
+; absolute WAL record number of the row write it describes. 16 bytes x 9362 deltas
 ; x 16 subscribers.
-(global SRV_SUB_QPOS 299520)
+(global SRV_SUB_QPOS 2396672)
 ; Per shard: absolute WAL record count known to be on disk (written by
 ; shard_commit_wal). One i64 store, so readers need no shard lock.
 (global SRV_SHARD_DURABLE_RECS 128)
-(global SRV_SUB_SBUF 1048576)
+(global SRV_SUB_SBUF 8388608)
+; What the staging buffer holds (guarded by the send lock): the fd it was staged
+; for, its length and how much has been written
+(global SRV_SUB_STAGE_FD 128)
+(global SRV_SUB_STAGE_LEN 128)
+(global SRV_SUB_STAGE_OFF 128)
+; Client connection limit and how long an unauthenticated one may stay idle
+(global SRV_CONN_COUNT 8)
+(global SRV_MAX_CONNS 8)
+(global SRV_UNAUTH_TIMEOUT_S 8)
 (global SRV_DIR_PATH 512)
 (global SRV_TXLOG_FD 8)
 (global SRV_REPLBASE_FD 8)
@@ -237,6 +297,16 @@
 ; holds a reservation because TX_BATCH runs under META_MTX.
 (global SRV_BLOB_RESERVED_BYTES 8)
 (global SRV_BLOB_RESERVED_SLOTS 8)
+; Blob/TTL room freed by a delete or replacement whose row WAL record may not be
+; durable yet (PENDING_REC per shard). A crash would undo that delete, so no other
+; write may use the room until then: replay must fit everything it recovers.
+; Guarded by META_RWLOCK (wrlock).
+(global SRV_PENDING_FREE 512)
+; Log sizes past which the blob/TTL log is compacted again
+(global SRV_BLOB_COMPACT_AT 8)
+(global SRV_TTL_COMPACT_AT 8)
+; Holds the exclusive flock on <data>.lock for the life of the process
+(global SRV_LOCK_FD 8)
 
 ; Cluster mode (Raft); uses the globals above
 (import "raft_cluster.lats")
@@ -374,6 +444,52 @@
   (memcpy SRV_DIR_PATH data_path slash)
   (store8 (+ SRV_DIR_PATH slash) 0)
   (return 0)
+)
+
+; Two servers on one data directory would overwrite each other's logs, so the first
+; thing a server does with it is take an exclusive lock. The fd is close-on-exec and
+; left open by raft_reexec: the lock is held until the exec itself, and the new image
+; takes it again.
+(fn lock_data_dir (data_path)
+  (let path (array 512 u8))
+  (snprintf path 512 "%s.lock" data_path 0 0)
+  (let fd (open path O_RDWR_CREAT_CLOEXEC FILE_MODE))
+  (if (< fd 0) (fatal_exit "cannot open the data directory lock file"))
+  (if (!= (flock fd LOCK_EX_NB) 0) (fatal_exit "data directory is locked: another server is using it"))
+  (store64 SRV_LOCK_FD fd)
+  (return 0)
+)
+
+(fn fsync_existing_file (path)
+  (let fd (open path 0 0))
+  (if (< fd 0) (return 0))
+  (if (!= (fsync fd) 0) (fatal_exit "fsync of a data file failed at startup"))
+  (close fd)
+  (return 1)
+)
+
+; A previous process may have died with writes still only in the page cache. Recovery
+; reads them as if they were on disk, so make that true before acting on them.
+(fn sync_recovered_state (data_path)
+  (if (== (load64 SRV_SYNC_IO) 0) (return 0))
+  (let path (array 512 u8))
+  (let f 0)
+  (while (< f SNAP_FILE_COUNT)
+    (fsync_existing_file (snap_file_path path SNAP_LIVE f))
+    (set f (+ f 1))
+  )
+  (snprintf path 512 "%s.txlog" data_path 0 0)
+  (fsync_existing_file path)
+  (snprintf path 512 "%s.pitr.seq" data_path 0 0)
+  (fsync_existing_file path)
+  (snprintf path 512 "%s.raft" data_path 0 0)
+  (fsync_existing_file path)
+  (snprintf path 512 "%s.raftlog" data_path 0 0)
+  (fsync_existing_file path)
+  (snprintf path 512 "%s.raftapply" data_path 0 0)
+  (fsync_existing_file path)
+  (if (== (fsync_data_dir) 0) (fatal_exit "fsync of the data directory failed at startup"))
+  (return 1)
 )
 
 ; --- Shard index storage ---------------------------------------------------
@@ -648,10 +764,13 @@
 )
 
 ; --- Blob / TTL logs ---------------------------------------------------------
-; Both are append-only logs replayed in order at startup:
+; Both are logs replayed in order at startup, appended to while running and rewritten
+; from the live entries when mostly dead (see meta_maybe_compact):
 ;   file header (16 B): magic + 0
-;   record header (48 B): [key][blen | exp_ms][lsn+1][k1][k2][kind]
+;   record header (48 B): [key][blen | exp_ms][lsn+1][k1][k2][kind u32][crc u32]
 ;   blob records are followed by blen data bytes.
+; The crc covers header and data (see meta_record_crc). Logs of the previous version
+; (same layout, crc always 0) are rewritten at startup.
 ; kind 0 = standalone. kind META_COUPLED_UPSERT / META_COUPLED_DELETE = side effect of
 ; the row write whose WAL record is at absolute position lsn of the key's shard, with
 ; the row's post-write (k1, k2). A coupled record is made durable no later than its
@@ -662,11 +781,26 @@
 ; (key = -1) so a reused WAL position can't revive them later.
 (const META_HDR 16)
 (const META_REC 48)
-(const BLOB_LOG_MAGIC 0x3330424F4C425453)
-(const TTL_LOG_MAGIC 0x333030544C545453)
+(const META_MAX_DATA 65536)
+(const BLOB_LOG_MAGIC 0x3430424F4C425453)
+(const TTL_LOG_MAGIC 0x343030544C545453)
+(const BLOB_LOG_MAGIC_V3 0x3330424F4C425453)
+(const TTL_LOG_MAGIC_V3 0x333030544C545453)
+(const META_FMT_LEGACY -1)
+(const META_FMT_EMPTY 0)
+(const META_FMT_CURRENT 1)
+(const META_FMT_NO_CRC 2)
 (const META_STANDALONE 0)
 (const META_COUPLED_UPSERT 1)
 (const META_COUPLED_DELETE 2)
+
+; CRC of a record: the data's CRC stands in the crc field while the header is summed.
+(fn meta_record_crc (hdr data dlen)
+  (let h (array 48 u8))
+  (memcpy h hdr META_REC)
+  (store32 (+ h 44) (crc32_ieee data dlen))
+  (return (crc32_ieee h META_REC))
+)
 
 (fn meta_record_write (fd wp_global key v lsn1 k1 k2 kind data dlen)
   (let wp (load64 wp_global))
@@ -676,7 +810,8 @@
   (store64 (+ hdr 16) lsn1)
   (store64 (+ hdr 24) k1)
   (store64 (+ hdr 32) k2)
-  (store64 (+ hdr 40) kind)
+  (store32 (+ hdr 40) kind)
+  (store32 (+ hdr 44) (meta_record_crc hdr data dlen))
   (if (|| (== (pwrite_all fd hdr META_REC wp) 0)
           (&& (> dlen 0) (== (pwrite_all fd data dlen (+ wp META_REC)) 0)))
     (do
@@ -722,19 +857,107 @@
   (return 1)
 )
 
+(fn pending_field (sid field)
+  (return (+ SRV_PENDING_FREE (* sid PENDING_REC) field))
+)
+
+; Caller holds META_RWLOCK (wrlock): the row write whose WAL record is at absolute
+; position lsn of shard sid freed this much blob/TTL room.
+(fn pending_free_add (sid lsn bytes blob_slots ttl_slots)
+  (store64 (pending_field sid PENDING_BLOB_BYTES) (+ (load64 (pending_field sid PENDING_BLOB_BYTES)) bytes))
+  (store64 (pending_field sid PENDING_BLOB_SLOTS) (+ (load64 (pending_field sid PENDING_BLOB_SLOTS)) blob_slots))
+  (store64 (pending_field sid PENDING_TTL_SLOTS) (+ (load64 (pending_field sid PENDING_TTL_SLOTS)) ttl_slots))
+  (if (> (+ lsn 1) (load64 (pending_field sid PENDING_LSN1))) (store64 (pending_field sid PENDING_LSN1) (+ lsn 1)))
+  (return 0)
+)
+
+(fn pending_free_total (field)
+  (let total 0)
+  (let s 0)
+  (while (< s NUM_SHARDS)
+    (set total (+ total (load64 (pending_field s field))))
+    (set s (+ s 1))
+  )
+  (return total)
+)
+
+; Caller holds META_RWLOCK (wrlock). Gives back the room of shards whose freeing row
+; writes are all on disk.
+(fn pending_free_release_durable ()
+  (let s 0)
+  (while (< s NUM_SHARDS)
+    (let lsn1 (load64 (pending_field s PENDING_LSN1)))
+    (if (&& (> lsn1 0) (>= (load64 (+ SRV_SHARD_DURABLE_RECS (* s 8))) lsn1))
+      (memset (pending_field s 0) 0 PENDING_REC)
+    )
+    (set s (+ s 1))
+  )
+  (return 0)
+)
+
+; Caller holds META_RWLOCK (wrlock). Out of room: flush the shards holding some back.
+; Safe under any shard locks, since shard_commit_wal takes only the group-commit and
+; meta-sync locks. A row write not yet appended to its WAL keeps its room pending.
+(fn pending_free_flush ()
+  (let s 0)
+  (while (< s NUM_SHARDS)
+    (if (> (load64 (pending_field s PENDING_LSN1)) 0)
+      (shard_commit_wal s (arrow (arrow (idx (arrow SHARDS_T slots) s) idx) wal_len))
+    )
+    (set s (+ s 1))
+  )
+  (return (pending_free_release_durable))
+)
+
+; Caller holds META_RWLOCK (wrlock). 0 if bytes of new blob data and new_slots new
+; keys fit beside the reserved and pending room, -4 (arena) or -1 (index) if not.
+(fn blobs_room (bytes new_slots)
+  (let usable_cap (- (arrow BLOBS_IDX arena_cap) (load64 SRV_BLOB_RESERVED_BYTES) (pending_free_total PENDING_BLOB_BYTES)))
+  (if (> (+ (arrow BLOBS_IDX arena_len) bytes) usable_cap) (blobs_compact_now))
+  (if (> (+ (arrow BLOBS_IDX arena_len) bytes) usable_cap) (return -4))
+  (if (&& (> new_slots 0)
+          (> (+ (arrow BLOBS_IDX len) new_slots (load64 SRV_BLOB_RESERVED_SLOTS) (pending_free_total PENDING_BLOB_SLOTS))
+             (arrow BLOBS_IDX capacity)))
+    (return -1)
+  )
+  (return 0)
+)
+
+; blobs_room, flushing rows to reclaim pending room if that is what it takes.
+(fn blobs_make_room (bytes new_slots)
+  (pending_free_release_durable)
+  (let room (blobs_room bytes new_slots))
+  (if (== room 0) (return 0))
+  (pending_free_flush)
+  (return (blobs_room bytes new_slots))
+)
+
 ; Caller holds META_RWLOCK (wrlock). Room reserved by an in-flight TX_BATCH
 ; (SRV_BLOB_RESERVED_*) is off limits; the batch clears its reservation before
 ; applying its own blobs. Returns < 0 if the blob doesn't fit.
 (fn blobs_upsert_with_compact (key data blen)
-  (let usable_cap (- (arrow BLOBS_IDX arena_cap) (load64 SRV_BLOB_RESERVED_BYTES)))
-  (if (> (+ (arrow BLOBS_IDX arena_len) blen) usable_cap) (blobs_compact_now))
-  (if (> (+ (arrow BLOBS_IDX arena_len) blen) usable_cap) (return -4))
-  (let reserved_slots (load64 SRV_BLOB_RESERVED_SLOTS))
-  (if (&& (> reserved_slots 0) (< (hash_lookup_slot BLOBS_IDX key) 0)
-          (> (+ (arrow BLOBS_IDX len) reserved_slots 1) (arrow BLOBS_IDX capacity)))
-    (return -1)
+  ; Every blob install comes through here. The flag is published before the blob,
+  ; hence before the row write it belongs to (see the GET paths).
+  (if (== (load64 SRV_BLOB_SEEN) 0)
+    (do
+      (store64 SRV_BLOB_SEEN 1)
+      (mfence)
+    )
   )
+  (let new_slots 0)
+  (if (< (hash_lookup_slot BLOBS_IDX key) 0) (set new_slots 1))
+  (let room (blobs_make_room blen new_slots))
+  (if (< room 0) (return room))
   (return (blobs_hash_upsert_blob BLOBS_IDX key data blen 0))
+)
+
+; 1 if key can be given a TTL (it has one, or a slot is free and not pending).
+(fn ttl_make_room (key)
+  (if (> (ttl_hash_lookup TTL_IDX key) 0) (return 1))
+  (pending_free_release_durable)
+  (if (< (+ (arrow TTL_IDX len) (pending_free_total PENDING_TTL_SLOTS)) (arrow TTL_IDX capacity)) (return 1))
+  (pending_free_flush)
+  (return (< (+ (arrow TTL_IDX len) (pending_free_total PENDING_TTL_SLOTS)) (arrow TTL_IDX capacity)))
 )
 
 (fn blobs_compact_now ()
@@ -778,59 +1001,202 @@
   (return 1)
 )
 
-; Returns 1 = current format, 0 = empty (header written), -1 = legacy headerless file.
-(fn meta_file_check (fd magic)
+; Returns a META_FMT_* value; an empty file gets its header written.
+(fn meta_file_check (fd magic old_magic)
   (let h (array 16 u8))
   (let r (pread_or_die fd h META_HDR 0))
   (if (<= r 0)
     (do
       (if (== (meta_file_init_header fd magic) 0) (fatal_exit "cannot initialise blob/TTL log"))
-      (return 0)
+      (return META_FMT_EMPTY)
     )
   )
-  (if (&& (== r META_HDR) (== (load64 h) magic)) (return 1))
-  (return -1)
+  (if (&& (== r META_HDR) (== (load64 h) magic)) (return META_FMT_CURRENT))
+  (if (&& (== r META_HDR) (== (load64 h) old_magic)) (return META_FMT_NO_CRC))
+  (return META_FMT_LEGACY)
 )
 
-; Rewrites a log from the in-memory table in the current format (tmp + rename), used
-; to migrate legacy files. Returns the new fd.
-(fn meta_file_rewrite (path fd magic is_blob)
+; Appends key's live blob or TTL to a log being rewritten. Returns 1 on success.
+(fn meta_rewrite_entry (nfd wpg key is_blob)
+  (if (== is_blob 0)
+    (return (meta_record_write nfd wpg key (ttl_hash_lookup TTL_IDX key) 0 0 0 META_STANDALONE 0 0))
+  )
+  (let lb (array 8 u8))
+  (let bp (blobs_hash_lookup_blob BLOBS_IDX key lb))
+  (return (meta_record_write nfd wpg key (load64 lb) 0 0 0 META_STANDALONE bp (load64 lb)))
+)
+
+; Appends every live entry. Full-text indexed blobs go first: when the index is full,
+; the docs it holds now are then the ones a replay of the new log indexes too.
+(fn meta_rewrite_entries (nfd wpg is_blob)
+  (let st (struct LgIndexState) TTL_IDX)
+  (if (!= is_blob 0) (set st BLOBS_IDX))
+  (let pass 0)
+  (while (< pass 2)
+    (let i 0)
+    (while (< i (arrow st capacity))
+      (let sk (load64 (+ (arrow st keys) (* i 8))))
+      (if (> sk 0)
+        (do
+          (let key (- sk 1))
+          (let this_pass 0)
+          (if (&& (!= is_blob 0) (== (idx (arrow SRV_FTS doc_keys) (fts_doc_slot SRV_FTS key)) 0)) (set this_pass 1))
+          (if (&& (== pass this_pass) (== (meta_rewrite_entry nfd wpg key is_blob) 0)) (return 0))
+        )
+      )
+      (set i (+ i 1))
+    )
+    (set pass (+ pass 1))
+  )
+  (return 1)
+)
+
+; Replaces a log with one holding just the in-memory table, in the current format
+; (new file, fsync, rename), so a crash leaves the old or the new log. Every row write
+; the table reflects must be durable, as the new records are standalone. Returns the
+; new fd and updates the append offset, or returns -1 with the old log still in place.
+; The caller excludes appends and closes fd.
+(fn meta_file_rewrite (path magic is_blob)
   (let tmp (array 520 u8))
   (snprintf tmp 520 "%s.new" path 0 0)
   (let nfd (open tmp O_RDWR_CREAT_TRUNC FILE_MODE))
-  (if (< nfd 0) (fatal_exit "cannot migrate blob/TTL log"))
-  (if (== (meta_file_init_header nfd magic) 0) (fatal_exit "cannot migrate blob/TTL log"))
+  (if (< nfd 0) (return -1))
   (let wpg (array 8 u8))
   (store64 wpg META_HDR)
+  (if (|| (== (meta_file_init_header nfd magic) 0)
+          (== (meta_rewrite_entries nfd wpg is_blob) 0)
+          (!= (fsync nfd) 0)
+          (!= (rename tmp path) 0))
+    (do
+      (close nfd)
+      (unlink tmp)
+      (return -1)
+    )
+  )
+  ; Appends go to the new file from here on; they would be lost with an undurable rename
+  (if (== (fsync_data_dir) 0) (fatal_exit "cannot make a rewritten blob/TTL log durable"))
+  (if (!= is_blob 0) (store64 SRV_BLOB_WP (load64 wpg)) (store64 SRV_TTL_WP (load64 wpg)))
+  (return nfd)
+)
+
+; Startup: upgrades a log of an older format.
+(fn meta_file_migrate (path fd magic is_blob)
+  (let nfd (meta_file_rewrite path magic is_blob))
+  (if (< nfd 0) (fatal_exit "cannot migrate blob/TTL log"))
+  (close fd)
+  (return nfd)
+)
+
+; --- Startup replay of the blob / TTL logs ---
+
+; Size the live entries would take in a freshly rewritten log.
+(fn meta_live_log_bytes (is_blob)
   (let st (struct LgIndexState) TTL_IDX)
   (if (!= is_blob 0) (set st BLOBS_IDX))
+  (let total (+ META_HDR (* (arrow st len) META_REC)))
+  (if (!= is_blob 0)
+    (do
+      (let i 0)
+      (while (< i (arrow st capacity))
+        (if (> (load64 (+ (arrow st keys) (* i 8))) 0)
+          (set total (+ total (& (load64 (+ (arrow st vals) (* i 8))) 0xFFFFFF)))
+        )
+        (set i (+ i 1))
+      )
+    )
+  )
+  (return total)
+)
+
+(fn meta_record_header_zero (hdr)
   (let i 0)
-  (while (< i (arrow st capacity))
-    (let sk (load64 (+ (arrow st keys) (* i 8))))
-    (if (> sk 0)
+  (while (< i META_REC)
+    (if (!= (load64 (+ hdr i)) 0) (return 0))
+    (set i (+ i 8))
+  )
+  (return 1)
+)
+
+; 1 if some intact record with a CRC starts at or after byte `from` of the n bytes at
+; tail (record boundaries are unknown past a damaged one).
+(fn meta_valid_record_follows (tail from n is_blob)
+  (let pos from)
+  (while (<= (+ pos META_REC) n)
+    (let hdr (+ tail pos))
+    (if (<= (load32 (+ hdr 40)) META_COUPLED_DELETE)
       (do
-        (let key (- sk 1))
-        (if (!= is_blob 0)
-          (do
-            (let lb (array 8 u8))
-            (let bp (blobs_hash_lookup_blob BLOBS_IDX key lb))
-            (if (== (meta_record_write nfd wpg key (load64 lb) 0 0 0 META_STANDALONE bp (load64 lb)) 0)
-              (fatal_exit "cannot migrate blob log")
-            )
-          )
-          (if (== (meta_record_write nfd wpg key (ttl_hash_lookup TTL_IDX key) 0 0 0 META_STANDALONE 0 0) 0)
-            (fatal_exit "cannot migrate TTL log")
-          )
+        (let dlen 0)
+        (if (!= is_blob 0) (set dlen (load64 (+ hdr 8))))
+        (if (&& (>= dlen 0) (<= dlen META_MAX_DATA) (<= (+ pos META_REC dlen) n)
+                (== (load32 (+ hdr 44)) (meta_record_crc hdr (+ hdr META_REC) dlen)))
+          (return 1)
         )
       )
     )
-    (set i (+ i 1))
+    (set pos (+ pos 1))
   )
-  (if (|| (!= (fsync nfd) 0) (!= (rename tmp path) 0)) (fatal_exit "cannot migrate blob/TTL log"))
-  (fsync_data_dir)
-  (close fd)
-  (if (!= is_blob 0) (store64 SRV_BLOB_WP (load64 wpg)) (store64 SRV_TTL_WP (load64 wpg)))
-  (return nfd)
+  (return 0)
+)
+
+(fn meta_log_corrupt (path off)
+  (printf "[strata-lats] FATAL: %s corrupt at byte %lld with data after it; refusing to truncate (inspect/restore it)\n" path off 0 0)
+  (fflush 0)
+  (exit 1)
+  (return 0)
+)
+
+; The record at off is damaged. As for the shard WALs, it is the torn tail unless an
+; intact record follows (searched from `from` bytes past off), which would be lost too.
+(fn meta_check_torn_tail (fd path off from is_blob)
+  (let n (- (lseek fd 0 2) off))
+  (let tail (calloc 1 (+ n 1)))
+  (if (== tail 0) (fatal_exit "cannot check the end of a blob/TTL log"))
+  (pread_or_die fd tail n off)
+  (if (== (meta_valid_record_follows tail from n is_blob) 1) (meta_log_corrupt path off))
+  (free tail)
+  (return 0)
+)
+
+; Reads the record at off into hdr and buf. Returns its data length, or -1 at the end
+; of the log (including a torn tail, which the caller truncates). Corruption is fatal.
+; A zero-filled stretch is space allocated by an append that never completed. In logs
+; without CRCs an all-zero header also spells "delete key 0", so there it ends the log
+; only if nothing but zeros follows.
+(fn meta_record_read (fd path off hdr buf fmt is_blob)
+  (if (!= (pread_or_die fd hdr META_REC off) META_REC) (return -1))
+  (if (== (meta_record_header_zero hdr) 1)
+    (if (|| (== fmt META_FMT_CURRENT) (== (file_zero_from fd off buf META_MAX_DATA) 1)) (return -1))
+  )
+  (let dlen 0)
+  (if (!= is_blob 0) (set dlen (load64 (+ hdr 8))))
+  (if (|| (< dlen 0) (> dlen META_MAX_DATA))
+    (do
+      ; Without CRCs the records after a bad length can't be found at all
+      (if (!= fmt META_FMT_CURRENT) (meta_log_corrupt path off))
+      (meta_check_torn_tail fd path off 1 is_blob)
+      (return -1)
+    )
+  )
+  ; A record whose data runs past EOF is the torn tail itself
+  (if (&& (> dlen 0) (!= (pread_or_die fd buf dlen (+ off META_REC)) dlen)) (return -1))
+  ; A cancelled record (key -1) no longer matches its CRC and is skipped anyway
+  (if (&& (== fmt META_FMT_CURRENT) (!= (load64 hdr) -1) (!= (load32 (+ hdr 44)) (meta_record_crc hdr buf dlen)))
+    (do
+      ; Search past this record, whose data may itself look like log records
+      (meta_check_torn_tail fd path off (+ META_REC dlen) is_blob)
+      (return -1)
+    )
+  )
+  (return dlen)
+)
+
+; A replay that doesn't fit would silently lose an acknowledged write.
+(fn ttl_replay (key exp)
+  (if (<= exp 0)
+    (ttl_hash_delete TTL_IDX key)
+    (if (< (ttl_hash_upsert TTL_IDX key exp 0) 0) (fatal_exit "TTL table full while replaying the TTL log"))
+  )
+  (return 0)
 )
 
 (fn recover_ttls_legacy (fd)
@@ -839,7 +1205,7 @@
   (while (== (pread_or_die fd rec 16 off) 16)
     (let k (load64 (+ rec 0)))
     (let exp (load64 (+ rec 8)))
-    (if (<= exp 0) (ttl_hash_delete TTL_IDX k) (ttl_hash_upsert TTL_IDX k exp 0))
+    (ttl_replay k exp)
     (set off (+ off 16))
   )
   (return 0)
@@ -848,43 +1214,55 @@
 (fn recover_ttls_from_disk (path)
   (let fd (load64 SRV_TTL_FD))
   (if (< fd 0) (return 0))
-  (let fmt (meta_file_check fd TTL_LOG_MAGIC))
-  (if (== fmt -1)
+  (let fmt (meta_file_check fd TTL_LOG_MAGIC TTL_LOG_MAGIC_V3))
+  (if (== fmt META_FMT_LEGACY)
     (do
       (recover_ttls_legacy fd)
-      (store64 SRV_TTL_FD (meta_file_rewrite path fd TTL_LOG_MAGIC 0))
+      (store64 SRV_TTL_FD (meta_file_migrate path fd TTL_LOG_MAGIC 0))
       (return 0)
     )
   )
   (let off META_HDR)
   (let rec (array 48 u8))
+  ; Scratch for meta_record_read (TTL records carry no data)
+  (let tmp (calloc 1 META_MAX_DATA))
   (let cnt 0)
-  (while (== (pread_or_die fd rec META_REC off) META_REC)
+  (while (== (meta_record_read fd path off rec tmp fmt 0) 0)
     (let k (load64 (+ rec 0)))
-    (let exp (load64 (+ rec 8)))
     (if (>= k 0)
-      (if (== (meta_record_torn k (load64 (+ rec 16)) (load64 (+ rec 24)) (load64 (+ rec 32)) (load64 (+ rec 40))) 1)
+      (if (== (meta_record_torn k (load64 (+ rec 16)) (load64 (+ rec 24)) (load64 (+ rec 32)) (load32 (+ rec 40))) 1)
         (meta_record_cancel fd off)
         (do
-          (if (<= exp 0) (ttl_hash_delete TTL_IDX k) (ttl_hash_upsert TTL_IDX k exp 0))
+          (ttl_replay k (load64 (+ rec 8)))
           (set cnt (+ cnt 1))
         )
       )
     )
     (set off (+ off META_REC))
   )
-  ; Drop a torn tail so the next append starts on a record boundary
-  (if (!= (ftruncate fd off) 0) (fatal_exit "cannot truncate the TTL log"))
-  (store64 SRV_TTL_WP off)
+  (free tmp)
+  (if (== fmt META_FMT_NO_CRC)
+    (store64 SRV_TTL_FD (meta_file_migrate path fd TTL_LOG_MAGIC 0))
+    (do
+      ; Drop a torn tail so the next append starts on a record boundary
+      (if (!= (ftruncate fd off) 0) (fatal_exit "cannot truncate the TTL log"))
+      (store64 SRV_TTL_WP off)
+    )
+  )
   (return cnt)
 )
 
 ; Startup replay of one blob log record. The FTS index is in-memory only and is
 ; rebuilt by replaying its updates in log order, which is the order they were
 ; applied live (both happen under META_RWLOCK). So the rebuilt index is exactly the
-; live one, including which docs were left out because it was full.
+; live one, including which docs were left out because it was full (after a log
+; rewrite, see meta_rewrite_entries, a left-out doc may get indexed if it now fits).
+; Room freed by a not-yet-durable delete is never reused (SRV_PENDING_FREE), so what
+; replay recovers always fits; if not, starting would lose an acknowledged blob.
 (fn blob_replay_upsert (key data blen)
-  (blobs_upsert_with_compact key data blen)
+  (if (< (blobs_upsert_with_compact key data blen) 0)
+    (fatal_exit "blob store full while replaying the blob log")
+  )
   (if (== (fts_index_doc SRV_FTS key data blen) 0) (atomic_add64 SRV_FTS_REJECTED 1))
   (return 0)
 )
@@ -934,42 +1312,25 @@
 (fn recover_blobs_from_disk (path)
   (let fd (load64 SRV_BLOB_FD))
   (if (< fd 0) (return 0))
-  (let tmp (calloc 1 65536))
-  (let fmt (meta_file_check fd BLOB_LOG_MAGIC))
-  (if (== fmt -1)
+  (let tmp (calloc 1 META_MAX_DATA))
+  (let fmt (meta_file_check fd BLOB_LOG_MAGIC BLOB_LOG_MAGIC_V3))
+  (if (== fmt META_FMT_LEGACY)
     (do
       (recover_blobs_legacy fd tmp)
       (free tmp)
-      (store64 SRV_BLOB_FD (meta_file_rewrite path fd BLOB_LOG_MAGIC 1))
+      (store64 SRV_BLOB_FD (meta_file_migrate path fd BLOB_LOG_MAGIC 1))
       (return 0)
     )
   )
   (let off META_HDR)
   (let hdr (array 48 u8))
   (let cnt 0)
-  (while (== (pread_or_die fd hdr META_REC off) META_REC)
+  (while (== 1 1)
+    (let blen (meta_record_read fd path off hdr tmp fmt 1))
+    (if (< blen 0) (break))
     (let key (load64 (+ hdr 0)))
-    (let blen (load64 (+ hdr 8)))
-    (if (|| (< blen 0) (> blen 65536))
-      (do
-        ; The record length is unknown, so nothing after it can be parsed. Only a
-        ; zero-filled tail (space allocated by an append that never completed) is
-        ; torn; anything else is corruption that may sit in front of acked records,
-        ; and truncating would silently discard them.
-        (if (== (file_zero_from fd off tmp 65536) 0)
-          (do
-            (printf "[strata-lats] FATAL: blob log %s corrupt at byte %lld (bad record length) with data after it; refusing to truncate (inspect/restore it)\n" path off 0 0)
-            (fflush 0)
-            (exit 1)
-          )
-        )
-        (break)
-      )
-    )
-    ; A record whose data runs past EOF is the torn tail itself
-    (if (&& (> blen 0) (!= (pread_or_die fd tmp blen (+ off META_REC)) blen)) (break))
     (if (>= key 0)
-      (if (== (meta_record_torn key (load64 (+ hdr 16)) (load64 (+ hdr 24)) (load64 (+ hdr 32)) (load64 (+ hdr 40))) 1)
+      (if (== (meta_record_torn key (load64 (+ hdr 16)) (load64 (+ hdr 24)) (load64 (+ hdr 32)) (load32 (+ hdr 40))) 1)
         (meta_record_cancel fd off)
         (do
           (if (== blen 0)
@@ -983,10 +1344,99 @@
     (set off (+ off META_REC blen))
   )
   (free tmp)
-  ; Truncate any torn/stale tail bytes past the last complete record
-  (if (!= (ftruncate fd off) 0) (fatal_exit "cannot truncate the blob log"))
-  (store64 SRV_BLOB_WP off)
+  (if (== fmt META_FMT_NO_CRC)
+    (store64 SRV_BLOB_FD (meta_file_migrate path fd BLOB_LOG_MAGIC 1))
+    (do
+      ; Truncate any torn/stale tail bytes past the last complete record
+      (if (!= (ftruncate fd off) 0) (fatal_exit "cannot truncate the blob log"))
+      (store64 SRV_BLOB_WP off)
+    )
+  )
   (return cnt)
+)
+
+; --- Blob / TTL log compaction ---
+
+(fn meta_compact_threshold (live_bytes floor)
+  (if (> (* 2 live_bytes) floor) (return (* 2 live_bytes)))
+  (return floor)
+)
+
+(fn meta_compaction_due ()
+  (return (|| (> (load64 SRV_BLOB_WP) (load64 SRV_BLOB_COMPACT_AT))
+              (> (load64 SRV_TTL_WP) (load64 SRV_TTL_COMPACT_AT))))
+)
+
+; Rewrites one log if it is past its threshold and at least half dead. On failure
+; (e.g. disk full) the old log stays in use and the next attempt waits until it has
+; doubled. Caller excludes appends and meta_sync.
+(fn meta_compact_log (suffix magic is_blob floor fd_global wp_global at_global)
+  (let old_size (load64 wp_global))
+  (if (<= old_size (load64 at_global)) (return 0))
+  (let threshold (meta_compact_threshold (meta_live_log_bytes is_blob) floor))
+  (if (<= old_size threshold)
+    (do
+      ; The live data grew: nothing worth rewriting yet
+      (store64 at_global threshold)
+      (return 0)
+    )
+  )
+  (let path (array 512 u8))
+  (snprintf path 512 "%s.%s" (load64 SRV_DATA_PATH) suffix 0)
+  (let nfd (meta_file_rewrite path magic is_blob))
+  (if (< nfd 0)
+    (do
+      (printf "[strata-lats] could not compact %s; keeping the old log\n" path 0 0 0)
+      (store64 at_global (* 2 old_size))
+    )
+    (do
+      (close (load64 fd_global))
+      (store64 fd_global nfd)
+      (store64 at_global (meta_compact_threshold (load64 wp_global) floor))
+      (printf "[strata-lats] compacted %s from %lld to %lld bytes\n" path old_size (load64 wp_global) 0)
+    )
+  )
+  (fflush 0)
+  (return 1)
+)
+
+; Compacts whichever log is mostly dead records. Caller holds no lock.
+;
+; The rewritten records are standalone (never undone), so every row write behind them
+; must be durable and none half done: META_MTX (no TX/batch with a live intent record,
+; no Raft snapshot copying the logs) and every shard rdlock (no writer between its
+; blob/TTL records and its row) are held, and the WALs flushed. META_RWLOCK (rdlock)
+; stops appends while GETs keep reading; the meta-sync lock covers the fd swap.
+(fn meta_maybe_compact ()
+  (if (! (meta_compaction_due)) (return 0))
+  (pthread_mutex_lock META_MTX)
+  ; Another request may have compacted while this one waited
+  (if (! (meta_compaction_due))
+    (do
+      (pthread_mutex_unlock META_MTX)
+      (return 0)
+    )
+  )
+  (let s 0)
+  (while (< s NUM_SHARDS)
+    (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) s))
+    (pthread_rwlock_rdlock (arrow sh rwlock))
+    (shard_commit_wal s (arrow (arrow sh idx) wal_len))
+    (set s (+ s 1))
+  )
+  (pthread_rwlock_rdlock META_RWLOCK)
+  (pthread_mutex_lock SRV_META_SYNC_MTX)
+  (meta_compact_log "blobs" BLOB_LOG_MAGIC 1 BLOB_LOG_COMPACT_MIN SRV_BLOB_FD SRV_BLOB_WP SRV_BLOB_COMPACT_AT)
+  (meta_compact_log "ttls" TTL_LOG_MAGIC 0 TTL_LOG_COMPACT_MIN SRV_TTL_FD SRV_TTL_WP SRV_TTL_COMPACT_AT)
+  (pthread_mutex_unlock SRV_META_SYNC_MTX)
+  (pthread_rwlock_unlock META_RWLOCK)
+  (set s 0)
+  (while (< s NUM_SHARDS)
+    (pthread_rwlock_unlock (arrow (idx (arrow SHARDS_T slots) s) rwlock))
+    (set s (+ s 1))
+  )
+  (pthread_mutex_unlock META_MTX)
+  (return 1)
 )
 
 (fn shard_needs_grow ((sh ShardSlot) extra)
@@ -1059,13 +1509,18 @@
     (if (== (persist_blob_record id data blen (+ lsn 1) k1 k2 META_COUPLED_UPSERT) 0)
       (do
         (set rc 500)
+        ; Putting the old blob back takes no new room, so it bypasses the room checks
+        (blobs_hash_delete BLOBS_IDX id)
         (if (!= old_copy 0)
-          (blobs_upsert_with_compact id old_copy old_len)
-          (blobs_hash_delete BLOBS_IDX id)
+          (do
+            (blobs_compact_now)
+            (blobs_hash_upsert_blob BLOBS_IDX id old_copy old_len 0)
+          )
         )
       )
     )
   )
+  (if (&& (== rc 0) (!= old_ptr 0)) (pending_free_add (shard_for_key id) lsn old_len 0 0))
   (if (!= old_copy 0) (free old_copy))
   (return rc)
 )
@@ -1107,19 +1562,48 @@
   (return ready)
 )
 
+; Caller holds the slot's send lock. Bytes taken off the queue for fd but not yet
+; written. They may start in the middle of a delta.
+(fn sub_staged_bytes (slot fd)
+  (if (!= (load64 (+ SRV_SUB_STAGE_FD (* slot 8))) fd) (return 0))
+  (return (- (load64 (+ SRV_SUB_STAGE_LEN (* slot 8))) (load64 (+ SRV_SUB_STAGE_OFF (* slot 8)))))
+)
+
+; Caller holds the slot's send lock. Writes fd's staged bytes; returns 1 once none
+; are left, 0 if send() took no more (flags decide whether it waits).
+(fn sub_send_staged (slot fd flags)
+  (while (> (sub_staged_bytes slot fd) 0)
+    (let off (load64 (+ SRV_SUB_STAGE_OFF (* slot 8))))
+    (let w (send fd (+ SRV_SUB_SBUF (* slot SUB_QUEUE_CAP) off) (sub_staged_bytes slot fd) flags))
+    (if (<= w 0) (return 0))
+    (store64 (+ SRV_SUB_STAGE_OFF (* slot 8)) (+ off w))
+  )
+  (return 1)
+)
+
 ; Caller holds the slot's send lock. Writes the durable queued deltas without
-; blocking; a subscriber whose socket buffer is full is disconnected.
+; blocking. What the socket won't take stays staged for a later flush; only a
+; subscriber whose queue overflows is disconnected (queue_delta). Returns 1 if
+; staged bytes are left over.
 (fn sub_flush_locked (slot)
   (let ql (sub_queue_lock slot))
   (pthread_mutex_lock ql)
+  (let sfd (load64 (+ SRV_SUB_FDS (* slot 8))))
+  (pthread_mutex_unlock ql)
+  (if (<= sfd 0) (return 0))
+  ; The fd can't be closed meanwhile: the connection unregisters under the send lock
+  (if (== (sub_send_staged slot sfd MSG_DONTWAIT_NOSIGNAL) 0) (return 1))
+  (pthread_mutex_lock ql)
   (let qlen (load64 (+ SRV_SUB_QLEN (* slot 8))))
   (let n (sub_ready_bytes_locked slot))
-  (let sfd (load64 (+ SRV_SUB_FDS (* slot 8))))
-  (let stage (+ SRV_SUB_SBUF (* slot SUB_QUEUE_CAP)))
+  (if (!= (load64 (+ SRV_SUB_FDS (* slot 8))) sfd) (set n 0))
   (let qbuf (+ SRV_SUB_QBUF (* slot SUB_QUEUE_CAP)))
   (if (> n 0)
     (do
-      (memcpy stage qbuf n)
+      (memcpy (+ SRV_SUB_SBUF (* slot SUB_QUEUE_CAP)) qbuf n)
+      (store64 (+ SRV_SUB_STAGE_FD (* slot 8)) sfd)
+      (store64 (+ SRV_SUB_STAGE_LEN (* slot 8)) n)
+      (store64 (+ SRV_SUB_STAGE_OFF (* slot 8)) 0)
       ; Keep the not-yet-durable tail queued, in order
       (if (> qlen n)
         (do
@@ -1127,26 +1611,12 @@
           (memmove (sub_delta_pos slot 0) (sub_delta_pos slot (udiv n 56)) (* (udiv (- qlen n) 56) 16))
         )
       )
+      (store64 (+ SRV_SUB_QLEN (* slot 8)) (- qlen n))
     )
   )
-  (store64 (+ SRV_SUB_QLEN (* slot 8)) (- qlen n))
   (pthread_mutex_unlock ql)
-  (if (|| (<= n 0) (<= sfd 0)) (return 0))
-  ; The fd can't be closed meanwhile: the connection unregisters under the send lock
-  (let off 0)
-  (while (< off n)
-    (let w (send sfd (+ stage off) (- n off) MSG_DONTWAIT_NOSIGNAL))
-    (if (<= w 0)
-      (do
-        (pthread_mutex_lock ql)
-        (if (== (load64 (+ SRV_SUB_FDS (* slot 8))) sfd) (sub_disconnect_locked slot))
-        (pthread_mutex_unlock ql)
-        (return 0)
-      )
-    )
-    (set off (+ off w))
-  )
-  (return 0)
+  (if (<= n 0) (return 0))
+  (return (== (sub_send_staged slot sfd MSG_DONTWAIT_NOSIGNAL) 0))
 )
 
 ; Queued deltas that are ready to send (their row writes are durable).
@@ -1160,13 +1630,14 @@
 
 ; Flushes the queue if nobody holds the send lock. If the connection is mid-send it
 ; flushes the queue itself before releasing the lock, so publishers never block.
+; A full socket is left to the connection's own thread (sub_wait_readable).
 (fn sub_try_flush (slot)
   (while (== 1 1)
     (if (!= (pthread_mutex_trylock (sub_send_lock slot)) 0) (return 0))
-    (sub_flush_locked slot)
+    (let blocked (sub_flush_locked slot))
     (pthread_mutex_unlock (sub_send_lock slot))
     ; A delta queued after our flush whose publisher lost the trylock race is ours
-    (if (== (sub_queue_pending slot) 0) (return 0))
+    (if (|| (== blocked 1) (== (sub_queue_pending slot) 0)) (return 0))
   )
   (return 0)
 )
@@ -1221,6 +1692,16 @@
   (return 0)
 )
 
+(fn row_version_slot (key)
+  (return (+ SRV_ROW_VERS (* (& (storage_hash64 key) (- ROW_VERSION_BUCKETS 1)) 8)))
+)
+
+; Caller holds the key's shard lock. 1 if the row exists and its TTL hasn't passed.
+(fn row_live_locked (key (sh ShardSlot) now)
+  (if (== (posts_hash_lookup (arrow sh idx) key) -1) (return 0))
+  (return (== (key_ttl_expired key now) 0))
+)
+
 ; Called right after a row write is applied, with the key's shard wrlock still held:
 ; writes to one key are serialised by that lock, so their deltas are queued in apply
 ; order (publishing after the unlock let concurrent writes reach subscribers out of
@@ -1236,6 +1717,9 @@
   (if (&& is_delete (! had_row)) (return 0))
   (atomic_add64 SRV_EPOCH 1)
   (if (&& had_row (! is_delete) (== old_k1 new_k1) (== old_k2 new_k2)) (return 0))
+  ; The row changed: TXs that read it before can no longer commit (even if a later
+  ; write restores the value they saw)
+  (atomic_add64 (row_version_slot key) 1)
   (let db_id (key_db_id key))
   (let raw_id (unscope_key key))
   (let sid (shard_for_key key))
@@ -1284,23 +1768,48 @@
   (k2 i64)
   (bptr ptr)
   (blen i64)
+  ; Delete only the row: set by intent replay when the batch restores the same blob
+  (keep_blob i64)
+  ; A PATCH's column entries (11 bytes each), merged into the row when applied
+  (cols ptr)
+  (col_cnt i64)
 )
 
-; Parses and validates one mutate frame without side effects. Returns 1 if valid.
+; Whether a row may be stored: k1 is non-negative and every CHECK constraint holds.
+(fn row_values_allowed (db_id raw_id k1 k2)
+  (if (< k1 0) (return 0))
+  (if (== (arrow SRV_CONS count) 0) (return 1))
+  (return (constraints_check_row SRV_CONS db_id 0 raw_id k1 k2))
+)
+
+; Parses and validates one mutate frame without side effects:
+;   [kind u8][rel_id u32][key i64][col_count u16]
+;   ([col u16][op u8][value i64])*  [blob_len u16][blob]      (blob part optional)
+; UPSERT stores columns 1 and 2 (absent ones become 0). PATCH changes only the listed
+; columns of an existing row: op SET replaces the value, op ADD adds to it, applied in
+; frame order. Returns 0 if valid, 400 for a malformed frame (truncated, unknown kind
+; or op, out-of-domain key, ADD outside a PATCH, PATCH of a column other than 1 or 2)
+; or 409 for refused values (negative k1, CHECK constraint). A PATCH's values can only
+; be checked once merged (see patch_merge).
 (fn parse_mutate_frame (payload plen db_id (m MutateReq))
-  (if (< plen 15) (return 0))
+  (if (< plen 15) (return 400))
   (let mkind (load8 (+ payload 0)))
+  (if (&& (!= mkind MUT_UPSERT) (!= mkind MUT_PATCH) (!= mkind MUT_DELETE)) (return 400))
   (let raw_id (wire_read_i64 payload 5))
-  (if (== (key_valid_for_db db_id raw_id) 0) (return 0))
+  (if (== (key_valid_for_db db_id raw_id) 0) (return 400))
   (let col_cnt (wire_read_u16 payload 13))
   (let pos 15)
   (let k1 0)
   (let k2 0)
   (let ci 0)
   (while (< ci col_cnt)
-    (if (> (+ pos 11) plen) (return 0))
+    (if (> (+ pos 11) plen) (return 400))
     (let col (wire_read_u16 payload pos))
+    (let col_op (load8 (+ payload pos 2)))
     (let v (wire_read_i64 payload (+ pos 3)))
+    (if (&& (!= col_op PATCH_SET) (!= col_op PATCH_ADD)) (return 400))
+    (if (&& (== col_op PATCH_ADD) (!= mkind MUT_PATCH)) (return 400))
+    (if (&& (== mkind MUT_PATCH) (!= col 1) (!= col 2)) (return 400))
     (if (== col 1) (set k1 v))
     (if (== col 2) (set k2 v))
     (set pos (+ pos 11))
@@ -1312,18 +1821,11 @@
     (do
       (set blen (wire_read_u16 payload pos))
       (set pos (+ pos 2))
-      (if (> (+ pos blen) plen) (return 0))
+      (if (> (+ pos blen) plen) (return 400))
       (set bptr (+ payload pos))
     )
   )
-  (if (!= mkind MUT_DELETE)
-    (do
-      (if (< k1 0) (return 0))
-      (if (&& (> (arrow SRV_CONS count) 0) (== (constraints_check_row SRV_CONS db_id 0 raw_id k1 k2) 0))
-        (return 0)
-      )
-    )
-  )
+  (if (&& (== mkind MUT_UPSERT) (== (row_values_allowed db_id raw_id k1 k2) 0)) (return 409))
   (set (arrow m kind) mkind)
   (set (arrow m raw_id) raw_id)
   (set (arrow m id) (scope_key db_id raw_id))
@@ -1331,6 +1833,91 @@
   (set (arrow m k2) k2)
   (set (arrow m bptr) bptr)
   (set (arrow m blen) blen)
+  (set (arrow m keep_blob) 0)
+  (set (arrow m cols) (+ payload 15))
+  (set (arrow m col_cnt) col_cnt)
+  (return 0)
+)
+
+; Merges a PATCH's columns into the row (k1, k2) and turns m into the UPSERT of the
+; result, so everything downstream (WAL, intent record, Raft redo record) sees only
+; absolute values and can be replayed. Returns 0, or 409 if an ADD overflows or the
+; merged row is not allowed. An upsert keeps the row's blob unless it carries one and
+; clears its TTL, so a PATCH does too.
+(fn patch_merge ((m MutateReq) db_id k1 k2)
+  (let i 0)
+  (while (< i (arrow m col_cnt))
+    (let entry (+ (arrow m cols) (* i 11)))
+    (let col (wire_read_u16 entry 0))
+    (let v (wire_read_i64 entry 3))
+    (let old k2)
+    (if (== col 1) (set old k1))
+    (if (== (load8 (+ entry 2)) PATCH_ADD)
+      (do
+        (let sum (+ old v))
+        (if (|| (&& (> v 0) (< sum old)) (&& (< v 0) (> sum old))) (return 409))
+        (set v sum)
+      )
+    )
+    (if (== col 1) (set k1 v) (set k2 v))
+    (set i (+ i 1))
+  )
+  (if (== (row_values_allowed db_id (arrow m raw_id) k1 k2) 0) (return 409))
+  (set (arrow m kind) MUT_UPSERT)
+  (set (arrow m k1) k1)
+  (set (arrow m k2) k2)
+  (return 0)
+)
+
+; Caller holds the key's shard wrlock, so no write can slip in between this read and
+; the apply step. A missing or expired row can't be patched: 404.
+(fn patch_resolve_from_shard ((m MutateReq) (sh ShardSlot) db_id)
+  (let id (arrow m id))
+  (if (== (row_live_locked id sh (op_clock_ms)) 0) (return 404))
+  (return (patch_merge m db_id (posts_hash_lookup (arrow sh idx) id) (posts_hash_lookup_aux (arrow sh idx) id)))
+)
+
+; Bytes mutate_encode writes for an UPSERT or DELETE.
+(fn mutate_encoded_len ((m MutateReq))
+  (if (== (arrow m kind) MUT_DELETE) (return 15))
+  (if (== (arrow m blen) 0) (return 37))
+  (return (+ 39 (arrow m blen)))
+)
+
+; Writes a resolved (UPSERT or DELETE) request back in wire form. Returns its length.
+(fn mutate_encode ((m MutateReq) dst)
+  (store8 dst (arrow m kind))
+  (wire_put_u32 dst 1 0)
+  (wire_put_i64 dst 5 (arrow m raw_id))
+  (if (== (arrow m kind) MUT_DELETE)
+    (do
+      (wire_put_u16 dst 13 0)
+      (return 15)
+    )
+  )
+  (wire_put_u16 dst 13 2)
+  (wire_put_u16 dst 15 1)
+  (store8 (+ dst 17) PATCH_SET)
+  (wire_put_i64 dst 18 (arrow m k1))
+  (wire_put_u16 dst 26 2)
+  (store8 (+ dst 28) PATCH_SET)
+  (wire_put_i64 dst 29 (arrow m k2))
+  (if (> (arrow m blen) 0)
+    (do
+      (wire_put_u16 dst 37 (arrow m blen))
+      (memcpy (+ dst 39) (arrow m bptr) (arrow m blen))
+    )
+  )
+  (return (mutate_encoded_len m))
+)
+
+; Cluster mode: records what a patching MUTATE resolved to before it changes anything
+; (see raft_redo_save). A no-op standalone. Returns 0 if out of memory.
+(fn mutate_save_redo ((m MutateReq))
+  (let buf (calloc 1 (mutate_encoded_len m)))
+  (if (== buf 0) (return 0))
+  (raft_redo_save buf (mutate_encode m buf))
+  (free buf)
   (return 1)
 )
 
@@ -1371,14 +1958,18 @@
   (if (&& (> (arrow TTL_IDX len) 0) (> (ttl_hash_delete TTL_IDX id) 0))
     (do
       (if (== (persist_ttl_record id 0 (+ lsn 1) k1 k2 kind) 0) (fatal_exit "TTL log write failed"))
+      (pending_free_add (shard_for_key id) lsn 0 0 1)
       (set coupled 1)
     )
   )
-  (if is_delete
+  (if (&& is_delete (== (arrow m keep_blob) 0))
     (do
+      (let old_len_buf (array 8 u8))
+      (blobs_hash_lookup_blob BLOBS_IDX id old_len_buf)
       (if (> (blobs_hash_delete BLOBS_IDX id) 0)
         (do
           (if (== (persist_blob_record id 0 0 (+ lsn 1) 0 0 META_COUPLED_DELETE) 0) (fatal_exit "blob log write failed"))
+          (pending_free_add (shard_for_key id) lsn (load64 old_len_buf) 1 0)
           (set coupled 1)
         )
       )
@@ -1432,17 +2023,42 @@
 )
 
 ; Applies one validated mutate. Returns 0 on success, else an error code: 500 if
-; the shard couldn't reserve room (WAL rotation or table growth failed), or the
-; code from mutate_apply_locked.
+; the shard couldn't reserve room (WAL rotation or table growth failed), 404/409 for
+; a PATCH that can't be merged, or the code from mutate_apply_locked.
 ; Lock order everywhere: META_MTX -> shard locks (ascending) -> META_RWLOCK.
+; Write-locks id's shard. For a write that can keep the row's blob, also makes sure no
+; expired row is left under the key (see reap_if_expired): deleting one needs the
+; shard unlocked, so expiry is checked again once the lock is held. Returns 1, or 0
+; with the shard unlocked if the delete couldn't be logged.
+(fn lock_shard_for_write (id (sh ShardSlot) keeps_blob)
+  (while (== 1 1)
+    (pthread_rwlock_wrlock (arrow sh rwlock))
+    (if (|| (! keeps_blob) (== (key_ttl_expired id (op_clock_ms)) 0)) (return 1))
+    (pthread_rwlock_unlock (arrow sh rwlock))
+    (if (== (reap_if_expired id) 0) (return 0))
+  )
+  (return 0)
+)
+
 (fn apply_mutate ((m MutateReq) db_id)
   (let sid (shard_for_key (arrow m id)))
   (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) sid))
   (let grow_extra 1)
   (if (== (arrow m kind) MUT_DELETE) (set grow_extra 0))
-  (pthread_rwlock_wrlock (arrow sh rwlock))
+  (if (== (lock_shard_for_write (arrow m id) sh (!= (arrow m kind) MUT_DELETE)) 0) (return 500))
   (let rc 500)
-  (if (!= (shard_prepare_locked sid 1 grow_extra) 0) (set rc (mutate_apply_locked m sh (mutate_needs_meta m))))
+  (if (!= (shard_prepare_locked sid 1 grow_extra) 0)
+    (do
+      (set rc 0)
+      (if (== (arrow m kind) MUT_PATCH)
+        (do
+          (set rc (patch_resolve_from_shard m sh db_id))
+          (if (&& (== rc 0) (== (mutate_save_redo m) 0)) (set rc 503))
+        )
+      )
+      (if (== rc 0) (set rc (mutate_apply_locked m sh (mutate_needs_meta m))))
+    )
+  )
   (let target_wal (arrow (arrow sh idx) wal_len))
   (pthread_rwlock_unlock (arrow sh rwlock))
   (if (!= rc 0) (return rc))
@@ -1498,12 +2114,12 @@
   (return (!= (expire_key id) 500))
 )
 
-; Returns 0 on success, 409 for an invalid frame or a constraint violation, else
-; the code from apply_mutate.
+; Returns 0 on success, the code from parse_mutate_frame for a bad frame, else the
+; code from apply_mutate.
 (fn apply_mutate_frame (payload plen db_id)
   (let m (struct MutateReq))
-  (if (== (parse_mutate_frame payload plen db_id m) 0) (return 409))
-  (if (&& (!= (arrow m kind) MUT_DELETE) (== (reap_if_expired (arrow m id)) 0)) (return 500))
+  (let bad (parse_mutate_frame payload plen db_id m))
+  (if (!= bad 0) (return bad))
   (return (apply_mutate m db_id))
 )
 
@@ -1590,6 +2206,35 @@
 ; between replays the whole TX at startup instead of leaving it torn across shards.
 ; Replay is safe because no later write to those shards could become durable while
 ; the record was live (the shards were locked the whole time).
+; 1 if a key the transaction wrote (24-byte rows) has expired.
+(fn tx_commit_has_expired (rows wcnt)
+  (let now (op_clock_ms))
+  (let i 0)
+  (while (< i wcnt)
+    (if (key_ttl_expired (load64 (+ rows (* i 24))) now) (return 1))
+    (set i (+ i 1))
+  )
+  (return 0)
+)
+
+; Locks the shards a commit touches. Written keys that expired are deleted first (a
+; TX that also read one then fails validation, as for any other change to it), and
+; expiry is checked again once the locks are held. Caller holds META_MTX. Returns 1,
+; or 0 with no shard locked if a delete couldn't be logged.
+(fn tx_commit_lock_shards (rows wcnt touched)
+  (while (== 1 1)
+    (let i 0)
+    (while (< i wcnt)
+      (if (== (reap_if_expired (load64 (+ rows (* i 24)))) 0) (return 0))
+      (set i (+ i 1))
+    )
+    (lock_shards touched)
+    (if (== (tx_commit_has_expired rows wcnt) 0) (return 1))
+    (unlock_shards touched)
+  )
+  (return 0)
+)
+
 (fn tx_commit_persist (tid)
   (let tp (struct MvccTx) (mvcc_find_tx SRV_MVCC tid))
   (if (|| (== tp 0) (!= (arrow tp state) MVCC_ACTIVE)) (return 409))
@@ -1620,20 +2265,6 @@
     )
     (set vi (+ vi 1))
   )
-  ; Written keys that expired are deleted first (a TX that also read one then
-  ; fails validation below, as for any other change to it)
-  (let ei 0)
-  (while (< ei wcnt)
-    (if (== (reap_if_expired (load64 (+ rows (* ei 24)))) 0)
-      (do
-        (mvcc_abort SRV_MVCC tid)
-        (free rows)
-        (free vidx)
-        (return 500)
-      )
-    )
-    (set ei (+ ei 1))
-  )
   (let wcounts (array 16 i64))
   (let touched (array 16 i64))
   (let s 0)
@@ -1657,14 +2288,19 @@
     (set ri (+ ri 1))
   )
   ; Lock order: META_MTX (held) -> shard locks in ascending order -> META_RWLOCK
-  (set s 0)
-  (while (< s NUM_SHARDS)
-    (if (!= (idx touched s) 0) (pthread_rwlock_wrlock (arrow (idx (arrow SHARDS_T slots) s) rwlock)))
-    (set s (+ s 1))
+  (if (== (tx_commit_lock_shards rows wcnt touched) 0)
+    (do
+      (mvcc_abort SRV_MVCC tid)
+      (free rows)
+      (free vidx)
+      (return 500)
+    )
   )
   (let rc 0)
-  ; 1. Every shard value this TX read must be unchanged (rejects lost updates
-  ;    against non-transactional MUTATE/PUT_BATCH writes)
+  ; 1. Every row this TX read must be unchanged (rejects lost updates against
+  ;    non-transactional MUTATE/PUT_BATCH writes). A row that has since expired is
+  ;    gone, whether or not anything has deleted it yet.
+  (let now (op_clock_ms))
   (set ri 0)
   (while (&& (== rc 0) (< ri (arrow tp read_count)))
     (let st (idx (arrow tp read_img_state) ri))
@@ -1672,17 +2308,23 @@
       (do
         (let rkey (idx (arrow tp read_keys) ri))
         (let rsh (struct ShardSlot) (idx (arrow SHARDS_T slots) (shard_for_key rkey)))
-        (let cur1 (posts_hash_lookup (arrow rsh idx) rkey))
-        (if (== st READ_IMG_ABSENT)
-          (if (!= cur1 -1) (set rc 409))
-          (if (|| (== cur1 -1) (!= cur1 (idx (arrow tp read_img_k1) ri))
-                  (!= (posts_hash_lookup_aux (arrow rsh idx) rkey) (idx (arrow tp read_img_k2) ri)))
-            (set rc 409)
-          )
+        (if (|| (!= (row_live_locked rkey rsh now) (== st READ_IMG_PRESENT))
+                (!= (load64 (row_version_slot rkey)) (idx (arrow tp read_img_ver) ri)))
+          (set rc 409)
         )
       )
     )
     (set ri (+ ri 1))
+  )
+  ; CHECK constraints may have been added since TX_WRITE validated the row
+  (let ci 0)
+  (while (&& (== rc 0) (< ci wcnt))
+    (let rp (+ rows (* ci 24)))
+    (let ck (load64 rp))
+    (if (== (row_values_allowed (key_db_id ck) (unscope_key ck) (load64 (+ rp 8)) (load64 (+ rp 16))) 0)
+      (set rc 409)
+    )
+    (set ci (+ ci 1))
   )
   ; 2. SSI rw-antidependency / write-write checks between transactions
   (if (&& (== rc 0) (== (mvcc_commit_check SRV_MVCC tid) 0)) (set rc 409))
@@ -1865,26 +2507,188 @@
   (return ok)
 )
 
-; parse_mutate_frame only reports that it rejected a frame; this recovers why. A
-; truncated frame or an out-of-domain key is a malformed request (400, as for
-; GET/PUT_BATCH); a well-formed frame whose values were refused (negative k1, CHECK
-; constraint) is a conflict (409).
-(fn mutate_frame_reject_code (frame flen db_id)
-  (if (< flen 15) (return 400))
-  (if (== (key_valid_for_db db_id (wire_read_i64 frame 5)) 0) (return 400))
-  (let pos (+ 15 (* (wire_read_u16 frame 13) 11)))
-  (if (> pos flen) (return 400))
-  (if (&& (<= (+ pos 2) flen) (> (+ pos 2 (wire_read_u16 frame pos)) flen)) (return 400))
-  (return 409)
+; Resolves every PATCH of a parsed batch, in order: against the batch's own earlier
+; frame for that key if there is one, else against the shard (whose wrlock the caller
+; holds). Returns 0, 404 or 409.
+(fn tx_batch_resolve_patches (reqs cnt db_id)
+  (let msz (sizeof MutateReq))
+  (let i 0)
+  (while (< i cnt)
+    (let m (struct MutateReq) (+ reqs (* i msz)))
+    (if (== (arrow m kind) MUT_PATCH)
+      (do
+        (let earlier 0)
+        (let j (- i 1))
+        (while (&& (== earlier 0) (>= j 0))
+          (let other (struct MutateReq) (+ reqs (* j msz)))
+          (if (== (arrow other id) (arrow m id)) (set earlier other))
+          (set j (- j 1))
+        )
+        (let rc 0)
+        (if (== earlier 0)
+          (do
+            (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) (shard_for_key (arrow m id))))
+            (set rc (patch_resolve_from_shard m sh db_id))
+          )
+          (do
+            (let prev (struct MutateReq) earlier)
+            (if (== (arrow prev kind) MUT_DELETE)
+              (set rc 404)
+              (set rc (patch_merge m db_id (arrow prev k1) (arrow prev k2)))
+            )
+          )
+        )
+        (if (!= rc 0) (return rc))
+      )
+    )
+    (set i (+ i 1))
+  )
+  (return 0)
+)
+
+; Re-encodes a resolved batch into dst (MAX_FRAME_LEN bytes). Returns the payload
+; length, or -1 if it no longer fits the u16 frame or batch length limits.
+(fn tx_batch_encode (reqs cnt dst)
+  (let msz (sizeof MutateReq))
+  (wire_put_u16 dst 0 cnt)
+  (let pos 2)
+  (let i 0)
+  (while (< i cnt)
+    (let m (struct MutateReq) (+ reqs (* i msz)))
+    (let flen (mutate_encoded_len m))
+    (if (|| (> flen 0xFFFF) (> (+ pos 2 flen) MAX_FRAME_LEN)) (return -1))
+    (wire_put_u16 dst pos flen)
+    (mutate_encode m (+ dst pos 2))
+    (set pos (+ pos 2 flen))
+    (set i (+ i 1))
+  )
+  (return pos)
+)
+
+; 1 if a later frame of the batch overwrites or deletes the blob of reqs[i]'s key.
+(fn tx_batch_blob_superseded (reqs cnt i)
+  (let msz (sizeof MutateReq))
+  (let m (struct MutateReq) (+ reqs (* i msz)))
+  (let j (+ i 1))
+  (while (< j cnt)
+    (let later (struct MutateReq) (+ reqs (* j msz)))
+    (if (&& (== (arrow later id) (arrow m id)) (|| (== (arrow later kind) MUT_DELETE) (> (arrow later blen) 0)))
+      (return 1)
+    )
+    (set j (+ j 1))
+  )
+  (return 0)
+)
+
+(fn blob_already_stored (id data blen)
+  (let len_buf (array 8 u8))
+  (pthread_rwlock_rdlock META_RWLOCK)
+  (let cur (blobs_hash_lookup_blob BLOBS_IDX id len_buf))
+  (let same (&& (!= cur 0) (== (load64 len_buf) blen)))
+  (if same (set same (== (bytes_equal cur data blen) 1)))
+  (pthread_rwlock_unlock META_RWLOCK)
+  (return same)
+)
+
+; 1 if an earlier frame of the batch removes the blob of reqs[i]'s key.
+(fn tx_batch_deletes_before (reqs i)
+  (let msz (sizeof MutateReq))
+  (let m (struct MutateReq) (+ reqs (* i msz)))
+  (let j 0)
+  (while (< j i)
+    (let earlier (struct MutateReq) (+ reqs (* j msz)))
+    (if (&& (== (arrow earlier id) (arrow m id)) (== (arrow earlier kind) MUT_DELETE) (== (arrow earlier keep_blob) 0))
+      (return 1)
+    )
+    (set j (+ j 1))
+  )
+  (return 0)
+)
+
+; reqs[i] writes the blob its key already has: leave it, also through the batch's
+; earlier deletes of that key.
+(fn tx_batch_keep_stored_blob (reqs i)
+  (let msz (sizeof MutateReq))
+  (let m (struct MutateReq) (+ reqs (* i msz)))
+  (set (arrow m blen) 0)
+  (let j 0)
+  (while (< j i)
+    (let earlier (struct MutateReq) (+ reqs (* j msz)))
+    (if (&& (== (arrow earlier id) (arrow m id)) (== (arrow earlier kind) MUT_DELETE)) (set (arrow earlier keep_blob) 1))
+    (set j (+ j 1))
+  )
+  (return 0)
+)
+
+; Intent replay: log replay may already have recovered some of the batch's blobs, and
+; writing them again would need room the batch was never charged for (a full store
+; would then fail every start). Keep only the blob writes still needed: the last one
+; per key, unless it is stored already.
+(fn tx_batch_drop_redundant_blobs (reqs cnt)
+  (let msz (sizeof MutateReq))
+  (let i 0)
+  (while (< i cnt)
+    (let m (struct MutateReq) (+ reqs (* i msz)))
+    (if (&& (!= (arrow m kind) MUT_DELETE) (> (arrow m blen) 0))
+      (if (== (tx_batch_blob_superseded reqs cnt i) 1)
+        (set (arrow m blen) 0)
+        (if (blob_already_stored (arrow m id) (arrow m bptr) (arrow m blen))
+          (tx_batch_keep_stored_blob reqs i)
+        )
+      )
+    )
+    (set i (+ i 1))
+  )
+  (return 0)
 )
 
 ; Executes a TX_BATCH payload atomically. Caller holds META_MTX (the .txlog slot is
 ; shared with TX_COMMIT). Every sub-frame is validated, every touched shard locked
 ; (ascending) and prepared, and blob space checked before anything is applied; the
-; raw batch is then made durable as an intent record (write_intent; recovery passes
+; batch is then made durable as an intent record (write_intent; recovery passes
 ; 0 because the record already exists), applied, flushed while the shards stay
 ; locked, and the record retired. A crash in between replays the whole batch.
+; PATCH frames are resolved to absolute values first, and the record (as well as the
+; Raft redo record) holds the resolved batch, so replaying it can't ADD twice.
 ; Returns 0 on success or an error code.
+(fn lock_shards (flags)
+  (let s 0)
+  (while (< s NUM_SHARDS)
+    (if (> (load64 (+ flags (* s 8))) 0) (pthread_rwlock_wrlock (arrow (idx (arrow SHARDS_T slots) s) rwlock)))
+    (set s (+ s 1))
+  )
+  (return 0)
+)
+
+; 1 if a row the batch would upsert or patch has expired.
+(fn tx_batch_has_expired (reqs cnt)
+  (let now (op_clock_ms))
+  (let i 0)
+  (while (< i cnt)
+    (let m (struct MutateReq) (+ reqs (* i (sizeof MutateReq))))
+    (if (&& (!= (arrow m kind) MUT_DELETE) (key_ttl_expired (arrow m id) now)) (return 1))
+    (set i (+ i 1))
+  )
+  (return 0)
+)
+
+; put_batch_lock_shards for a TX_BATCH (reap 0: only lock). Caller holds META_MTX.
+; Returns 1, or 0 with no shard locked if a delete couldn't be logged.
+(fn tx_batch_lock_shards (reqs cnt touched reap)
+  (while (== 1 1)
+    (let i 0)
+    (while (&& (!= reap 0) (< i cnt))
+      (let m (struct MutateReq) (+ reqs (* i (sizeof MutateReq))))
+      (if (&& (!= (arrow m kind) MUT_DELETE) (== (reap_if_expired (arrow m id)) 0)) (return 0))
+      (set i (+ i 1))
+    )
+    (lock_shards touched)
+    (if (|| (== reap 0) (== (tx_batch_has_expired reqs cnt) 0)) (return 1))
+    (unlock_shards touched)
+  )
+  (return 0)
+)
+
 (fn tx_batch_execute (payload plen db_id write_intent)
   (if (< plen 2) (return 3))
   (let cnt (wire_read_u16 payload 0))
@@ -1910,12 +2714,8 @@
         (break)
       )
     )
-    (if (== (parse_mutate_frame (+ payload pos) slen db_id (+ reqs (* i msz))) 0)
-      (do
-        (set rc (mutate_frame_reject_code (+ payload pos) slen db_id))
-        (break)
-      )
-    )
+    (set rc (parse_mutate_frame (+ payload pos) slen db_id (+ reqs (* i msz))))
+    (if (!= rc 0) (break))
     (set pos (+ pos slen))
     (set i (+ i 1))
   )
@@ -1924,17 +2724,6 @@
       (free reqs)
       (return rc)
     )
-  )
-  (set i 0)
-  (while (&& (!= write_intent 0) (< i cnt))
-    (let m (struct MutateReq) (+ reqs (* i msz)))
-    (if (&& (!= (arrow m kind) MUT_DELETE) (== (reap_if_expired (arrow m id)) 0))
-      (do
-        (free reqs)
-        (return 500)
-      )
-    )
-    (set i (+ i 1))
   )
   (let nrec (array 16 i64))
   (let ngrow (array 16 i64))
@@ -1946,8 +2735,10 @@
     (set (idx touched s) 0)
     (set s (+ s 1))
   )
+  (if (== write_intent 0) (tx_batch_drop_redundant_blobs reqs cnt))
   (let blob_bytes 0)
   (let blob_cnt 0)
+  (let new_blob_keys 0)
   (set i 0)
   (while (< i cnt)
     (let m (struct MutateReq) (+ reqs (* i msz)))
@@ -1967,15 +2758,46 @@
     )
     (set i (+ i 1))
   )
-  (set s 0)
-  (while (< s NUM_SHARDS)
-    (if (!= (idx touched s) 0) (pthread_rwlock_wrlock (arrow (idx (arrow SHARDS_T slots) s) rwlock)))
-    (set s (+ s 1))
+  ; Intent replay (write_intent 0) installs what was logged: nothing expires first
+  (if (== (tx_batch_lock_shards reqs cnt touched write_intent) 0)
+    (do
+      (free reqs)
+      (return 500)
+    )
   )
   (set s 0)
   (while (&& (== rc 0) (< s NUM_SHARDS))
     (if (&& (!= (idx touched s) 0) (== (shard_prepare_locked s (idx nrec s) (idx ngrow s)) 0)) (set rc 500))
     (set s (+ s 1))
+  )
+  (let has_patch 0)
+  (set i 0)
+  (while (< i cnt)
+    (let m (struct MutateReq) (+ reqs (* i msz)))
+    (if (== (arrow m kind) MUT_PATCH) (set has_patch 1))
+    (set i (+ i 1))
+  )
+  ; What gets logged: the request as sent, or its resolved form if it patches
+  (let log_payload payload)
+  (let log_len plen)
+  (let resolved 0)
+  (if (&& (== rc 0) (!= has_patch 0))
+    (do
+      (set rc (tx_batch_resolve_patches reqs cnt db_id))
+      (if (== rc 0)
+        (do
+          (set resolved (calloc 1 MAX_FRAME_LEN))
+          (if (== resolved 0)
+            (set rc 503)
+            (do
+              (set log_payload resolved)
+              (set log_len (tx_batch_encode reqs cnt resolved))
+              (if (< log_len 0) (set rc 413))
+            )
+          )
+        )
+      )
+    )
   )
   ; Blob arena/index room for the whole batch, so no frame can fail halfway. The
   ; room is reserved (SRV_BLOB_RESERVED_*, honoured by blobs_upsert_with_compact)
@@ -1987,20 +2809,31 @@
   (if (&& (== rc 0) has_blobs)
     (do
       (pthread_rwlock_wrlock META_RWLOCK)
-      (if (> (+ (arrow BLOBS_IDX arena_len) blob_bytes) (arrow BLOBS_IDX arena_cap)) (blobs_compact_now))
-      (if (|| (> (+ (arrow BLOBS_IDX arena_len) blob_bytes) (arrow BLOBS_IDX arena_cap))
-              (>= (+ (arrow BLOBS_IDX len) blob_cnt) (arrow BLOBS_IDX capacity)))
+      ; A blob write needs an index slot unless its key keeps one: the slot a batch's
+      ; own delete frees stays pending until that delete is durable
+      (set i 0)
+      (while (< i cnt)
+        (let m (struct MutateReq) (+ reqs (* i msz)))
+        (if (&& (!= (arrow m kind) MUT_DELETE) (> (arrow m blen) 0)
+                (|| (< (hash_lookup_slot BLOBS_IDX (arrow m id)) 0) (== (tx_batch_deletes_before reqs i) 1)))
+          (set new_blob_keys (+ new_blob_keys 1))
+        )
+        (set i (+ i 1))
+      )
+      (if (< (blobs_make_room blob_bytes new_blob_keys) 0)
         (set rc 507)
         (do
           (store64 SRV_BLOB_RESERVED_BYTES blob_bytes)
-          (store64 SRV_BLOB_RESERVED_SLOTS blob_cnt)
+          (store64 SRV_BLOB_RESERVED_SLOTS new_blob_keys)
           (set reserved 1)
         )
       )
       (pthread_rwlock_unlock META_RWLOCK)
     )
   )
-  (if (&& (== rc 0) (!= write_intent 0) (== (txlog_write_batch db_id payload plen) 0)) (set rc 500))
+  (if (&& (== rc 0) (!= has_patch 0)) (raft_redo_save log_payload log_len))
+  (if (&& (== rc 0) (!= write_intent 0) (== (txlog_write_batch db_id log_payload log_len) 0)) (set rc 500))
+  (if (!= resolved 0) (free resolved))
   (if (== rc 0)
     (do
       ; With blobs, META_RWLOCK is held across all frames so the reserved room is
@@ -2193,8 +3026,44 @@
     )
   )
   (let rlen (handle_wire_op op req_id payload plen rep conn_nonce conn_authed conn_db))
+  ; Here the request has released every lock
+  (meta_maybe_compact)
   (atomic_add64 SRV_INFLIGHT -1)
   (return rlen)
+)
+
+; 1 if any key of the batch (big-endian rows) has an expired TTL.
+(fn put_batch_has_expired (rows_be cnt)
+  (let now (op_clock_ms))
+  (let i 0)
+  (while (< i cnt)
+    (if (key_ttl_expired (bswap64 (load64 (+ rows_be (* i 24)))) now) (return 1))
+    (set i (+ i 1))
+  )
+  (return 0)
+)
+
+; Write-locks the batch's shards with no expired row among its keys: a row kept by the
+; upsert would hand its blob to the new one. Expired rows are deleted first, which
+; needs the shard unlocked, so expiry is checked again once the locks are held (a key
+; can expire while we wait for them). Caller holds META_MTX, so no new TTL can appear.
+; Returns 1, or 0 with no shard locked if a delete couldn't be logged.
+(fn put_batch_lock_shards (rows_be cnt bcnts)
+  (while (== 1 1)
+    (let i 0)
+    (while (< i cnt)
+      (if (== (reap_if_expired (bswap64 (load64 (+ rows_be (* i 24))))) 0) (return 0))
+      (set i (+ i 1))
+    )
+    (let s 0)
+    (while (< s NUM_SHARDS)
+      (if (> (load64 (+ bcnts (* s 8))) 0) (pthread_rwlock_wrlock (arrow (idx (arrow SHARDS_T slots) s) rwlock)))
+      (set s (+ s 1))
+    )
+    (if (== (put_batch_has_expired rows_be cnt) 0) (return 1))
+    (unlock_shards bcnts)
+  )
+  (return 0)
 )
 
 (fn handle_wire_op (op req_id payload plen rep conn_nonce conn_authed conn_db)
@@ -2259,10 +3128,12 @@
       (let blen 0)
       ; A MUTATE installs the blob (phase 1) before the row (phase 2) and holds the
       ; shard wrlock across both, but the seqlock only covers phase 2: a row read
-      ; under it could pair with a newer write's blob. So once any blob exists the
-      ; row and blob are read together under the shard rdlock, which sees both
-      ; halves of a write or neither.
-      (let read_locked (> (arrow BLOBS_IDX len) 0))
+      ; under it could pair with a newer write's blob, or a blobless row with one
+      ; that has since been deleted. So once a blob has ever existed the row and
+      ; blob are read together under the shard rdlock, which sees both halves of a
+      ; write or neither. The blob count can't be used for this: it drops back to
+      ; 0 when the last blob is deleted.
+      (let read_locked (!= (load64 SRV_BLOB_SEEN) 0))
       (if (! read_locked)
         (do
           ; No blobs: the row alone is read lock-free under the shard seqlock
@@ -2287,9 +3158,9 @@
             (if (!= k1 -1) (set k2 (posts_hash_lookup_aux local_idx id)))
             (if (== (load64 (arrow sh seq)) s1) (break))
           )
-          ; The row may come from a write whose blob (the first one) landed after the
-          ; check above; the blob is installed before the row, so it is visible now.
-          (set read_locked (> (arrow BLOBS_IDX len) 0))
+          ; The row may come from a write whose blob (the first ever) landed after the
+          ; check above; the flag is set before the row, so it is visible now.
+          (set read_locked (!= (load64 SRV_BLOB_SEEN) 0))
         )
       )
       (if read_locked
@@ -2391,13 +3262,6 @@
         (set (idx bcur sid) (+ (idx bcur sid) 24))
         (set i (+ i 1))
       )
-      (set i 0)
-      (while (< i cnt)
-        (if (== (reap_if_expired (bswap64 (load64 (+ scratch (* i 24))))) 0)
-          (return (wire_build_err rep req_id 500))
-        )
-        (set i (+ i 1))
-      )
       ; All-or-nothing, like TX_COMMIT: under META_MTX (the .txlog slot is shared
       ; with TX_COMMIT/TX_BATCH), lock every touched shard in ascending order and
       ; reserve WAL room and table capacity for the whole batch, then make the rows
@@ -2406,10 +3270,11 @@
       ; crash in between replays the whole batch at startup (recover_txlog) instead
       ; of leaving it torn across shards or cut short inside one shard's WAL.
       (pthread_mutex_lock META_MTX)
-      (set s 0)
-      (while (< s NUM_SHARDS)
-        (if (> (idx bcnts s) 0) (pthread_rwlock_wrlock (arrow (idx (arrow SHARDS_T slots) s) rwlock)))
-        (set s (+ s 1))
+      (if (== (put_batch_lock_shards scratch cnt bcnts) 0)
+        (do
+          (pthread_mutex_unlock META_MTX)
+          (return (wire_build_err rep req_id 500))
+        )
       )
       (let ok 1)
       (set s 0)
@@ -2527,14 +3392,19 @@
   (if (== op OP_VERIFY)
     (do
       (let corrupted 0)
-      (let checked (+ (total_post_count) 1))
+      ; Records whose CRC was actually checked: rows already checkpointed into the
+      ; .idx files have no WAL record left to verify
+      (let checked 0)
       (let s 0)
       (while (< s NUM_SHARDS)
         (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) s))
         (pthread_rwlock_rdlock (arrow sh rwlock))
         (let wlen (arrow (arrow sh idx) wal_len))
         (if (> wlen 0)
-          (set corrupted (+ corrupted (storage_wal_verify (arrow (arrow sh idx) wal_buf) wlen)))
+          (do
+            (set corrupted (+ corrupted (storage_wal_verify (arrow (arrow sh idx) wal_buf) wlen)))
+            (set checked (+ checked (udiv wlen STORAGE_WAL_REC_SIZE)))
+          )
         )
         (pthread_rwlock_unlock (arrow sh rwlock))
         (set s (+ s 1))
@@ -2550,6 +3420,164 @@
   (let rlen (handle_meta_wire op req_id payload plen rep conn_nonce conn_authed conn_db))
   (pthread_mutex_unlock META_MTX)
   (return rlen)
+)
+
+(fn reap_stale_txs (now)
+  (mvcc_reap_idle SRV_MVCC (- now TX_IDLE_TIMEOUT_MS))
+  (mvcc_reap_over_age SRV_MVCC (- now TX_MAX_AGE_MS))
+  (return 0)
+)
+
+; Shell sort of n 24-byte host-order records by their first i64.
+(fn sort_rows_by_key (rows n)
+  (let gap (>>> n 1))
+  (while (> gap 0)
+    (let gi gap)
+    (while (< gi n)
+      (let pgi (+ rows (* gi 24)))
+      (let tk0 (load64 (+ pgi 0)))
+      (let tk1 (load64 (+ pgi 8)))
+      (let tk2 (load64 (+ pgi 16)))
+      (let gj gi)
+      (while (&& (>= gj gap) (> (load64 (+ rows (* (- gj gap) 24))) tk0))
+        (let d (+ rows (* gj 24)))
+        (let src (+ rows (* (- gj gap) 24)))
+        (store64 (+ d 0) (load64 (+ src 0)))
+        (store64 (+ d 8) (load64 (+ src 8)))
+        (store64 (+ d 16) (load64 (+ src 16)))
+        (set gj (- gj gap))
+      )
+      (let df (+ rows (* gj 24)))
+      (store64 (+ df 0) tk0)
+      (store64 (+ df 8) tk1)
+      (store64 (+ df 16) tk2)
+      (set gi (+ gi 1))
+    )
+    (set gap (>>> gap 1))
+  )
+  (return 0)
+)
+
+; Caller holds shard sid's lock. Appends db_id's live rows that pass the filter and
+; have a key > after to out (as (key, k1, k2)), from position n. Returns the new n.
+(fn shard_collect_rows (sid db_id col fop fval after now out n)
+  (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) sid))
+  (let i 0)
+  (while (< i (arrow (arrow sh idx) capacity))
+    (let sk (load64 (+ (arrow (arrow sh idx) keys) (* i 8))))
+    (if (&& (> sk 0) (== (key_db_id (- sk 1)) db_id))
+      (do
+        (let full_k (- sk 1))
+        (let uk (unscope_key full_k))
+        (let k1 (load64 (+ (arrow (arrow sh idx) vals) (* i 8))))
+        (let k2 (load64 (+ (arrow (arrow sh idx) aux) (* i 8))))
+        ; Expired keys are absent, as for GET; deleting them needs the shard
+        ; wrlock, so the scan just skips them and GET/expiry reaps them later.
+        (if (&& (> uk after) (!= (view_eval_filter uk k1 k2 col fop fval) 0) (== (key_ttl_expired full_k now) 0))
+          (do
+            (let dst (+ out (* n 24)))
+            (store64 (+ dst 0) uk)
+            (store64 (+ dst 8) k1)
+            (store64 (+ dst 16) k2)
+            (set n (+ n 1))
+          )
+        )
+      )
+    )
+    (set i (+ i 1))
+  )
+  (return n)
+)
+
+; A snapshot of db_id's matching rows, sorted by key (see shard_collect_rows). Stores
+; the count at out_count; returns the rows (caller frees), or 0 if out of memory.
+; All shard read locks are held together while copying, so the result is one point in
+; time and never shows a write without the writes completed before it. Locks are taken
+; in ascending order like every multi-shard writer's, and those all hold META_MTX, as
+; the caller does; other writers hold only one shard lock at a time: no deadlock.
+(fn db_snapshot_rows (db_id col fop fval after out_count)
+  (let s 0)
+  (while (< s NUM_SHARDS)
+    (pthread_rwlock_rdlock (arrow (idx (arrow SHARDS_T slots) s) rwlock))
+    (set s (+ s 1))
+  )
+  (let rows (calloc (+ (total_post_count) 1) 24))
+  (let n 0)
+  (if (!= rows 0)
+    (do
+      (let now (now_ms))
+      (set s 0)
+      (while (< s NUM_SHARDS)
+        (set n (shard_collect_rows s db_id col fop fval after now rows n))
+        (set s (+ s 1))
+      )
+    )
+  )
+  (set s 0)
+  (while (< s NUM_SHARDS)
+    (pthread_rwlock_unlock (arrow (idx (arrow SHARDS_T slots) s) rwlock))
+    (set s (+ s 1))
+  )
+  (if (!= rows 0) (sort_rows_by_key rows n))
+  (store64 out_count n)
+  (return rows)
+)
+
+; All of db_id's unexpired FTS hits with a key > after, sorted, as (key, 0, 0)
+; records; the reply cap is applied by the caller, after this filtering. Stores the
+; count at out_count; returns the records (caller frees), or 0 if out of memory.
+(fn fts_live_hits (db_id query qlen after out_count)
+  ; Each matching doc owns at least one posting, so this holds every match
+  (let ids (calloc FTS_MAX_POSTINGS 8))
+  (if (== ids 0) (return 0))
+  (pthread_rwlock_rdlock META_RWLOCK)
+  (let found (fts_search_term_db SRV_FTS query qlen db_id ids FTS_MAX_POSTINGS))
+  (pthread_rwlock_unlock META_RWLOCK)
+  (let rows (calloc (+ found 1) 24))
+  (let n 0)
+  (if (!= rows 0)
+    (do
+      (let now (now_ms))
+      (let i 0)
+      (while (< i found)
+        (let hk (load64 (+ ids (* i 8))))
+        ; Expired keys are absent, as for GET (skipped here; reaped later)
+        (if (&& (> (unscope_key hk) after) (== (key_ttl_expired hk now) 0))
+          (do
+            (store64 (+ rows (* n 24)) (unscope_key hk))
+            (set n (+ n 1))
+          )
+        )
+        (set i (+ i 1))
+      )
+      (sort_rows_by_key rows n)
+    )
+  )
+  (free ids)
+  (store64 out_count n)
+  (return rows)
+)
+
+; Writes cnt (key, k1, k2) rows to rep at wpos in wire order. Returns the new wpos.
+(fn put_rows (rep wpos rows cnt)
+  (let i 0)
+  (while (< i cnt)
+    (let src (+ rows (* i 24)))
+    (wire_put_i64 rep wpos (load64 (+ src 0)))
+    (wire_put_i64 rep (+ wpos 8) (load64 (+ src 8)))
+    (wire_put_i64 rep (+ wpos 16) (load64 (+ src 16)))
+    (set wpos (+ wpos 24))
+    (set i (+ i 1))
+  )
+  (return wpos)
+)
+
+; A capped reply that left results out ends with one extra byte (1). Complete replies
+; are unchanged, and clients that only read `count` entries can ignore it.
+(fn put_truncation_flag (rep wpos truncated)
+  (if (! truncated) (return wpos))
+  (store8 (+ rep wpos) 1)
+  (return (+ wpos 1))
 )
 
 (fn handle_meta_wire (op req_id payload plen rep conn_nonce conn_authed conn_db)
@@ -2698,7 +3726,7 @@
             (if (< exp now) (set exp 0x7FFFFFFFFFFFFFFF))
             ; Memory first (it can run out of room), then log; if the log write
             ; fails, restore the previous in-memory TTL so the 500 changes nothing.
-            (if (< (ttl_hash_upsert TTL_IDX key exp 0) 0)
+            (if (|| (== (ttl_make_room key) 0) (< (ttl_hash_upsert TTL_IDX key exp 0) 0))
               (set ttl_err 503)
               (if (== (persist_ttl_record key exp 0 0 0 META_STANDALONE) 0)
                 (do
@@ -2737,94 +3765,12 @@
           (set last_k0 (wire_read_i64 payload 11))
         )
       )
-      (let cap_rows (+ (total_post_count) 64))
-      (let tmp (calloc cap_rows 24))
+      (let after -1)
+      (if (!= has_cursor 0) (set after last_k0))
+      (let got (array 8 u8))
+      (let tmp (db_snapshot_rows db_id 0 FLT_NONE 0 after got))
       (if (== tmp 0) (return (wire_build_err rep req_id 503)))
-      (let total_got 0)
-      (let oom 0)
-      (let scan_now (now_ms))
-      (let s 0)
-      (while (&& (< s NUM_SHARDS) (== oom 0))
-        (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) s))
-        (pthread_rwlock_rdlock (arrow sh rwlock))
-        (let i 0)
-        (while (< i (arrow (arrow sh idx) capacity))
-          (let sk (load64 (+ (arrow (arrow sh idx) keys) (* i 8))))
-          (if (> sk 0)
-            (do
-              (let full_k (- sk 1))
-              (if (== (key_db_id full_k) db_id)
-                (do
-                  (let uk (unscope_key full_k))
-                  ; Expired keys are absent, as for GET; deleting them needs the shard
-                  ; wrlock, so the scan just skips them and GET/expiry reaps them later.
-                  (if (&& (|| (== has_cursor 0) (> uk last_k0)) (== (key_ttl_expired full_k scan_now) 0))
-                    (do
-                      ; Dynamically grow scratch buffer; return 503 on OOM instead of truncating
-                      (if (>= total_got cap_rows)
-                        (do
-                          (let new_cap (* cap_rows 2))
-                          (let ntmp (calloc new_cap 24))
-                          (if (== ntmp 0)
-                            (do
-                              (set oom 1)
-                              (break)
-                            )
-                          )
-                          (memcpy ntmp tmp (* total_got 24))
-                          (free tmp)
-                          (set tmp ntmp)
-                          (set cap_rows new_cap)
-                        )
-                      )
-                      (let dst (+ tmp (* total_got 24)))
-                      (store64 (+ dst 0) uk)
-                      (store64 (+ dst 8) (load64 (+ (arrow (arrow sh idx) vals) (* i 8))))
-                      (store64 (+ dst 16) (load64 (+ (arrow (arrow sh idx) aux) (* i 8))))
-                      (set total_got (+ total_got 1))
-                    )
-                  )
-                )
-              )
-            )
-          )
-          (set i (+ i 1))
-        )
-        (pthread_rwlock_unlock (arrow sh rwlock))
-        (set s (+ s 1))
-      )
-      (if (!= oom 0)
-        (do
-          (free tmp)
-          (return (wire_build_err rep req_id 503))
-        )
-      )
-      ; Shell-sort matching rows by k0 ascending so paginated k0 > last_k0 scans never skip/repeat
-      (let gap (>>> total_got 1))
-      (while (> gap 0)
-        (let gi gap)
-        (while (< gi total_got)
-          (let pgi (+ tmp (* gi 24)))
-          (let tk0 (load64 (+ pgi 0)))
-          (let tk1 (load64 (+ pgi 8)))
-          (let tk2 (load64 (+ pgi 16)))
-          (let gj gi)
-          (while (&& (>= gj gap) (> (load64 (+ tmp (* (- gj gap) 24))) tk0))
-            (let d (+ tmp (* gj 24)))
-            (let src (+ tmp (* (- gj gap) 24)))
-            (store64 (+ d 0) (load64 (+ src 0)))
-            (store64 (+ d 8) (load64 (+ src 8)))
-            (store64 (+ d 16) (load64 (+ src 16)))
-            (set gj (- gj gap))
-          )
-          (let df (+ tmp (* gj 24)))
-          (store64 (+ df 0) tk0)
-          (store64 (+ df 8) tk1)
-          (store64 (+ df 16) tk2)
-          (set gi (+ gi 1))
-        )
-        (set gap (>>> gap 1))
-      )
+      (let total_got (load64 got))
       (let cnt total_got)
       (if (> cnt 4096) (set cnt 4096))
       (let wpos 22)
@@ -2951,14 +3897,17 @@
       (let col 2)
       (let fop FLT_NONE)
       (let fval 0)
-      (if (<= (+ 2 nlen 10) plen)
+      ; The filter [col u8][op u8][value i64] is optional, but never partial
+      (if (> plen (+ 2 nlen))
         (do
+          (if (< plen (+ 2 nlen 10)) (return (wire_build_err rep req_id 400)))
           (set col (load8 (+ payload 2 nlen)))
           (set fop (load8 (+ payload 2 nlen 1)))
           (set fval (wire_read_i64 payload (+ 2 nlen 2)))
+          (if (== (view_filter_valid col fop) 0) (return (wire_build_err rep req_id 400)))
         )
       )
-      (let vid (view_define SRV_VIEWS db_id (+ payload 2) nlen col fop fval 1000 0))
+      (let vid (view_define SRV_VIEWS db_id (+ payload 2) nlen col fop fval VIEW_ROW_LIMIT 0))
       (if (== vid 0) (return (wire_build_err rep req_id 4)))
       (return (wire_build_ok rep req_id (load64 SRV_EPOCH) vid 0 vid))
     )
@@ -2985,45 +3934,18 @@
       (if (&& (> (arrow v limit) 0) (< (arrow v limit) max_rows))
         (set max_rows (arrow v limit))
       )
-      (let wpos 22)
-      (let cnt 0)
-      (let scan_now (now_ms))
-      (let s 0)
-      (while (&& (< s NUM_SHARDS) (< cnt max_rows))
-        (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) s))
-        (pthread_rwlock_rdlock (arrow sh rwlock))
-        (let i 0)
-        (while (&& (< i (arrow (arrow sh idx) capacity)) (< cnt max_rows))
-          (let sk (load64 (+ (arrow (arrow sh idx) keys) (* i 8))))
-          (if (> sk 0)
-            (do
-              (let k0 (- sk 1))
-              (if (== (key_db_id k0) db_id)
-                (do
-                  (let raw_k0 (unscope_key k0))
-                  (let k1 (load64 (+ (arrow (arrow sh idx) vals) (* i 8))))
-                  (let k2 (load64 (+ (arrow (arrow sh idx) aux) (* i 8))))
-                  ; Expired keys are absent, as for GET (skipped here; reaped later)
-                  (if (&& (!= (view_eval_filter raw_k0 k1 k2 (arrow v filter_col) (arrow v filter_op) (arrow v filter_val)) 0)
-                          (== (key_ttl_expired k0 scan_now) 0))
-                    (do
-                      (wire_put_i64 rep wpos raw_k0)
-                      (wire_put_i64 rep (+ wpos 8) k1)
-                      (wire_put_i64 rep (+ wpos 16) k2)
-                      (set wpos (+ wpos 24))
-                      (set cnt (+ cnt 1))
-                    )
-                  )
-                )
-              )
-            )
-          )
-          (set i (+ i 1))
-        )
-        (pthread_rwlock_unlock (arrow sh rwlock))
-        (set s (+ s 1))
-      )
-      (wire_write_header rep OP_VIEW_ROWS req_id (+ 10 (* cnt 24)))
+      ; Optional cursor after the name: only rows with a larger key
+      (let after -1)
+      (if (>= plen (+ 2 nlen 8)) (set after (wire_read_i64 payload (+ 2 nlen))))
+      (let got (array 8 u8))
+      (let tmp (db_snapshot_rows db_id (arrow v filter_col) (arrow v filter_op) (arrow v filter_val) after got))
+      (if (== tmp 0) (return (wire_build_err rep req_id 503)))
+      (let cnt (load64 got))
+      (if (> cnt max_rows) (set cnt max_rows))
+      (let wpos (put_rows rep 22 tmp cnt))
+      (set wpos (put_truncation_flag rep wpos (> (load64 got) cnt)))
+      (free tmp)
+      (wire_write_header rep OP_VIEW_ROWS req_id (- wpos 12))
       (wire_put_i64 rep 12 (load64 SRV_EPOCH))
       (wire_put_u16 rep 20 cnt)
       (return wpos)
@@ -3058,27 +3980,25 @@
       (if (< plen 2) (return (wire_build_err rep req_id 3)))
       (let qlen (wire_read_u16 payload 0))
       (if (> (+ 2 qlen) plen) (return (wire_build_err rep req_id 3)))
-      (let hits (array 512 u8))
-      (pthread_rwlock_rdlock META_RWLOCK)
-      (let hcnt (fts_search_term_db SRV_FTS (+ payload 2) qlen db_id hits 64))
-      (pthread_rwlock_unlock META_RWLOCK)
-      (let out_cnt 0)
-      (let scan_now (now_ms))
+      (if (> qlen FTS_MAX_QUERY_BYTES) (return (wire_build_err rep req_id 400)))
+      ; Optional cursor after the query: only hits with a larger key
+      (let after -1)
+      (if (>= plen (+ 2 qlen 8)) (set after (wire_read_i64 payload (+ 2 qlen))))
+      (let got (array 8 u8))
+      (let hits (fts_live_hits db_id (+ payload 2) qlen after got))
+      (if (== hits 0) (return (wire_build_err rep req_id 503)))
+      (let out_cnt (load64 got))
+      (if (> out_cnt FTS_MAX_HITS) (set out_cnt FTS_MAX_HITS))
       (let i 0)
-      (while (< i hcnt)
-        (let hk (load64 (+ hits (* i 8))))
-        ; Expired keys are absent, as for GET (skipped here; reaped later)
-        (if (== (key_ttl_expired hk scan_now) 0)
-          (do
-            (wire_put_i64 rep (+ 14 (* out_cnt 8)) (unscope_key hk))
-            (set out_cnt (+ out_cnt 1))
-          )
-        )
+      (while (< i out_cnt)
+        (wire_put_i64 rep (+ 14 (* i 8)) (load64 (+ hits (* i 24))))
         (set i (+ i 1))
       )
-      (wire_write_header rep OP_FTS_HITS req_id (+ 2 (* out_cnt 8)))
+      (let wpos (put_truncation_flag rep (+ 14 (* out_cnt 8)) (> (load64 got) out_cnt)))
+      (free hits)
+      (wire_write_header rep OP_FTS_HITS req_id (- wpos 12))
       (wire_put_u16 rep 12 out_cnt)
-      (return (+ 14 (* out_cnt 8)))
+      (return wpos)
     )
   )
   (if (== op OP_USER_AUTH)
@@ -3137,7 +4057,7 @@
   (if (== op OP_TX_BEGIN)
     (do
       (let now (now_ms))
-      (mvcc_reap_idle SRV_MVCC (- now TX_IDLE_TIMEOUT_MS))
+      (reap_stale_txs now)
       (let tid (mvcc_begin_owned SRV_MVCC conn_nonce))
       (if (== tid 0) (return (wire_build_err rep req_id 503)))
       (mvcc_touch SRV_MVCC tid now)
@@ -3175,9 +4095,14 @@
           (let sk1 (posts_hash_lookup (arrow sh idx) key))
           (let sk2 0)
           (if (!= sk1 -1) (set sk2 (posts_hash_lookup_aux (arrow sh idx) key)))
+          (let present (row_live_locked key sh (now_ms)))
+          (let ver (load64 (row_version_slot key)))
           (pthread_rwlock_unlock (arrow sh rwlock))
-          (mvcc_set_read_image SRV_MVCC tid key (!= sk1 -1) sk1 sk2)
-          (if (== sk1 -1) (return (wire_build_err rep req_id 404)))
+          ; A re-read that no longer matches the first one would not be repeatable
+          (if (== (mvcc_set_read_image SRV_MVCC tid key present ver) 0)
+            (return (wire_build_err rep req_id 409))
+          )
+          (if (== present 0) (return (wire_build_err rep req_id 404)))
           (set (arrow row k0) key)
           (set (arrow row k1) sk1)
           (set (arrow row k2) sk2)
@@ -3198,7 +4123,7 @@
       (if (== (mvcc_check_owner SRV_MVCC tid conn_nonce) 0) (return (wire_build_err rep req_id 403)))
       (let now (now_ms))
       (mvcc_touch SRV_MVCC tid now)
-      (mvcc_reap_idle SRV_MVCC (- now TX_IDLE_TIMEOUT_MS))
+      (reap_stale_txs now)
       (let raw_k (wire_read_i64 payload 8))
       (if (== (key_valid_for_db db_id raw_k) 0) (return (wire_build_err rep req_id 400)))
       (let key (scope_key db_id raw_k))
@@ -3248,16 +4173,26 @@
 
 ; Sends a response batch. A subscribed connection writes under its slot's send
 ; lock (flushing queued deltas before and after) so deltas never land inside a
-; response frame.
+; response frame. Returns 0 if the response couldn't be sent completely.
 (fn conn_send (fd buf n sub_slot)
   (if (< sub_slot 0) (return (send_exact fd buf n)))
   (let lk (sub_send_lock sub_slot))
   (pthread_mutex_lock lk)
   (sub_flush_locked sub_slot)
-  (let ok (send_exact fd buf n))
-  (sub_flush_locked sub_slot)
+  (let ok 0)
+  ; A partly written delta has to be completed before the response may start
+  (if (== (sub_send_staged sub_slot fd MSG_NOSIGNAL) 1) (set ok (send_exact fd buf n)))
+  (if (== ok 1)
+    (sub_flush_locked sub_slot)
+    (do
+      ; The stream ends inside a frame: nothing more may be written to it
+      (pthread_mutex_lock (sub_queue_lock sub_slot))
+      (if (== (load64 (+ SRV_SUB_FDS (* sub_slot 8))) fd) (sub_disconnect_locked sub_slot))
+      (pthread_mutex_unlock (sub_queue_lock sub_slot))
+    )
+  )
   (pthread_mutex_unlock lk)
-  (if (> (sub_queue_pending sub_slot) 0) (sub_try_flush sub_slot))
+  (if (&& (== ok 1) (> (sub_queue_pending sub_slot) 0)) (sub_try_flush sub_slot))
   (return ok)
 )
 
@@ -3289,6 +4224,9 @@
 (fn sub_unregister (slot fd)
   (if (< slot 0) (return 0))
   (pthread_mutex_lock (sub_send_lock slot))
+  ; Complete a partly written delta (later replies follow it on this socket)
+  (if (== (sub_send_staged slot fd MSG_NOSIGNAL) 0) (shutdown fd SHUT_RDWR))
+  (if (== (load64 (+ SRV_SUB_STAGE_FD (* slot 8))) fd) (store64 (+ SRV_SUB_STAGE_FD (* slot 8)) 0))
   (let ql (sub_queue_lock slot))
   (pthread_mutex_lock ql)
   (if (== (load64 (+ SRV_SUB_FDS (* slot 8))) fd)
@@ -3301,6 +4239,127 @@
   )
   (pthread_mutex_unlock ql)
   (pthread_mutex_unlock (sub_send_lock slot))
+  (return 0)
+)
+
+; The database fd is subscribed to through slot, or -1 if it isn't (never
+; subscribed, or queue_delta took the slot away).
+(fn sub_live_db (slot fd)
+  (if (< slot 0) (return -1))
+  (let db_id -1)
+  (pthread_mutex_lock (sub_queue_lock slot))
+  (if (== (load64 (+ SRV_SUB_FDS (* slot 8))) fd) (set db_id (load64 (+ SRV_SUB_DBS (* slot 8)))))
+  (pthread_mutex_unlock (sub_queue_lock slot))
+  (return db_id)
+)
+
+; Moves fd's subscription to db_id and sends the reply. Deltas carry no database
+; id, so the reply has to be the boundary: the send lock is held from before the
+; switch until it is out, putting every old delta before it and new ones after.
+(fn sub_switch_db (slot fd db_id rep rlen)
+  (pthread_mutex_lock (sub_send_lock slot))
+  (let ok (sub_send_staged slot fd MSG_NOSIGNAL))
+  (pthread_mutex_lock (sub_queue_lock slot))
+  (if (== (load64 (+ SRV_SUB_FDS (* slot 8))) fd)
+    (do
+      (store64 (+ SRV_SUB_DBS (* slot 8)) db_id)
+      (store64 (+ SRV_SUB_QLEN (* slot 8)) 0)
+    )
+  )
+  (pthread_mutex_unlock (sub_queue_lock slot))
+  (if (|| (== ok 0) (== (send_exact fd rep rlen) 0)) (shutdown fd SHUT_RDWR))
+  (pthread_mutex_unlock (sub_send_lock slot))
+  (return 0)
+)
+
+; OP_SUBSCRIBE for the connection's current database. Sends its own reply (the
+; caller has already sent all earlier ones) and returns the connection's slot.
+; A failed send shuts the socket down, which ends the connection.
+(fn conn_subscribe (fd slot db_id rep req_id)
+  (let rlen (wire_build_ok rep req_id (load64 SRV_EPOCH) (total_post_count) 0 1))
+  (let live_db (sub_live_db slot fd))
+  (if (&& (>= live_db 0) (!= live_db db_id))
+    (do
+      (sub_switch_db slot fd db_id rep rlen)
+      (return slot)
+    )
+  )
+  (if (< live_db 0)
+    (do
+      (sub_unregister slot fd)
+      (set slot (sub_register fd db_id))
+      (if (< slot 0)
+        (set rlen (wire_build_err rep req_id 503))
+        (do
+          ; Bound how long a non-reading subscriber can stall its own connection
+          (let stv (array 16 u8))
+          (store64 (+ stv 0) SUB_SEND_TIMEOUT_S)
+          (store64 (+ stv 8) 0)
+          (setsockopt fd SOL_SOCKET SO_SNDTIMEO stv 16)
+        )
+      )
+    )
+  )
+  (if (== (conn_send fd rep rlen slot) 0) (shutdown fd SHUT_RDWR))
+  (return slot)
+)
+
+; A subscribed connection's thread waits here for the next request, meanwhile
+; writing the deltas that publishers couldn't fit into the socket.
+(fn sub_wait_readable (fd slot)
+  (let pfd (array 8 u8))
+  (while (== 1 1)
+    (sub_try_flush slot)
+    (store32 pfd fd)
+    (let events POLLIN)
+    ; Unlocked peek: it only decides whether to wake up for a writable socket
+    (if (> (sub_staged_bytes slot fd) 0) (set events (| POLLIN POLLOUT)))
+    ; events in the low half, revents (high half) cleared
+    (store32 (+ pfd 4) events)
+    (if (> (poll pfd 1 SUB_DRAIN_POLL_MS) 0)
+      (if (!= (& (load16 (+ pfd 6)) POLL_READ_EVENTS) 0) (return 0))
+    )
+  )
+  (return 0)
+)
+
+; Send and receive timeout of a socket; 0 seconds means none.
+(fn socket_set_timeouts (fd secs)
+  (let tv (array 16 u8))
+  (store64 (+ tv 0) secs)
+  (store64 (+ tv 8) 0)
+  (setsockopt fd SOL_SOCKET SO_RCVTIMEO tv 16)
+  (setsockopt fd SOL_SOCKET SO_SNDTIMEO tv 16)
+  (return 0)
+)
+
+(fn conn_from_raft_peer (fd)
+  (if (== (load64 SRV_RAFT_ON) 0) (return 0))
+  (let addr (array 16 u8))
+  (let alen (array 4 u8))
+  (store32 alen 16)
+  (if (!= (getpeername fd addr alen) 0) (return 0))
+  (if (!= (load16 addr) AF_INET) (return 0))
+  (let i 0)
+  (while (< i (load64 SRV_RAFT_PEER_COUNT))
+    (if (== (load32 (+ addr 4)) (load64 (+ SRV_RAFT_PEER_IP (* i 8)))) (return 1))
+    (set i (+ i 1))
+  )
+  (return 0)
+)
+
+; Counts a newly accepted connection against --max-connections. Returns 0 if there
+; is no room (the caller closes it); otherwise conn_release must follow.
+(fn conn_admit (fd)
+  (let limit (load64 SRV_MAX_CONNS))
+  (if (== (conn_from_raft_peer fd) 1) (set limit (+ limit RAFT_PEER_CONN_RESERVE)))
+  (if (< (atomic_add64 SRV_CONN_COUNT 1) limit) (return 1))
+  (atomic_add64 SRV_CONN_COUNT -1)
+  (return 0)
+)
+
+(fn conn_release ()
+  (atomic_add64 SRV_CONN_COUNT -1)
   (return 0)
 )
 
@@ -3321,6 +4380,7 @@
       (free tx)
       (free rx)
       (close cfd)
+      (conn_release)
       (return 0)
     )
   )
@@ -3334,9 +4394,13 @@
   (let sub_slot -1)
   (let have 0)
   (let alive 1)
+  ; Until it authenticates, a client may not sit idle (or stop reading) for long
+  (let awaiting_auth (&& (!= (load64 SRV_AUTH_SECRET) 0) (> (load64 SRV_UNAUTH_TIMEOUT_S) 0)))
+  (if awaiting_auth (socket_set_timeouts cfd (load64 SRV_UNAUTH_TIMEOUT_S)))
   (while (== alive 1)
     (if (< have WIRE_HDR_SIZE)
       (do
+        (if (>= sub_slot 0) (sub_wait_readable cfd sub_slot))
         (let r (recv cfd (+ rx have) (- RX_BUF_CAP have) 0))
         (if (<= r 0) (break))
         (set have (+ have r))
@@ -3349,7 +4413,7 @@
     (let auth_off (&& (== (load64 SRV_AUTH_SECRET) 0) (== (load64 SRV_RAFT_ON) 0)))
     (while (<= (+ pos WIRE_HDR_SIZE) have)
       (if (&& auth_off (<= (+ pos 24) have) (== (load32 (+ rx pos)) 0x12015453) (== (load32 (+ rx pos 8)) 0x0C000000))
-        (if (&& (== (arrow TTL_IDX len) 0) (== (arrow BLOBS_IDX len) 0) (<= (+ tx_len 38) TX_BUF_CAP) (== (key_valid_for_db (load64 conn_db) (bswap64 (load64 (+ rx pos 16)))) 1))
+        (if (&& (== (arrow TTL_IDX len) 0) (== (load64 SRV_BLOB_SEEN) 0) (<= (+ tx_len 38) TX_BUF_CAP) (== (key_valid_for_db (load64 conn_db) (bswap64 (load64 (+ rx pos 16)))) 1))
           (do
             (let raw_rid (load32 (+ rx pos 4)))
             (let raw_id (load64 (+ rx pos 16)))
@@ -3376,28 +4440,34 @@
               (if (!= k1 -1) (set k2 (posts_hash_lookup_aux local_idx id)))
               (if (== (load64 (arrow sh seq)) s1) (break))
             )
-            (let out (+ tx tx_len))
-            (if (!= k1 -1)
+            ; A blob installed since the check above may belong to the row just read:
+            ; then answer through the locked path below instead
+            (if (== (load64 SRV_BLOB_SEEN) 0)
               (do
-                (store32 (+ out 0) 0x83015453)
-                (store32 (+ out 4) raw_rid)
-                (store32 (+ out 8) 0x1A000000)
-                (store64 (+ out 12) raw_id)
-                (store64 (+ out 20) (bswap64 k1))
-                (store64 (+ out 28) (bswap64 k2))
-                (store16 (+ out 36) 0)
-                (set tx_len (+ tx_len 38))
-              )
-              (do
-                (store32 (+ out 0) 0x81015453)
-                (store32 (+ out 4) raw_rid)
-                (store32 (+ out 8) 0x04000000)
-                (store32 (+ out 12) 0x94010000)
-                (set tx_len (+ tx_len 16))
+                (let out (+ tx tx_len))
+                (if (!= k1 -1)
+                  (do
+                    (store32 (+ out 0) 0x83015453)
+                    (store32 (+ out 4) raw_rid)
+                    (store32 (+ out 8) 0x1A000000)
+                    (store64 (+ out 12) raw_id)
+                    (store64 (+ out 20) (bswap64 k1))
+                    (store64 (+ out 28) (bswap64 k2))
+                    (store16 (+ out 36) 0)
+                    (set tx_len (+ tx_len 38))
+                  )
+                  (do
+                    (store32 (+ out 0) 0x81015453)
+                    (store32 (+ out 4) raw_rid)
+                    (store32 (+ out 8) 0x04000000)
+                    (store32 (+ out 12) 0x94010000)
+                    (set tx_len (+ tx_len 16))
+                  )
+                )
+                (set pos (+ pos 24))
+                (continue)
               )
             )
-            (set pos (+ pos 24))
-            (continue)
           )
         )
       )
@@ -3435,6 +4505,8 @@
         (do
           (if (== (conn_send cfd tx tx_len sub_slot) 0)
             (do
+              ; Part of tx may be on the wire: sending it again would corrupt the stream
+              (set tx_len 0)
               (set alive 0)
               (break)
             )
@@ -3447,24 +4519,18 @@
         (if (&& (!= (load64 SRV_AUTH_SECRET) 0) (== (load64 conn_authed) 0))
           (set rlen (wire_build_err (+ tx tx_len) req_id 401))
           (do
-            (if (< sub_slot 0)
-              (do
-                (set sub_slot (sub_register cfd (load64 conn_db)))
-                (if (>= sub_slot 0)
-                  (do
-                    ; Bound how long a non-reading subscriber can stall delta publishers
-                    (let stv (array 16 u8))
-                    (store64 (+ stv 0) SUB_SEND_TIMEOUT_S)
-                    (store64 (+ stv 8) 0)
-                    (setsockopt cfd SOL_SOCKET SO_SNDTIMEO stv 16)
-                  )
+            ; Earlier replies go out first, under the subscription they were made in
+            (if (> tx_len 0)
+              (if (== (conn_send cfd tx tx_len sub_slot) 0)
+                (do
+                  (set tx_len 0)
+                  (set alive 0)
+                  (break)
                 )
               )
             )
-            (if (< sub_slot 0)
-              (set rlen (wire_build_err (+ tx tx_len) req_id 503))
-              (set rlen (wire_build_ok (+ tx tx_len) req_id (load64 SRV_EPOCH) (total_post_count) 0 1))
-            )
+            (set tx_len 0)
+            (set sub_slot (conn_subscribe cfd sub_slot (load64 conn_db) tx req_id))
           )
         )
         (if (== op OP_UNSUBSCRIBE)
@@ -3477,6 +4543,12 @@
             )
           )
           (set rlen (handle_wire op req_id (+ rx pos WIRE_HDR_SIZE) plen (+ tx tx_len) conn_nonce conn_authed conn_db))
+        )
+      )
+      (if (&& awaiting_auth (!= (load64 conn_authed) 0))
+        (do
+          (set awaiting_auth 0)
+          (socket_set_timeouts cfd 0)
         )
       )
       (set tx_len (+ tx_len rlen))
@@ -3516,6 +4588,26 @@
   (free tx)
   (free rx)
   (close cfd)
+  (conn_release)
+  (return 0)
+)
+
+; Hands an accepted socket to its own detached thread, within the connection limit.
+(fn spawn_conn_worker (cfd)
+  (if (== (conn_admit cfd) 0)
+    (do
+      (close cfd)
+      (return 0)
+    )
+  )
+  (let tid_buf (array 8 u8))
+  (if (== (pthread_create tid_buf 0 (fn_addr conn_worker) cfd) 0)
+    (pthread_detach (load64 tid_buf))
+    (do
+      (close cfd)
+      (conn_release)
+    )
+  )
   (return 0)
 )
 
@@ -3560,10 +4652,10 @@
     (let rlen 0)
     ; Source addresses are spoofable and there is no handshake, so UDP only serves
     ; small read-only requests: no writes/admin ops, no large reflected replies.
-    (if (|| (== op OP_PING) (== op OP_GET))
-      (set rlen (handle_wire op rid (+ pkt WIRE_HDR_SIZE) plen rep nonce authed udb))
-      (set rlen (wire_build_err rep rid 403))
-    )
+    ; Anything else gets no answer at all: an error reply to an error reply would
+    ; bounce between two servers forever after a single spoofed datagram.
+    (if (&& (!= op OP_PING) (!= op OP_GET)) (continue))
+    (set rlen (handle_wire op rid (+ pkt WIRE_HDR_SIZE) plen rep nonce authed udb))
     (if (> rlen UDP_MAX_REPLY) (set rlen (wire_build_err rep rid 413)))
     (if (> rlen 0) (sendto ufd rep rlen 0 cli (load32 clen)))
   )
@@ -3573,9 +4665,93 @@
   (return 0)
 )
 
+; One /healthz client: what has arrived of its request and when to stop waiting.
+(struct HzClient
+  (have i64)
+  (deadline i64)
+  (req (array 1024 u8))
+)
+
+; Answers whatever request has arrived and closes the connection.
+(fn hz_respond_and_close (cfd req n)
+  (let resp (array 1024 u8))
+  (store8 (+ req n) 0)
+  (let rn 0)
+  (if (== (http_is_healthz req n) 0)
+    (set rn (snprintf resp 1024 "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" 0 0 0))
+    (if (!= (load64 SRV_SHUTDOWN) 0)
+      (set rn (snprintf resp 1024 "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"status\":\"shutting_down\"}\n" 0 0 0))
+      (if (!= (load64 SRV_RAFT_ON) 0)
+        (set rn (raft_healthz_response resp 1024))
+        (set rn (snprintf resp 1024 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"status\":\"ok\",\"role\":\"standalone\",\"shards\":16,\"posts\":%lld,\"epoch\":%lld}\n" (total_post_count) (load64 SRV_EPOCH) 0))
+      )
+    )
+  )
+  (send_exact cfd resp rn)
+  ; Half-close and let the client finish so unread bytes don't trigger an RST
+  ; that could discard the response.
+  (shutdown cfd 1)
+  (close cfd)
+  (return 0)
+)
+
+; Reads what a client has sent. Returns 1 once it is time to answer: end of the
+; request headers, full buffer, EOF/error, or its deadline.
+(fn hz_read ((c HzClient) cfd readable)
+  (if readable
+    (do
+      (let have (arrow c have))
+      (let r (recv cfd (+ (arrow c req) have) (- (- HZ_REQ_CAP 1) have) MSG_DONTWAIT))
+      (if (<= r 0) (return 1))
+      (set have (+ have r))
+      (set (arrow c have) have)
+      (if (>= have (- HZ_REQ_CAP 1)) (return 1))
+      (if (>= have 4)
+        (if (== (load32 (+ (arrow c req) (- have 4))) 0x0A0D0A0D) (return 1))
+      )
+    )
+  )
+  (return (>= (now_ms) (arrow c deadline)))
+)
+
+; Puts a new client into a free poll slot (1..HZ_MAX_CLIENTS). When all are taken
+; the one waiting longest is dropped, so silent connections can't keep probes out.
+(fn hz_add_client (pfds clients cfd)
+  (let csz (sizeof HzClient))
+  (let slot 1)
+  (let oldest_deadline 0x7FFFFFFFFFFFFFFF)
+  (let i 1)
+  (while (<= i HZ_MAX_CLIENTS)
+    (if (== (load32 (+ pfds (* i 8))) 0xFFFFFFFF)
+      (do
+        (set slot i)
+        (break)
+      )
+    )
+    (let c (struct HzClient) (+ clients (* i csz)))
+    (if (< (arrow c deadline) oldest_deadline)
+      (do
+        (set oldest_deadline (arrow c deadline))
+        (set slot i)
+      )
+    )
+    (set i (+ i 1))
+  )
+  (let old_fd (load32 (+ pfds (* slot 8))))
+  (if (!= old_fd 0xFFFFFFFF) (close old_fd))
+  (let c (struct HzClient) (+ clients (* slot csz)))
+  (set (arrow c have) 0)
+  (set (arrow c deadline) (+ (now_ms) HZ_DEADLINE_MS))
+  (store32 (+ pfds (* slot 8)) cfd)
+  (store32 (+ pfds (* slot 8) 4) POLLIN)
+  (return 0)
+)
+
+; One thread multiplexing the listener (poll slot 0) and its clients with poll(),
+; so a slow or silent client never delays anyone else's health check.
 (fn metrics_worker (arg)
   (let mport arg)
-  (let lfd (socket AF_INET SOCK_STREAM 0))
+  (let lfd (socket AF_INET (| SOCK_STREAM SOCK_NONBLOCK) 0))
   (if (< lfd 0) (return 0))
   (let one (array 4 u8))
   (store32 one 1)
@@ -3591,65 +4767,59 @@
       (return 0)
     )
   )
-  (if (< (listen lfd 32) 0)
+  (if (< (listen lfd 128) 0)
     (do
       (close lfd)
       (return 0)
     )
   )
-  (let req (array 1024 u8))
-  (let resp (array 1024 u8))
-  ; 500 ms SO_RCVTIMEO so idle clients can't starve liveness probes for long
-  (let tv (array 16 u8))
-  (store64 (+ tv 0) 0)
-  (store64 (+ tv 8) 500000)
+  ; struct pollfd = [fd i32][events i16][revents i16]; fd -1 is ignored by poll()
+  (let pfds (calloc (+ HZ_MAX_CLIENTS 1) 8))
+  (let clients (calloc (+ HZ_MAX_CLIENTS 1) (sizeof HzClient)))
+  (if (|| (== pfds 0) (== clients 0)) (fatal_exit "cannot allocate /healthz client table"))
+  (store32 pfds lfd)
+  (store32 (+ pfds 4) POLLIN)
+  (let i 1)
+  (while (<= i HZ_MAX_CLIENTS)
+    (store32 (+ pfds (* i 8)) -1)
+    (set i (+ i 1))
+  )
   (while (== (load64 SRV_SHUTDOWN) 0)
-    (let cfd (accept lfd 0 0))
-    (if (< cfd 0)
+    (if (< (poll pfds (+ HZ_MAX_CLIENTS 1) 50) 0)
       (do
-        (if (!= (load64 SRV_SHUTDOWN) 0) (break))
         (usleep 10000)
         (continue)
       )
     )
-    (setsockopt cfd SOL_SOCKET SO_RCVTIMEO tv 16)
-    (let n (http_read_request cfd req 1023))
-    (store8 (+ req n) 0)
-    (let rn 0)
-    (if (== (http_is_healthz req n) 0)
-      (set rn (snprintf resp 1024 "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" 0 0 0))
-      (if (!= (load64 SRV_SHUTDOWN) 0)
-        (set rn (snprintf resp 1024 "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"status\":\"shutting_down\"}\n" 0 0 0))
-        (if (!= (load64 SRV_RAFT_ON) 0)
-          (set rn (raft_healthz_response resp 1024))
-          (set rn (snprintf resp 1024 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"status\":\"ok\",\"role\":\"standalone\",\"shards\":16,\"posts\":%lld,\"epoch\":%lld}\n" (total_post_count) (load64 SRV_EPOCH) 0))
+    (set i 1)
+    (while (<= i HZ_MAX_CLIENTS)
+      (let cfd (load32 (+ pfds (* i 8))))
+      (if (!= cfd 0xFFFFFFFF)
+        (do
+          (let c (struct HzClient) (+ clients (* i (sizeof HzClient))))
+          (if (hz_read c cfd (!= (load16 (+ pfds (* i 8) 6)) 0))
+            (do
+              (hz_respond_and_close cfd (arrow c req) (arrow c have))
+              (store32 (+ pfds (* i 8)) -1)
+            )
+          )
+        )
+      )
+      (set i (+ i 1))
+    )
+    ; Accept after serving, so no result of this poll() is applied to a new client
+    (if (!= (load16 (+ pfds 6)) 0)
+      (do
+        (let cfd (accept lfd 0 0))
+        (if (< cfd 0)
+          (usleep 10000)
+          (hz_add_client pfds clients cfd)
         )
       )
     )
-    (send_exact cfd resp rn)
-    ; Half-close and let the client finish so unread bytes don't trigger an RST
-    ; that could discard the response.
-    (shutdown cfd 1)
-    (close cfd)
   )
   (close lfd)
   (return 0)
-)
-
-; Reads until the end of the request headers, the buffer is full, a recv times
-; out, or 1 s has passed in total (so a trickling client can't hold the worker).
-(fn http_read_request (fd buf cap)
-  (let have 0)
-  (let deadline (+ (now_ms) 1000))
-  (while (&& (< have cap) (< (now_ms) deadline))
-    (let r (recv fd (+ buf have) (- cap have) 0))
-    (if (<= r 0) (break))
-    (set have (+ have r))
-    (if (>= have 4)
-      (if (== (load32 (+ buf (- have 4))) 0x0A0D0A0D) (break))
-    )
-  )
-  (return have)
 )
 
 ; Accepts "GET /healthz" or "HEAD /healthz", optionally followed by a query string.
@@ -3698,11 +4868,7 @@
         (continue)
       )
     )
-    (let tid_buf (array 8 u8))
-    (if (== (pthread_create tid_buf 0 (fn_addr conn_worker) cfd) 0)
-      (pthread_detach (load64 tid_buf))
-      (close cfd)
-    )
+    (spawn_conn_worker cfd)
   )
   (close lfd)
   (unlink upath)
@@ -3713,6 +4879,9 @@
 (const UTAG_ACCEPT 1)
 (const UTAG_RECV 2)
 (const UTAG_SEND 3)
+; uring_process_rx: the connection is a Raft peer's (-1 is a malformed frame)
+(const URING_PEER_CONN -2)
+(const UTAG_TICK 4)
 
 (struct UringConn
   (fd i64)
@@ -3724,6 +4893,8 @@
   (nonce (array 16 u8))
   (authed (array 8 u8))
   (db_id (array 8 u8))
+  ; When the last recv or send completed (unauthenticated idle timeout)
+  (active_ms i64)
 )
 
 (fn uring_process_rx ((c UringConn))
@@ -3733,9 +4904,10 @@
   (let pos 0)
   (let tx_len 0)
   (let auth_off (&& (== (load64 SRV_AUTH_SECRET) 0) (== (load64 SRV_RAFT_ON) 0)))
+  (let peer_conn 0)
   (while (<= (+ pos WIRE_HDR_SIZE) have)
     (if (&& auth_off (<= (+ pos 24) have) (== (load32 (+ rx pos)) 0x12015453) (== (load32 (+ rx pos 8)) 0x0C000000))
-      (if (&& (== (arrow TTL_IDX len) 0) (== (arrow BLOBS_IDX len) 0) (<= (+ tx_len 38) TX_BUF_CAP) (== (key_valid_for_db (load64 (arrow c db_id)) (bswap64 (load64 (+ rx pos 16)))) 1))
+      (if (&& (== (arrow TTL_IDX len) 0) (== (load64 SRV_BLOB_SEEN) 0) (<= (+ tx_len 38) TX_BUF_CAP) (== (key_valid_for_db (load64 (arrow c db_id)) (bswap64 (load64 (+ rx pos 16)))) 1))
         (do
           (let raw_rid (load32 (+ rx pos 4)))
           (let raw_id (load64 (+ rx pos 16)))
@@ -3762,28 +4934,34 @@
             (if (!= k1 -1) (set k2 (posts_hash_lookup_aux local_idx id)))
             (if (== (load64 (arrow sh seq)) s1) (break))
           )
-          (let out (+ tx tx_len))
-          (if (!= k1 -1)
+          ; A blob installed since the check above may belong to the row just read:
+          ; then answer through the locked path below instead
+          (if (== (load64 SRV_BLOB_SEEN) 0)
             (do
-              (store32 (+ out 0) 0x83015453)
-              (store32 (+ out 4) raw_rid)
-              (store32 (+ out 8) 0x1A000000)
-              (store64 (+ out 12) raw_id)
-              (store64 (+ out 20) (bswap64 k1))
-              (store64 (+ out 28) (bswap64 k2))
-              (store16 (+ out 36) 0)
-              (set tx_len (+ tx_len 38))
-            )
-            (do
-              (store32 (+ out 0) 0x81015453)
-              (store32 (+ out 4) raw_rid)
-              (store32 (+ out 8) 0x04000000)
-              (store32 (+ out 12) 0x94010000)
-              (set tx_len (+ tx_len 16))
+              (let out (+ tx tx_len))
+              (if (!= k1 -1)
+                (do
+                  (store32 (+ out 0) 0x83015453)
+                  (store32 (+ out 4) raw_rid)
+                  (store32 (+ out 8) 0x1A000000)
+                  (store64 (+ out 12) raw_id)
+                  (store64 (+ out 20) (bswap64 k1))
+                  (store64 (+ out 28) (bswap64 k2))
+                  (store16 (+ out 36) 0)
+                  (set tx_len (+ tx_len 38))
+                )
+                (do
+                  (store32 (+ out 0) 0x81015453)
+                  (store32 (+ out 4) raw_rid)
+                  (store32 (+ out 8) 0x04000000)
+                  (store32 (+ out 12) 0x94010000)
+                  (set tx_len (+ tx_len 16))
+                )
+              )
+              (set pos (+ pos 24))
+              (continue)
             )
           )
-          (set pos (+ pos 24))
-          (continue)
         )
       )
     )
@@ -3793,11 +4971,23 @@
     (let req_id (bswap32 (load32 (+ rx pos 4))))
     (let plen (bswap32 (load32 (+ rx pos 8))))
     (if (|| (!= magic WIRE_MAGIC) (!= ver WIRE_VERSION) (> plen MAX_FRAME_LEN))
-      (return -1)
+      (do
+        (if (== tx_len 0) (return -1))
+        ; Earlier frames have run, so send their replies first. The bad header
+        ; stays buffered and closes the connection when processing resumes.
+        (break)
+      )
     )
     (let frame_len (+ WIRE_HDR_SIZE plen))
     (if (> (+ pos frame_len) have) (break))
     (if (> (+ tx_len MAX_FRAME_LEN) TX_BUF_CAP) (break))
+    (if (raft_is_peer_request op (arrow c authed))
+      (do
+        ; Hand off once the replies before it have been sent
+        (if (== tx_len 0) (set peer_conn 1))
+        (break)
+      )
+    )
     (let rlen (handle_wire op req_id (+ rx pos WIRE_HDR_SIZE) plen (+ tx tx_len) (arrow c nonce) (arrow c authed) (arrow c db_id)))
     (set tx_len (+ tx_len rlen))
     (set pos (+ pos frame_len))
@@ -3807,6 +4997,7 @@
   (set (arrow c have) rem)
   (set (arrow c tx_len) tx_len)
   (set (arrow c tx_sent) 0)
+  (if peer_conn (return URING_PEER_CONN))
   (return tx_len)
 )
 
@@ -3819,6 +5010,7 @@
       (close (arrow cn fd))
       (set (arrow cn fd) -1)
       (memset (arrow cn nonce) 0 16)
+      (conn_release)
     )
   )
   (return 0)
@@ -3885,16 +5077,44 @@
   (return 0)
 )
 
+; Moves a Raft peer's connection off the ring (see raft_adopt_peer_conn), freeing
+; its slot. Nothing is in flight on it here.
+(fn uring_release_peer_conn ((cn UringConn))
+  (if (== (raft_adopt_peer_conn (arrow cn fd) (arrow cn rx) (arrow cn have) (arrow cn nonce) (arrow cn authed) (arrow cn db_id)) 0)
+    (uring_close_conn cn)
+    (set (arrow cn fd) -1)
+  )
+  (return 0)
+)
+
 ; Handles the buffered frames: a malformed frame closes the connection, replies
 ; are sent, and otherwise more input is awaited.
 (fn uring_process_and_queue ((u IoUring) (cn UringConn) slot)
   (let tlen (uring_process_rx cn))
-  (if (< tlen 0)
-    (uring_close_conn cn)
-    (if (> tlen 0)
-      (uring_queue_send u cn slot)
-      (uring_queue_recv u cn slot)
+  (if (== tlen URING_PEER_CONN)
+    (uring_release_peer_conn cn)
+    (if (< tlen 0)
+      (uring_close_conn cn)
+      (if (> tlen 0)
+        (uring_queue_send u cn slot)
+        (uring_queue_recv u cn slot)
+      )
     )
+  )
+  (return 0)
+)
+
+; Shuts down unauthenticated connections idle for too long; their pending recv or
+; send then completes and the usual path closes them.
+(fn uring_expire_unauth (conns_mem)
+  (let cutoff (- (now_ms) (* (load64 SRV_UNAUTH_TIMEOUT_S) 1000)))
+  (let k 0)
+  (while (< k URING_MAX_CONNS)
+    (let cn (struct UringConn) (+ conns_mem (* k (sizeof UringConn))))
+    (if (&& (>= (arrow cn fd) 0) (== (load64 (arrow cn authed)) 0) (< (arrow cn active_ms) cutoff))
+      (shutdown (arrow cn fd) SHUT_RDWR)
+    )
+    (set k (+ k 1))
   )
   (return 0)
 )
@@ -3924,7 +5144,14 @@
   )
   ; 0 while no accept SQE could be queued (SQ full); retried every iteration
   (let accept_queued (uring_prep_accept u lfd (<< UTAG_ACCEPT 32)))
+  ; With auth, a 1 s ring timeout drives the unauthenticated idle check
+  (let sweeping (&& (!= (load64 SRV_AUTH_SECRET) 0) (> (load64 SRV_UNAUTH_TIMEOUT_S) 0)))
+  (let tick (array 16 u8))
+  (store64 tick 1)
+  (store64 (+ tick 8) 0)
+  (let tick_queued 0)
   (while (== (load64 SRV_SHUTDOWN) 0)
+    (if (&& sweeping (== tick_queued 0)) (set tick_queued (uring_prep_timeout u tick (<< UTAG_TICK 32))))
     (if (== accept_queued 0) (set accept_queued (uring_prep_accept u lfd (<< UTAG_ACCEPT 32))))
     ; Don't block for a completion while no accept is queued: if every in-flight op
     ; is a recv on an idle connection, new clients would never be accepted.
@@ -3948,6 +5175,12 @@
       (if (!= (& res 0x80000000) 0) (set res (| res 0xFFFFFFFF00000000)))
       (let tag (>>> ud 32))
       (let slot (& ud 0xFFFFFFFF))
+      (if (== tag UTAG_TICK)
+        (do
+          (set tick_queued 0)
+          (uring_expire_unauth conns_mem)
+        )
+      )
       (if (== tag UTAG_ACCEPT)
         (do
           (if (< res 0) (usleep 1000))
@@ -3970,15 +5203,22 @@
                 (set k (+ k 1))
               )
               (if (>= free_s 0)
+                (if (== (conn_admit cfd) 0) (set free_s -1))
+              )
+              (if (>= free_s 0)
                 (do
                   (let cn (struct UringConn) (+ conns_mem (* free_s csz)))
                   ; Buffers are kept for the slot's next connection once allocated
                   (if (== (arrow cn rx) 0) (set (arrow cn rx) (calloc 1 RX_BUF_CAP)))
                   (if (== (arrow cn tx) 0) (set (arrow cn tx) (calloc 1 TX_BUF_CAP)))
                   (if (|| (== (arrow cn rx) 0) (== (arrow cn tx) 0))
-                    (close cfd)
+                    (do
+                      (close cfd)
+                      (conn_release)
+                    )
                     (do
                       (set (arrow cn fd) cfd)
+                      (set (arrow cn active_ms) (now_ms))
                       (set (arrow cn have) 0)
                       (set (arrow cn tx_len) 0)
                       (set (arrow cn tx_sent) 0)
@@ -4001,6 +5241,7 @@
               (if (<= res 0)
                 (uring_close_conn cn)
                 (do
+                  (set (arrow cn active_ms) (now_ms))
                   (set (arrow cn have) (+ (arrow cn have) res))
                   (uring_process_and_queue u cn slot)
                 )
@@ -4014,6 +5255,7 @@
                 (if (<= res 0)
                   (uring_close_conn cn)
                   (do
+                    (set (arrow cn active_ms) (now_ms))
                     (set (arrow cn tx_sent) (+ (arrow cn tx_sent) res))
                     (if (< (arrow cn tx_sent) (arrow cn tx_len))
                       (uring_queue_send u cn slot)
@@ -4026,7 +5268,7 @@
           )
         )
       )
-      (set head (+ head 1))
+      (set head (uring_seq_add head 1))
     )
     (mfence)
     (store32 (arrow u cq_head) head)
@@ -4060,6 +5302,72 @@
   (if (== (strcmp role_s "admin") 0) (set role RBAC_ADMIN))
   (if (== role RBAC_NONE) (return 0))
   (return (rbac_add_user SRV_RBAC spec c1 (+ spec c1 1) (- c2 c1 1) role))
+)
+
+; The whole command line: switches, and flags followed by a value (--raft-* are
+; read by raft_parse_args).
+(fn flag_is_switch (a)
+  (return (|| (== (strcmp a "--uring") 0) (== (strcmp a "--udp") 0)
+              (== (strcmp a "--no-fsync") 0) (== (strcmp a "--no-sync") 0)))
+)
+
+(fn flag_takes_value (a)
+  (return (|| (== (strcmp a "--port") 0) (== (strcmp a "--metrics-port") 0) (== (strcmp a "--unix") 0)
+              (== (strcmp a "--data") 0) (== (strcmp a "--auth-secret") 0) (== (strcmp a "--user") 0)
+              (== (strcmp a "--max-connections") 0) (== (strcmp a "--unauth-timeout") 0)
+              (== (strcmp a "--raft-id") 0) (== (strcmp a "--raft-peers") 0)
+              (== (strcmp a "--raft-snapshot-every") 0)))
+)
+
+(fn usage_error (fmt arg)
+  (printf fmt arg 0 0 0)
+  (exit 2)
+  (return 0)
+)
+
+; Refuses anything it doesn't understand: a misspelt or valueless --auth-secret
+; that was skipped would start the server with authentication off.
+(fn validate_args (argc argv)
+  (let i 1)
+  (while (< i argc)
+    (let a (idx argv i))
+    (if (== (flag_is_switch a) 1)
+      (set i (+ i 1))
+      (do
+        (if (== (flag_takes_value a) 0) (usage_error "[strata-lats] unknown argument: %s\n" a))
+        (if (>= (+ i 1) argc) (usage_error "[strata-lats] %s needs a value\n" a))
+        (let v (idx argv (+ i 1)))
+        (if (|| (== (flag_is_switch v) 1) (== (flag_takes_value v) 1))
+          (usage_error "[strata-lats] %s needs a value\n" a)
+        )
+        (if (&& (== (strcmp a "--auth-secret") 0) (== (load8 v) 0))
+          (usage_error "[strata-lats] %s must not be empty\n" a)
+        )
+        (set i (+ i 2))
+      )
+    )
+  )
+  (return 0)
+)
+
+; A non-negative number of at most 5 digits, at least min_value.
+(fn parse_limit (flag v min_value)
+  (let n (parse_decimal v (strlen v)))
+  (if (< n min_value) (usage_error "[strata-lats] invalid value for %s\n" flag))
+  (return n)
+)
+
+(fn parse_limit_args (argc argv)
+  (store64 SRV_MAX_CONNS DEFAULT_MAX_CONNECTIONS)
+  (store64 SRV_UNAUTH_TIMEOUT_S DEFAULT_UNAUTH_TIMEOUT_S)
+  (let i 1)
+  (while (< (+ i 1) argc)
+    (let a (idx argv i))
+    (if (== (strcmp a "--max-connections") 0) (store64 SRV_MAX_CONNS (parse_limit a (idx argv (+ i 1)) 1)))
+    (if (== (strcmp a "--unauth-timeout") 0) (store64 SRV_UNAUTH_TIMEOUT_S (parse_limit a (idx argv (+ i 1)) 0)))
+    (set i (+ i 1))
+  )
+  (return 0)
 )
 
 (fn fatal_exit (msg)
@@ -4158,6 +5466,8 @@
   (store64 SRV_SYNC_IO 1)
   (store64 SRV_AUTH_SECRET 0)
   (rbac_init SRV_RBAC)
+  (validate_args argc argv)
+  (parse_limit_args argc argv)
   (let user_count 0)
   (let i 1)
   (while (< i argc)
@@ -4236,8 +5546,10 @@
   )
   (store64 SRV_DATA_PATH data_path)
   (init_data_dir_path data_path)
+  (lock_data_dir data_path)
   ; A snapshot received from the Raft leader replaces the state files before they load
   (if cluster (raft_install_staged_snapshot))
+  (sync_recovered_state data_path)
   (let rbpath (array 512 u8))
   (snprintf rbpath 512 "%s.replbase" data_path 0 0)
   (store64 SRV_REPLBASE_FD (open rbpath O_RDWR_CREAT FILE_MODE))
@@ -4456,6 +5768,12 @@
   (purge_orphan_meta BLOBS_IDX 1)
   (purge_orphan_meta TTL_IDX 0)
   (report_fts_overflow)
+  ; Logs left mostly dead by the last run are compacted before serving
+  (store64 SRV_BLOB_COMPACT_AT BLOB_LOG_COMPACT_MIN)
+  (store64 SRV_TTL_COMPACT_AT TTL_LOG_COMPACT_MIN)
+  (meta_maybe_compact)
+  ; Files created during startup must survive too
+  (if (== (fsync_data_dir) 0) (fatal_exit "fsync of the data directory failed at startup"))
   (if cluster (raft_cluster_start data_path))
   (if (!= use_udp 0)
     (do
@@ -4555,11 +5873,7 @@
         (continue)
       )
     )
-    (let tid_buf (array 8 u8))
-    (if (== (pthread_create tid_buf 0 (fn_addr conn_worker) cfd) 0)
-      (pthread_detach (load64 tid_buf))
-      (close cfd)
-    )
+    (spawn_conn_worker cfd)
   )
   (shutdown_drain_and_flush)
   (exit 0)
