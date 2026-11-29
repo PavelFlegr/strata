@@ -28,6 +28,9 @@
 (global EMBED_INFLIGHT 4160)
 (global EMBED_MTX 64)
 (global EMBED_PATH 512)
+; The next TX id strata_tx_begin may hand out, carried across close/open (see
+; embed_save_tx_ids). Only read and written with EMBED_MTX held.
+(global EMBED_NEXT_TX_ID 8)
 
 (extern pthread_self () -> u64)
 
@@ -100,6 +103,27 @@
   (return 0)
 )
 
+; --- Transaction ids across close/open -------------------------------------------
+; Every open starts a fresh TX table whose id counter starts at 1, and embedded
+; transactions have no owner to check. If ids restarted, an id kept from before a
+; strata_close would name a transaction begun after the next strata_open, and its
+; write/commit/abort would act on that one. So the counter carries on from where
+; the last open left it: an old id names no transaction and gets 409, as the header
+; promises for a transaction discarded by close.
+
+; Called by strata_close before the engine (and its TX table) goes away
+(fn embed_save_tx_ids ()
+  (store64 EMBED_NEXT_TX_ID (arrow SRV_MVCC next_tx_id))
+  (return 0)
+)
+
+; Called by strata_open once the engine has set up a new TX table
+(fn embed_restore_tx_ids ()
+  (let saved (load64 EMBED_NEXT_TX_ID))
+  (if (> saved (arrow SRV_MVCC next_tx_id)) (set (arrow SRV_MVCC next_tx_id) saved))
+  (return 0)
+)
+
 ; --- Open / close / databases --------------------------------------------------
 
 ; Opens (or creates) a Strata database at `path` (e.g. "/var/lib/app/data.img").
@@ -135,6 +159,7 @@
   (store64 SRV_RAFT_ON 0)
   (rbac_init SRV_RBAC)
   (strata_engine_init EMBED_PATH 0)
+  (embed_restore_tx_ids)
   (store64 EMBED_OPEN 1)
   (pthread_mutex_unlock EMBED_MTX)
   (return 0)
@@ -150,6 +175,8 @@
       ; Orders the store before the load below (see "Open/close gate")
       (mfence)
       (while (embed_calls_in_flight) (usleep EMBED_CLOSE_POLL_US))
+      ; No call is in flight, so no strata_tx_begin can take an id after this
+      (embed_save_tx_ids)
       (strata_engine_close)
     )
   )
@@ -214,7 +241,8 @@
 )
 
 ; Upserts (key, k1, k2) with optional blob (pass blob=0, blen=0 for no blob).
-; Returns 0 on success, or HTTP-style error code (400/404/409/500/507).
+; Returns 0 on success, or HTTP-style error code (400/404/409/413/500/507). 413 is
+; a blob over 65496 bytes in a DB with UNIQUE/FOREIGN KEY rules (see strata.h).
 (fn strata_put (db_id key k1 k2 blob blen)
   (if (== (embed_enter) 0) (return 503))
   (return (embed_leave_write (embed_put db_id key k1 k2 blob blen)))
@@ -396,7 +424,8 @@
 )
 
 ; Deletes a row (and its blob/TTL/FTS postings; honors FOREIGN KEY RESTRICT/CASCADE).
-; Returns 0 on success, 409 if blocked by FK RESTRICT, 400 on bad key.
+; Returns 0 on success, 409 if blocked by FK RESTRICT, 413 if it and its cascade
+; exceed 4096 rows (see strata.h), 400 on bad key.
 (fn strata_delete (db_id key)
   (if (== (embed_enter) 0) (return 503))
   (return (embed_leave_write (embed_delete db_id key)))

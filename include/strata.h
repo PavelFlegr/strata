@@ -61,8 +61,16 @@ typedef struct {
  * strata_put's optional blob is at most 65535 bytes (the wire protocol's limit);
  * a longer blob, or blen > 0 with blob == NULL, is 400.
  * Returns 0 on success, 400 on invalid args, 404 if DB/row not found, 409 on
- * constraint/conflict/overflow, 500 on I/O error, 503 if closed, or 507 if
- * storage/blob/FTS capacity is full. */
+ * constraint/conflict/overflow, 413 (see below), 500 on I/O error, 503 if
+ * closed, or 507 if storage/blob/FTS capacity is full.
+ *
+ * 413 in a database with UNIQUE or FOREIGN KEY rules (from the .cons file the
+ * server writes): those writes are applied as a one-frame atomic batch, as the
+ * server's TX_BATCH, and nothing is changed when it doesn't fit:
+ *   - strata_put with a blob over 65496 bytes (the 65535-byte frame limit minus
+ *     the 39-byte row header), although 65535 is allowed elsewhere;
+ *   - strata_delete whose ON DELETE CASCADE rules reach so many rows that the
+ *     deleted row plus every cascaded row exceeds 4096. */
 int64_t strata_put(int64_t db_id, int64_t key, int64_t k1, int64_t k2,
                    const void *blob, int64_t blen);
 /* Upserts `count` rows (no blobs; a rewritten row loses its TTL) with the
@@ -100,7 +108,11 @@ int64_t strata_set_ttl(int64_t db_id, int64_t key, int64_t ttl_ms);
  * too many transactions are active. A TX idle for over 30 s, or older than 60 s,
  * may be aborted by a later strata_tx_begin (its commit then returns 409).
  * strata_tx_read/write/commit/abort return 503 when no database is open (and
- * 0/400/404/409/500/503/507 as applicable). */
+ * 0/400/404/409/500/503/507 as applicable). An unknown tx_id - never issued,
+ * already committed/aborted, reaped, or discarded by strata_close - is 409 for
+ * read/write/commit and a no-op (0) for abort. Ids are not reused within a
+ * process, even across strata_close/strata_open, so a stale id never names a
+ * newer transaction. */
 int64_t strata_tx_begin(void);
 int64_t strata_tx_read(int64_t tx_id, int64_t db_id, int64_t key,
                        int64_t *out_k1, int64_t *out_k2);
