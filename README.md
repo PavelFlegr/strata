@@ -144,7 +144,7 @@ strata_get(db, 1, &k1, &k2, buf, sizeof(buf), &blen);
 strata_close();
 ```
 
-Link your C/C++/FFI binary with `build/libstrata.a -lpthread`. Full C API (multi-DB, `strata_patch_add`, `strata_set_ttl`, `strata_fts_search`, SSI MVCC `strata_tx_*`, `strata_checkpoint`) is declared in [`include/strata.h`](include/strata.h). The archive exports only these `strata_*` functions; the engine's internal symbols are local, so they can't clash with the host program's.
+Link your C/C++/FFI binary with `build/libstrata.a -lpthread`. Full C API (multi-DB, `strata_put_batch`, `strata_patch_add`, `strata_set_ttl`, `strata_fts_search`, SSI MVCC `strata_tx_*`, `strata_add_constraint` for `CHECK`/`UNIQUE`/`FOREIGN KEY`, `strata_define_view`/`strata_read_view`/`strata_drop_view`, `strata_query`, `strata_group_by`, `strata_eval_plan`, `strata_auto_index_count`, `strata_checkpoint`) is declared in [`include/strata.h`](include/strata.h). The archive exports only these `strata_*` functions; the engine's internal symbols are local, so they can't clash with the host program's.
 
 Behaviour worth knowing (details in `strata.h`):
 

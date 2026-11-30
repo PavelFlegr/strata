@@ -136,6 +136,65 @@ int64_t strata_checkpoint(void);
 int64_t strata_count(void);
 int64_t strata_epoch(void);
 
+/* --- Relational API: Constraints, Views, Queries & Secondary Auto-Indexes --- */
+
+/* Filter / CHECK comparison operators */
+#define STRATA_FLT_NONE 0
+#define STRATA_FLT_EQ   1
+#define STRATA_FLT_NE   2
+#define STRATA_FLT_GT   3
+#define STRATA_FLT_GE   4
+#define STRATA_FLT_LT   5
+#define STRATA_FLT_LE   6
+
+/* Constraint kinds */
+#define STRATA_CONS_UNIQUE 1
+#define STRATA_CONS_FK     2
+#define STRATA_CONS_CHECK  3
+
+/* Foreign-key delete actions (pass as `val` when kind == STRATA_CONS_FK) */
+#define STRATA_FK_RESTRICT 0
+#define STRATA_FK_CASCADE  1
+
+/* Add a persistent CHECK, UNIQUE, or FOREIGN KEY constraint on `db_id`.
+ * col: 0 (key), 1 (k1), or 2 (k2). Returns 0 on success, 400/404/409/500/503 on error. */
+int64_t strata_add_constraint(int64_t db_id, int64_t kind, int64_t col,
+                              int64_t op, int64_t val);
+
+/* Named filtered views (pass op=STRATA_FLT_NONE for unfiltered).
+ * strata_define_view returns view id (> 0) or negative error (-4/-400/-404/-503).
+ * strata_drop_view returns 0 on success, 404 if not found, 400/503 on error.
+ * strata_read_view writes up to max_out rows and returns count (>= 0) or negative error. */
+int64_t strata_define_view(int64_t db_id, const char *name,
+                           int64_t col, int64_t op, int64_t val);
+int64_t strata_drop_view(int64_t db_id, const char *name);
+int64_t strata_read_view(int64_t db_id, const char *name, int64_t after_key,
+                         strata_row_t *out_rows, int64_t max_out);
+
+/* Structured relational query: FILTER + ORDER BY + LIMIT + cursor pagination.
+ * filter_op == STRATA_FLT_NONE scans all rows; otherwise filters on filter_col.
+ * order_col < 0 sorts by primary key; 0..2 sorts by that column (order_desc != 0 for DESC).
+ * Automatically builds and uses adaptive secondary auto-indexes on k1/k2.
+ * Returns row count written (>= 0), or negative error (-400/-404/-503). */
+int64_t strata_query(int64_t db_id, int64_t filter_col, int64_t filter_op,
+                     int64_t filter_val, int64_t order_col, int64_t order_desc,
+                     int64_t limit, int64_t after_key,
+                     strata_row_t *out_rows, int64_t max_out);
+
+/* Grouped aggregation: optional FILTER + GROUP BY group_col, SUM(sum_col).
+ * Writes each group as { key = group_val, k1 = count, k2 = sum }.
+ * Returns group count written (>= 0), or negative error (-400/-404/-409/-503). */
+int64_t strata_group_by(int64_t db_id, int64_t filter_col, int64_t filter_op,
+                        int64_t filter_val, int64_t group_col, int64_t sum_col,
+                        strata_row_t *out_rows, int64_t max_out);
+
+/* Execute a raw binary Plan IR payload (compound AND/OR/NOT FILTER, GROUP_BY, ORDER_BY, LIMIT). */
+int64_t strata_eval_plan(int64_t db_id, const void *plan_bytes, int64_t plan_len,
+                         strata_row_t *out_rows, int64_t max_out);
+
+/* Number of active adaptive secondary auto-indexes on `db_id` (>= 0), or negative error. */
+int64_t strata_auto_index_count(int64_t db_id);
+
 #ifdef __cplusplus
 }
 #endif
