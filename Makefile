@@ -105,5 +105,11 @@ lib-test-bin: lib
 lib-test: lib-test-bin
 	for t in $(EMBEDDED_TESTS); do ./$$t || exit 1; done
 
+stress: lib
+	gcc -O2 -Wall -Iinclude bench/stress_test.c build/libstrata.a -lpthread -o build/stress_test
+	gcc -O2 -Wall -Iinclude bench/breaker_test.c build/libstrata.a -lpthread -o build/breaker_test
+	./build/stress_test
+	./build/breaker_test
+
 clean:
 	rm -rf build
