@@ -394,7 +394,8 @@ def test_used_index_is_evicted_after_cold_writes(c):
     assert explain(c, plan) == (EXPLAIN_SEC_INDEX_SCAN, 1, 1), "index was not built"
     assert query_keys(c, plan) == expected  # served from the index: one hit
 
-    put_rows(c, [(100 + k % 4, 0, 0) for k in range(AUTO_INDEX_EVICT_WRITES)])
+    # Distinct keys: a PUT_BATCH applies only the last row it holds for a key
+    put_rows(c, [(100 + k, 0, 0) for k in range(AUTO_INDEX_EVICT_WRITES)])
     _, _, active = explain(c)
     assert active == 0, f"an auto-index used once is still active after {AUTO_INDEX_EVICT_WRITES} cold writes"
     print(f"  [PASS] an index used once is dropped after {AUTO_INDEX_EVICT_WRITES} cold writes")

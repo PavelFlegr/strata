@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include "strata.h"
 
@@ -777,10 +778,266 @@ static void attack25_self_ref_fk_restrict(void) {
               (long long)drc);
 }
 
+/* Attack 26: strata_query ORDER BY a column + after_key cursor paging.
+ * The header advertises "FILTER + ORDER BY + LIMIT + cursor pagination", but the
+ * cursor is a key: rows with key <= after_key are dropped *before* the column sort.
+ * When k1 order differs from key order, paging by the last row's key skips and
+ * repeats rows. The server refuses exactly this (eval_plan_decode: "Only
+ * key-ordered results can resume after a key" -> error 3); the library must either
+ * refuse it too (-400) or return every row exactly once. */
+static void attack26_order_by_cursor_paging(void) {
+    printf("[Attack 26] strata_query ORDER BY k1 + after_key cursor paging...\n");
+    int64_t db = strata_create_db("atk26");
+    EXPECT_OK(db > 0, "create atk26");
+    enum { ROWS = 10, PAGE = 3 };
+    /* k1 descends as the key ascends, so k1 order is the reverse of key order */
+    for (int64_t k = 1; k <= ROWS; k++)
+        EXPECT_OK(strata_put(db, k, 100 - k, 0, NULL, 0) == 0, "put %lld", (long long)k);
+
+    strata_row_t out[ROWS];
+    int64_t first = strata_query(db, 0, STRATA_FLT_NONE, 0, 1, 0, PAGE, -1, out, ROWS);
+    EXPECT_OK(first == PAGE, "first page returned %lld rows", (long long)first);
+    if (first != PAGE) return;
+
+    int64_t next = strata_query(db, 0, STRATA_FLT_NONE, 0, 1, 0, PAGE, out[PAGE - 1].key, out, ROWS);
+    if (next == -400) return; /* refused like the server: fine */
+
+    /* Accepted: then paging must visit every row exactly once, in k1 order */
+    int seen[ROWS + 1] = {0};
+    int64_t after = -1, last_k1 = INT64_MIN;
+    int total = 0, out_of_order = 0;
+    for (int page = 0; page < ROWS; page++) {
+        int64_t n = strata_query(db, 0, STRATA_FLT_NONE, 0, 1, 0, PAGE, after, out, ROWS);
+        if (n <= 0) break;
+        for (int64_t i = 0; i < n; i++) {
+            if (out[i].key >= 1 && out[i].key <= ROWS) seen[out[i].key]++;
+            if (out[i].k1 < last_k1) out_of_order++;
+            last_k1 = out[i].k1;
+            total++;
+        }
+        after = out[n - 1].key;
+    }
+    int missing = 0, repeated = 0;
+    for (int k = 1; k <= ROWS; k++) {
+        if (seen[k] == 0) missing++;
+        if (seen[k] > 1) repeated++;
+    }
+    EXPECT_OK(missing == 0 && repeated == 0 && out_of_order == 0,
+              "ORDER BY k1 paging over %d rows returned %d rows: %d never returned, "
+              "%d repeated, %d out of order (cursor accepted instead of -400)",
+              ROWS, total, missing, repeated, out_of_order);
+}
+
+/* Attack 27: strata_read_view silently truncates at the server's 1000-row reply cap.
+ * The header promises "writes up to max_out rows and returns count", so a caller
+ * that gets fewer rows than it had room for reads that as the end of the view. The
+ * server flags its capped reply with a trailing byte; the library has no flag and
+ * drops the rest. Page the way such a caller does (stop on a short page) and check
+ * every row of the view is returned, as strata_query returns them. */
+static void attack27_read_view_silent_cap(void) {
+    printf("[Attack 27] strata_read_view over a 1500-row view with room for 4000...\n");
+    int64_t db = strata_create_db("atk27");
+    EXPECT_OK(db > 0, "create atk27");
+    enum { ROWS = 1500, ROOM = 4000 };
+    strata_row_t *batch = calloc(ROWS, sizeof *batch);
+    strata_row_t *out = calloc(ROOM, sizeof *out);
+    if (!batch || !out) { BUG("out of memory"); free(batch); free(out); return; }
+    for (int64_t k = 0; k < ROWS; k++) batch[k] = (strata_row_t){ .key = k + 1, .k1 = 7, .k2 = 0 };
+    EXPECT_OK(strata_put_batch(db, batch, ROWS) == 0, "put_batch %d rows", ROWS);
+    EXPECT_OK(strata_define_view(db, "sevens", 1, STRATA_FLT_EQ, 7) > 0, "define view");
+
+    int64_t via_query = strata_query(db, 1, STRATA_FLT_EQ, 7, -1, 0, 0, -1, out, ROOM);
+    EXPECT_OK(via_query == ROWS, "strata_query returned %lld rows", (long long)via_query);
+
+    int64_t total = 0, after = -1;
+    for (int page = 0; page < 10; page++) {
+        int64_t n = strata_read_view(db, "sevens", after, out, ROOM);
+        if (n <= 0) break;
+        total += n;
+        after = out[n - 1].key;
+        if (n < ROOM) break; /* a short page means the view is exhausted */
+    }
+    EXPECT_OK(total == ROWS,
+              "strata_read_view returned %lld of %d rows with room for %d and no sign of more",
+              (long long)total, ROWS, ROOM);
+    free(batch);
+    free(out);
+}
+
+/* Attack 28: a CHECK rule added while strata_put is in flight. The put passed the
+ * CHECK under the old rules, then waited for its shard while add_constraint held
+ * every shard; it must be re-checked, not written unchecked after the rule was
+ * published. Witness: a key read as absent right after add_constraint returned is
+ * written later, so its put took effect after the rule and must obey it. */
+static atomic_long g_atk28_cur;
+static atomic_int g_atk28_stop;
+static int64_t g_atk28_db;
+static void *atk28_putter(void *arg) {
+    (void)arg;
+    for (int64_t k = 1; !atomic_load(&g_atk28_stop) && k < (1 << 20); k++) {
+        atomic_store(&g_atk28_cur, k);
+        strata_put(g_atk28_db, k, 5, 0, NULL, 0);
+    }
+    return NULL;
+}
+
+static void attack28_check_rule_put_race(const char *path) {
+    printf("[Attack 28] CHECK rule added while strata_put is in flight...\n");
+    EXPECT_OK(strata_close() == 0, "close before atk28");
+    EXPECT_OK(strata_open(path, 0) == 0, "open atk28 path");
+    int violations = 0;
+    for (int round = 0; round < 5; round++) {
+        char name[32];
+        snprintf(name, sizeof name, "atk28_%d", round);
+        g_atk28_db = strata_create_db(name);
+        EXPECT_OK(g_atk28_db > 0, "create %s", name);
+        atomic_store(&g_atk28_stop, 0);
+        atomic_store(&g_atk28_cur, 0);
+        pthread_t th;
+        pthread_create(&th, NULL, atk28_putter, NULL);
+        usleep(20000);
+        EXPECT_OK(strata_add_constraint(g_atk28_db, STRATA_CONS_CHECK, 1, STRATA_FLT_GE, 10) == 0,
+                  "add CHECK k1 >= 10");
+        int64_t cur = atomic_load(&g_atk28_cur);
+        int absent[8];
+        for (int i = 0; i < 8; i++)
+            absent[i] = strata_get(g_atk28_db, cur - 2 + i, NULL, NULL, NULL, 0, NULL) == 404;
+        usleep(5000);
+        atomic_store(&g_atk28_stop, 1);
+        pthread_join(th, NULL);
+        for (int i = 0; i < 8; i++) {
+            int64_t k1 = 0;
+            if (absent[i] && strata_get(g_atk28_db, cur - 2 + i, &k1, NULL, NULL, 0, NULL) == 0 && k1 < 10)
+                violations++;
+        }
+    }
+    EXPECT_OK(violations == 0,
+              "%d row(s) with k1 = 5 written after CHECK k1 >= 10 was added and acknowledged", violations);
+}
+
+/* Attack 29: strata_put_batch judges CHECK on the chunk's end state (strata.h), like
+ * UNIQUE/FK: a row that a later row of the same batch rewrites is never stored. */
+static void attack29_batch_check_end_state(void) {
+    printf("[Attack 29] put_batch CHECK judged on the end state...\n");
+    int64_t db = strata_create_db("atk29");
+    EXPECT_OK(db > 0, "create atk29");
+    EXPECT_OK(strata_add_constraint(db, STRATA_CONS_CHECK, 1, STRATA_FLT_GE, 10) == 0, "add CHECK");
+    strata_row_t ok_end[2] = { { 1, 5, 0 }, { 1, 20, 0 } };
+    int64_t rc = strata_put_batch(db, ok_end, 2);
+    int64_t k1 = 0;
+    EXPECT_OK(rc == 0 && strata_get(db, 1, &k1, NULL, NULL, 0, NULL) == 0 && k1 == 20,
+              "batch [(1,k1=5),(1,k1=20)] ends valid but got rc=%lld (k1=%lld)", (long long)rc, (long long)k1);
+    strata_row_t bad_end[2] = { { 2, 20, 0 }, { 2, 5, 0 } };
+    EXPECT_OK(strata_put_batch(db, bad_end, 2) == 409, "batch ending with k1=5 must get 409");
+    EXPECT_OK(strata_get(db, 2, NULL, NULL, NULL, 0, NULL) == 404, "refused batch left key 2 behind");
+    /* The non-negative k1 rule likewise: only the row that is stored counts */
+    strata_row_t neg_then_ok[2] = { { 3, -1, 0 }, { 3, 15, 0 } };
+    rc = strata_put_batch(db, neg_then_ok, 2);
+    EXPECT_OK(rc == 0, "batch [(3,k1=-1),(3,k1=15)] ends valid but got rc=%lld", (long long)rc);
+    strata_row_t ok_then_neg[2] = { { 4, 15, 0 }, { 4, -1, 0 } };
+    EXPECT_OK(strata_put_batch(db, ok_then_neg, 2) == 409, "batch ending with k1=-1 must get 409");
+}
+
+/* Attack 30: a transaction past its 256 distinct read or write keys. That is a limit
+ * (503), not a serialization conflict (409, which clients retry, here forever), and
+ * it must not silently abort the transaction. */
+static void attack30_tx_key_limits(void) {
+    printf("[Attack 30] Transaction past 256 distinct read / write keys...\n");
+    int64_t db = strata_create_db("atk30");
+    EXPECT_OK(db > 0, "create atk30");
+    for (int64_t k = 1; k <= 300; k++) strata_put(db, k, k, 0, NULL, 0);
+
+    int64_t t = strata_tx_begin();
+    EXPECT_OK(t > 0, "tx_begin");
+    int64_t k1 = 0, rc = 0;
+    for (int64_t k = 1; k <= 256 && rc == 0; k++) rc = strata_tx_read(t, db, k, &k1, NULL);
+    EXPECT_OK(rc == 0, "reading 256 keys failed (rc=%lld)", (long long)rc);
+    rc = strata_tx_read(t, db, 257, &k1, NULL);
+    EXPECT_OK(rc == 503, "257th distinct read got %lld instead of 503", (long long)rc);
+    EXPECT_OK(strata_tx_read(t, db, 1, &k1, NULL) == 0 && k1 == 1, "re-read after the limit failed");
+    EXPECT_OK(strata_tx_write(t, db, 1, 77, 0) == 0, "write after the read limit failed");
+    rc = strata_tx_commit(t);
+    EXPECT_OK(rc == 0, "commit after hitting the read limit got %lld", (long long)rc);
+    EXPECT_OK(strata_get(db, 1, &k1, NULL, NULL, 0, NULL) == 0 && k1 == 77, "committed write missing");
+
+    t = strata_tx_begin();
+    rc = 0;
+    for (int64_t k = 1; k <= 256 && rc == 0; k++) rc = strata_tx_write(t, db, k, 1000 + k, 0);
+    EXPECT_OK(rc == 0, "writing 256 keys failed (rc=%lld)", (long long)rc);
+    rc = strata_tx_write(t, db, 257, 1257, 0);
+    EXPECT_OK(rc == 503, "257th distinct write got %lld instead of 503", (long long)rc);
+    rc = strata_tx_commit(t);
+    EXPECT_OK(rc == 0, "commit after hitting the write limit got %lld", (long long)rc);
+    EXPECT_OK(strata_get(db, 256, &k1, NULL, NULL, 0, NULL) == 0 && k1 == 1256, "256th write not committed");
+    EXPECT_OK(strata_get(db, 257, &k1, NULL, NULL, 0, NULL) == 0 && k1 == 257, "refused 257th write applied");
+}
+
+/* Attack 31: a write in a database with UNIQUE rules goes through META_MTX, as do
+ * batches and transaction commits. With a plain (unfair) mutex, threads that release
+ * it and loop straight back kept re-taking it: one strata_put waited ~50 s. */
+static atomic_int g_atk31_stop;
+static int64_t g_atk31_db;
+static double atk31_now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec / 1e9;
+}
+static void *atk31_batcher(void *arg) {
+    int64_t base = 100000 + (int64_t)(intptr_t)arg * 1000000;
+    uint64_t seed = 31 + (uint64_t)(intptr_t)arg;
+    strata_row_t rows[64];
+    while (!atomic_load(&g_atk31_stop)) {
+        for (int i = 0; i < 64; i++) {
+            rows[i].key = base + (int64_t)(xorshift64(&seed) % 100000);
+            rows[i].k1 = rows[i].key;
+            rows[i].k2 = 0;
+        }
+        strata_put_batch(g_atk31_db, rows, 64);
+    }
+    return NULL;
+}
+static void *atk31_txer(void *arg) {
+    uint64_t seed = 97 + (uint64_t)(intptr_t)arg;
+    while (!atomic_load(&g_atk31_stop)) {
+        int64_t t = strata_tx_begin();
+        if (!t) continue;
+        for (int i = 0; i < 4; i++)
+            strata_tx_write(t, g_atk31_db, 50000 + (int64_t)(xorshift64(&seed) % 1000),
+                            7000000 + (int64_t)(xorshift64(&seed) % 1000000), 0);
+        strata_tx_commit(t);
+    }
+    return NULL;
+}
+
+static void attack31_meta_lock_fairness(void) {
+    printf("[Attack 31] Ruled-DB strata_put while batches and commits hammer META_MTX...\n");
+    g_atk31_db = strata_create_db("atk31");
+    EXPECT_OK(g_atk31_db > 0, "create atk31");
+    EXPECT_OK(strata_add_constraint(g_atk31_db, STRATA_CONS_UNIQUE, 1, 0, 0) == 0, "add UNIQUE");
+    atomic_store(&g_atk31_stop, 0);
+    pthread_t th[6];
+    for (intptr_t i = 0; i < 4; i++) pthread_create(&th[i], NULL, atk31_batcher, (void *)i);
+    for (intptr_t i = 4; i < 6; i++) pthread_create(&th[i], NULL, atk31_txer, (void *)i);
+    usleep(200000);
+    double start = atk31_now(), worst = 0;
+    int calls = 0;
+    while (atk31_now() - start < 2.0) {
+        double t0 = atk31_now();
+        strata_put(g_atk31_db, 1 + calls, 900000000 + calls, 0, NULL, 0);
+        double took = atk31_now() - t0;
+        if (took > worst) worst = took;
+        calls++;
+    }
+    atomic_store(&g_atk31_stop, 1);
+    for (int i = 0; i < 6; i++) pthread_join(th[i], NULL);
+    EXPECT_OK(worst < 2.0 && calls >= 10,
+              "strata_put starved behind batches/commits: %d calls in 2 s, worst wait %.2f s", calls, worst);
+}
+
 int main(void) {
     const char *dir = "build/breaker_tmp";
     char cmd[256];
-    snprintf(cmd, sizeof(cmd), "rm -rf %s && mkdir -p %s/d1 %s/d2 %s/d3 %s/d4 %s/d5", dir, dir, dir, dir, dir, dir);
+    snprintf(cmd, sizeof(cmd), "rm -rf %s && mkdir -p %s/d1 %s/d2 %s/d3 %s/d4 %s/d5 %s/d6", dir, dir, dir, dir, dir, dir, dir);
     assert(system(cmd) == 0);
 
     const char *p1 = "build/breaker_tmp/d1/strata.img";
@@ -788,6 +1045,7 @@ int main(void) {
     const char *p3 = "build/breaker_tmp/d3/strata.img";
     const char *p4 = "build/breaker_tmp/d4/strata.img";
     const char *p5 = "build/breaker_tmp/d5/strata.img";
+    const char *p6 = "build/breaker_tmp/d6/strata.img";
     assert(strata_open(p1, 0) == 0);
 
     attack1_auto_idx_unique_ttl();
@@ -814,6 +1072,12 @@ int main(void) {
     attack23_48bit_key_boundaries();
     attack24_compound_plan_ir();
     attack25_self_ref_fk_restrict();
+    attack26_order_by_cursor_paging();
+    attack27_read_view_silent_cap();
+    attack29_batch_check_end_state();
+    attack30_tx_key_limits();
+    attack31_meta_lock_fairness();
+    attack28_check_rule_put_race(p6);
 
     assert(strata_close() == 0);
     snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
@@ -823,6 +1087,6 @@ int main(void) {
         printf("\n[BREAKER FOUND %d BUG(S)!]\n", g_failures);
         return 1;
     }
-    printf("\n[BREAKER: 0 BUGS FOUND ACROSS ALL 25 ATTACKS]\n");
+    printf("\n[BREAKER: 0 BUGS FOUND ACROSS ALL 31 ATTACKS]\n");
     return 0;
 }

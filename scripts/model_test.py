@@ -541,6 +541,21 @@ class Seq:
             self.apply_mutation(cl.db, kind, key, values, blob)
             self.stats["patch_ok"] += kind == 2
 
+    def put_batch_error(self, db, rows):
+        """A batch is judged on the rows it stores: a row a later row of the batch
+        rewrites only needs a valid key. Keys and negative k1 are checked first, in
+        order, then the CHECK rules."""
+        rewritten = [any(r[0] == later[0] for later in rows[i + 1:]) for i, r in enumerate(rows)]
+        for (key, k1, _), later in zip(rows, rewritten):
+            if key in BAD_KEYS:
+                return 400
+            if k1 < 0 and not later:
+                return 409
+        for (key, k1, k2), later in zip(rows, rewritten):
+            if not later and self.violates(db, key, k1, k2):
+                return 409
+        return None
+
     def op_put_batch(self, cl):
         rows = []
         for _ in range(self.rng.choice([1, 2, 5, 20])):
@@ -549,7 +564,7 @@ class Seq:
             rows.append((key, k1, self.k2()))
         if self.rng.random() < 0.02:
             rows = []
-        err = 3 if not rows else next(filter(None, (self.check_row(cl.db, *r) for r in rows)), None)
+        err = 3 if not rows else self.put_batch_error(cl.db, rows)
         self.log(f"PUT_BATCH db={cl.db} {rows[:6]}... -> {err}")
         got = code(cl.c.rpc(OP_PUT_BATCH, put_batch_pay(rows)))
         assert got == err, f"PUT_BATCH: got {got} want {err}"
@@ -684,7 +699,7 @@ class Seq:
             return
         if r < 0.3:
             name = self.rng.choice([b"", b"d" * 33])
-            assert code(cl.c.rpc(OP_CREATE_DB, name_pay(name))) == 4
+            assert code(cl.c.rpc(OP_CREATE_DB, name_pay(name))) == 400
             return
         name = self.rng.choice([b"default", b"tenant", b"cons", b"n" * 32])
         if r < 0.6 or name not in self.dbs:

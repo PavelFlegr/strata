@@ -19,7 +19,9 @@ malformed input:
   - a reply naming another member than the one dialled, and an RPC claiming our
     own id, count for nothing, so a misconfigured node can't elect itself;
   - .raft term/vote survives a torn write of its newest record, and a file in the
-    older single-record format is read.
+    older single-record format is read;
+  - a leader read waits for writes proposed before it, so a PATCH proposed before a
+    TTL expired can't revive a row a read in between saw as absent.
 
 Ports 18100-18199; data under a temp dir. The slow-disk cases need gcc."""
 import os
@@ -37,7 +39,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from raft_cluster_test import (  # noqa: E402
     OP_RAFT_VOTE, OP_RAFT_VOTE_RESP, Node, get_row, peers_arg, put, wait_caught_up, wait_for, wait_for_leader)
 from review_regression_test import (  # noqa: E402
-    OP_ERR, OP_MUTATE, OP_OK, Conn, err_code, frame, mutate_pay, read_frame)
+    OP_ERR, OP_GET, OP_MUTATE, OP_OK, OP_SET_TTL, Conn, err_code, frame, mutate_pay, read_frame)
+from model_test import PATCH_ADD, patch_pay  # noqa: E402
 from uring_support import uring_available  # noqa: E402
 
 OP_RAFT_APPEND = 0x31
@@ -514,6 +517,19 @@ def test_uring_peer_not_blocked_by_client_writes(td):
     print("  [PASS] --uring: a peer connection is served while client writes block the rings")
 
 
+def own_lan_ipv4():
+    """A non-loopback IPv4 address of one of this machine's interfaces, or None."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("192.0.2.1", 9))  # no packet is sent; picks the outgoing interface
+        ip = s.getsockname()[0]
+    except OSError:
+        return None
+    finally:
+        s.close()
+    return None if ip.startswith("127.") or ip == "0.0.0.0" else ip
+
+
 def test_misconfigured_members_refused(td):
     ports = [18190, 18191, 18192]
     cases = [
@@ -524,6 +540,15 @@ def test_misconfigured_members_refused(td):
         # itself as member 0 and count its own vote twice
         (1, peers_arg(ports), "is this node's own --port"),
     ]
+    # One of this machine's own interface addresses is this machine too
+    lan = own_lan_ipv4()
+    if lan:
+        cases += [
+            (0, f"127.0.0.1:{ports[0]},{lan}:{ports[0]},127.0.0.1:{ports[2]}", "are the same address"),
+            (1, f"{lan}:{ports[0]},127.0.0.1:{ports[1]},127.0.0.1:{ports[2]}", "is this node's own --port"),
+        ]
+    else:
+        print("  [SKIP] own-interface address cases: no non-loopback IPv4 address")
     for nid, peers, message in cases:
         node = Node(td, nid, ports[0], 18195, peers, name="misconf")
         r = subprocess.run(node.args, capture_output=True, text=True, timeout=10)
@@ -664,6 +689,227 @@ def test_hard_state_survives_torn_write(td):
     print("  [PASS] .raft keeps the previous term/vote when its newest record is torn, and reads the old format")
 
 
+def test_read_waits_for_writes_proposed_before_it(td, so):
+    """A PATCH proposed before a key's TTL passes is judged by its proposal clock, so
+    it finds the row live even if it commits after the expiry. A leader read in
+    between must not answer "absent" (expired): the PATCH, acked later, would then
+    contradict it and bring the row back. The read waits for the PATCH instead."""
+    disk = SlowDisk(td, so, ".raftlog", 2500)
+    node = Node(td, 0, 18188, 18189, peers_arg([18188]), name="ttlread")
+    try:
+        disk.start(node)
+        wait_for(lambda: node.health()["role"] == "leader", "the single node to lead")
+        c = node.conn()
+        put(c, 1, 100)
+        assert c.rpc(OP_SET_TTL, struct.pack(">Iqq", 0, 1, 1000))[0] == OP_OK
+        ttl_set = time.monotonic()
+        time.sleep(0.5)
+        disk.arm()
+        replies = []
+        patcher = node.conn()
+        thread = threading.Thread(target=lambda: replies.append(
+            patcher.rpc(OP_MUTATE, patch_pay(1, [(1, PATCH_ADD, 1)]))), daemon=True)
+        thread.start()
+        time.sleep(0.2)
+        disk.disarm()  # only the PATCH's log sync is slow
+        time.sleep(max(0.0, 1.3 - (time.monotonic() - ttl_set)))  # past the expiry
+        assert not replies, "the PATCH committed too early for this test"
+        during = get_row(c, 1)
+        thread.join(10)
+        assert replies and replies[0][0] == OP_OK, replies
+        after = get_row(c, 1)
+        assert not (during is None and after is not None), \
+            f"read saw the key expired, then the PATCH revived it: {during} -> {after}"
+        assert during == after and after[0] == 101, (during, after)
+        c.close()
+        patcher.close()
+    finally:
+        node.kill()
+    print("  [PASS] A leader read waits for writes proposed before it (no TTL'd row revived after reading absent)")
+
+
+def test_read_clock_is_fixed_before_later_writes(td, so):
+    """A read held back by an earlier slow write judges TTLs by the clock it got when it
+    arrived, and a write proposed after that is stamped no earlier: a PATCH proposed
+    while the read waits, before the key's TTL passes, must not find the row live if
+    the read (served after the expiry) reported it absent."""
+    disk = SlowDisk(td, so, ".raftlog", 2500)
+    node = Node(td, 0, 18183, 18184, peers_arg([18183]), name="readclock")
+    try:
+        disk.start(node)
+        wait_for(lambda: node.health()["role"] == "leader", "the single node to lead")
+        c = node.conn()
+        put(c, 1, 100)
+        put(c, 2, 200)
+        assert c.rpc(OP_SET_TTL, struct.pack(">Iqq", 0, 1, 1000))[0] == OP_OK
+        ttl_set = time.monotonic()
+        time.sleep(0.5)
+        disk.arm()
+        writer, reader, patcher = node.conn(), node.conn(), node.conn()
+        results = {}
+
+        def run(name, conn, op, pay):
+            results[name] = conn.rpc(op, pay)
+
+        threads = [threading.Thread(target=run, args=("write", writer, OP_MUTATE, mutate_pay(2, 201)), daemon=True)]
+        threads[0].start()
+        time.sleep(0.2)
+        disk.disarm()  # only the unrelated write's log sync is slow
+        time.sleep(0.1)
+        threads.append(threading.Thread(target=run, args=("read", reader, OP_GET, struct.pack(">Iq", 0, 1)), daemon=True))
+        threads[1].start()
+        time.sleep(0.1)  # the PATCH is proposed after the read arrived, before the expiry
+        threads.append(threading.Thread(target=run, args=("patch", patcher, OP_MUTATE,
+                                                          patch_pay(1, [(1, PATCH_ADD, 1)])), daemon=True))
+        threads[2].start()
+        assert time.monotonic() - ttl_set < 1.0, "too slow to propose the PATCH before the expiry"
+        for t in threads:
+            t.join(10)
+        read_absent = results["read"][0] == OP_ERR
+        patched = results["patch"][0] == OP_OK
+        after = get_row(c, 1)
+        assert not (read_absent and (patched or after is not None)), \
+            f"read saw key 1 expired, yet the PATCH found it live: {results['patch']} -> {after}"
+        for conn in (c, writer, reader, patcher):
+            conn.close()
+    finally:
+        node.kill()
+    print("  [PASS] A leader read's clock is fixed when it arrives; later writes are not stamped earlier")
+
+
+def test_expired_row_stays_expired_after_failover(td, restart=False):
+    """A leader read that showed a TTL'd row expired commits its clock to the log, so a
+    new leader whose wall clock lags 20 s still sees the row expired (no write finds it
+    live again). With restart, every node compacts its log after each entry and the
+    lagging ones restart: the stamp must survive in .raftapply."""
+    if not shutil.which("gcc"):
+        print("  [SKIP] clock skew: gcc not found")
+        return
+    so = os.path.join(td, "clockskew.so")
+    subprocess.run(["gcc", "-shared", "-fPIC", "-O2", "-Wall", "-o", so,
+                    os.path.join(SCRIPTS, "faultinject", "clockskew.c"), "-ldl"], check=True)
+    ports = [18103, 18104, 18108]
+    skews = [0, -20000, -20000]
+    extra = ("--raft-snapshot-every", "1") if restart else ()
+    nodes = [Node(td, i, ports[i], [18109, 18113, 18114][i], peers_arg(ports), extra,
+                  name=f"skew{i}{'r' if restart else ''}",
+                  env=dict(os.environ, LD_PRELOAD=so, SKEW_MS=str(skews[i]))) for i in range(3)]
+    try:
+        for n in nodes:
+            n.start()
+        leader = wait_for_leader(nodes)
+        for _ in range(20):
+            if leader is nodes[0]:
+                break
+            leader.kill()
+            wait_for_leader([n for n in nodes if n is not leader])
+            leader.start()
+            leader = wait_for_leader(nodes)
+        assert leader is nodes[0], "could not make the node with the right clock lead"
+        c = leader.conn()
+        put(c, 777, 5)
+        assert c.rpc(OP_SET_TTL, struct.pack(">Iqq", 0, 777, 3000))[0] == OP_OK
+        wait_caught_up(nodes, leader)
+        time.sleep(3.5)
+        assert get_row(c, 777) is None, "row not expired on the leader"
+        wait_caught_up(nodes, leader)
+        c.close()
+        if restart:
+            time.sleep(1)
+            kill_all(nodes)
+            nodes[1].start()
+            nodes[2].start()
+        else:
+            nodes[0].kill()
+        new_leader = wait_for_leader(nodes[1:])
+        c = new_leader.conn()
+        assert get_row(c, 777) is None, "expired row is back after the failover"
+        op, pay = c.rpc(OP_MUTATE, patch_pay(777, [(1, PATCH_ADD, 100)]))
+        assert op == OP_ERR and err_code(pay) == 404, (op, pay)
+        c.close()
+    finally:
+        kill_all(nodes)
+    print("  [PASS] A row a leader read showed expired stays expired after failover to a lagging clock"
+          + (", also after compaction and restart" if restart else ""))
+
+
+def test_read_does_not_advance_expiry(td):
+    """A leader read that sees no expiry commits nothing and moves no clock: a 150 ms
+    TTL read right after it is set is live, and a PATCH right after the read finds it."""
+    node = Node(td, 0, 18143, 18144, peers_arg([18143]), name="noearly")
+    try:
+        node.start()
+        wait_for(lambda: node.health()["role"] == "leader", "the single node to lead")
+        c = node.conn()
+        # Whether the old code's read ran ahead of the newest stamp was a matter of
+        # milliseconds, so try often enough to hit it
+        for trial in range(20):
+            key = 100 + trial
+            put(c, key, 1)
+            time.sleep(0.05)
+            assert c.rpc(OP_SET_TTL, struct.pack(">Iqq", 0, key, 150))[0] == OP_OK
+            assert get_row(c, key) is not None, "a 150 ms TTL expired at once"
+            assert c.rpc(OP_MUTATE, patch_pay(key, [(1, PATCH_ADD, 1)]))[0] == OP_OK
+        c.close()
+    finally:
+        node.kill()
+    print("  [PASS] A leader read that sees no expiry doesn't move the clock writes are judged by")
+
+
+def test_expired_row_stays_expired_after_snapshot_install(td):
+    """Snapshots carry no stamps: a node brought up to date by installing one, whose
+    clock lags 20 s, must still not find live a row a leader read showed expired when
+    it leads later (the leader appends a stamp no-op after each snapshot)."""
+    if not shutil.which("gcc"):
+        print("  [SKIP] snapshot install stamp: gcc not found")
+        return
+    so = os.path.join(td, "clockskew.so")
+    subprocess.run(["gcc", "-shared", "-fPIC", "-O2", "-Wall", "-o", so,
+                    os.path.join(SCRIPTS, "faultinject", "clockskew.c"), "-ldl"], check=True)
+    ports = [18118, 18119, 18123]
+    skews = [0, -20000, -20000]
+    nodes = [Node(td, i, ports[i], [18124, 18128, 18129][i], peers_arg(ports), ("--raft-snapshot-every", "1"),
+                  name=f"install{i}", env=dict(os.environ, LD_PRELOAD=so, SKEW_MS=str(skews[i]))) for i in range(3)]
+    try:
+        for n in nodes:
+            n.start()
+        leader = wait_for_leader(nodes)
+        for _ in range(20):
+            if leader is nodes[0]:
+                break
+            leader.kill()
+            wait_for_leader([n for n in nodes if n is not leader])
+            leader.start()
+            leader = wait_for_leader(nodes)
+        assert leader is nodes[0], "could not make the node with the right clock lead"
+        c = leader.conn()
+        put(c, 1, 1)
+        wait_caught_up(nodes, leader)
+        nodes[2].kill()  # misses the TTL and the read, then catches up by snapshot
+        put(c, 777, 5)
+        assert c.rpc(OP_SET_TTL, struct.pack(">Iqq", 0, 777, 3000))[0] == OP_OK
+        time.sleep(3.5)
+        assert get_row(c, 777) is None, "row not expired on the leader"
+        wait_caught_up(nodes[:2], leader)
+        c.close()
+        nodes[2].start()
+        wait_for(lambda: "installed snapshot" in nodes[2].log_text(), "snapshot install on node 2", 30)
+        wait_caught_up(nodes, leader)
+        nodes[1].kill()
+        nodes[0].kill()
+        time.sleep(2)
+        nodes[1].start()
+        new_leader = wait_for_leader(nodes[1:])
+        c = new_leader.conn()
+        assert get_row(c, 777) is None, f"expired row is back on node {new_leader.nid}"
+        op, pay = c.rpc(OP_MUTATE, patch_pay(777, [(1, PATCH_ADD, 100)]))
+        assert op == OP_ERR and err_code(pay) == 404, (op, pay)
+        c.close()
+    finally:
+        kill_all(nodes)
+    print("  [PASS] A row a leader read showed expired stays expired on a node that installed a snapshot")
+
+
 def main():
     td = tempfile.mkdtemp(prefix="strata-raft-hard-")
     try:
@@ -679,8 +925,14 @@ def main():
             test_snapshot_with_slow_follower_fsync(td, so)
             test_snapshot_under_writes(td, so)
             test_leader_applies_only_durable_entries(td, so)
+            test_read_waits_for_writes_proposed_before_it(td, so)
+            test_read_clock_is_fixed_before_later_writes(td, so)
         else:
             print("  [SKIP] slow-disk cases: gcc not found")
+        test_expired_row_stays_expired_after_failover(td)
+        test_expired_row_stays_expired_after_failover(td, restart=True)
+        test_expired_row_stays_expired_after_snapshot_install(td)
+        test_read_does_not_advance_expiry(td)
         test_uring_peer_not_blocked_by_client_writes(td)
         test_misconfigured_members_refused(td)
         test_replies_from_wrong_member_ignored(td)

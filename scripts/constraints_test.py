@@ -7,10 +7,13 @@ import tempfile
 import threading
 import time
 
+import zlib
+
 from model_test import (
-    OP_ADD_CONSTRAINT, OP_MUTATE, OP_OK, OP_PUT_BATCH, OP_SET_TTL, OP_TX_BATCH,
-    OP_TX_BEGIN, OP_TX_COMMIT, OP_TX_ID, OP_TX_WRITE, PATCH_SET, SRV_BIN, Server,
-    batch_pay, code, get, mutate_pay, patch_pay, put_batch_pay,
+    OP_ADD_CONSTRAINT, OP_CREATE_DB, OP_DEFINE_VIEW, OP_DESCRIBE_RELATION, OP_MUTATE, OP_OK,
+    OP_PUT_BATCH, OP_REGISTER_RELATION, OP_SET_TTL, OP_TX_BATCH, OP_TX_BEGIN, OP_TX_COMMIT,
+    OP_TX_ID, OP_TX_WRITE, OP_USE_DB, PATCH_SET, SRV_BIN, Server, batch_pay, code, get,
+    mutate_pay, name_pay, patch_pay, put_batch_pay,
 )
 from review_regression_test import CheckedThread
 
@@ -242,13 +245,112 @@ def empty_cons_stops_startup(srv):
     assert srv.refuses_to_start(), "server started with an empty .cons"
 
 
+def use_new_db(c, name):
+    assert c.rpc(OP_CREATE_DB, name_pay(name))[0] == OP_OK
+    assert c.rpc(OP_USE_DB, name_pay(name))[0] == OP_OK
+
+
+def define_view(c, name):
+    return code(c.rpc(OP_DEFINE_VIEW, name_pay(name)))
+
+
+def register_relation(c, name):
+    return code(c.rpc(OP_REGISTER_RELATION, name_pay(name) + struct.pack(">H", 1) + name_pay(b"attr")))
+
+
+def relation_seq(c, name):
+    op, pay = c.rpc(OP_DESCRIBE_RELATION, name_pay(name))
+    assert op != 0x81, (name, pay)
+    return struct.unpack(">II", pay[:8])[1]
+
+
+def limits_are_per_database(srv):
+    """Rules (32), views (15) and relations (16) are limited per database: one that
+    has used up its share leaves the others theirs."""
+    a, b = srv.conn(), srv.conn()
+    use_new_db(a, b"tenant_a")
+    use_new_db(b, b"tenant_b")
+    for i in range(32):
+        assert add_rule(a, CHECK, 1, -1 - i, 4) is None, i  # k1 >= -1-i
+    assert add_rule(a, CHECK, 1, -100, 4) == 4
+    for i in range(15):
+        assert define_view(a, b"v%d" % i) is None, i
+    assert define_view(a, b"v15") == 4
+    for i in range(16):
+        assert register_relation(a, b"r%d" % i) is None, i
+    assert register_relation(a, b"r16") == 4
+    assert add_rule(b, CHECK, 1, -1, 4) is None, "another database's rules filled this one's"
+    assert define_view(b, b"v0") is None, "another database's views filled this one's"
+    assert register_relation(b, b"r0") is None, "another database's relations filled this one's"
+    srv.shutdown()
+    srv.start()
+    a = srv.conn()
+    assert a.rpc(OP_USE_DB, name_pay(b"tenant_a"))[0] == OP_OK
+    assert add_rule(a, CHECK, 1, -100, 4) == 4, "per-database rule limit lost on restart"
+
+
+def legacy_rule_and_catalog_files_load(srv):
+    """.cons and .catalog files of the earlier fixed sizes (32 rules, 16 relation slots
+    shared by all databases) are read and rewritten at the current size."""
+    srv.kill()
+    rule = struct.pack("<qqqqqqq", 1, UNIQUE, 0, 0, 1, 0, 0)  # used kind db tid col op val
+    body = struct.pack("<q", 1) + rule + bytes(56 * 31)
+    with open(srv.data + ".cons", "wb") as f:
+        f.write(struct.pack("<Q", 0x31304E4F43525453) + body + struct.pack("<Q", zlib.crc32(body)))
+    # CatalogRel: used db_id id seq_id name_len, name[32], attr_count, 8 x (id len name[32])
+    attr = struct.pack("<qq", 1, 5) + b"title".ljust(32, b"\0")
+    rel = (struct.pack("<qqqqq", 1, 0, 3, 3, 5) + b"posts".ljust(32, b"\0") + struct.pack("<q", 1)
+           + attr + bytes(48 * 7))
+    body = struct.pack("<q", 4) + rel + bytes(len(rel) * 15)
+    with open(srv.data + ".catalog", "wb") as f:
+        f.write(struct.pack("<Q", 0x3130475441435453) + body + struct.pack("<Q", zlib.crc32(body)))
+    srv.start()
+    c = srv.conn()
+    assert upsert(c, 1, 10) is None and upsert(c, 2, 10) == 409, "legacy UNIQUE rule not loaded"
+    assert relation_seq(c, b"posts") == 3
+    assert register_relation(c, b"comments") is None
+    assert relation_seq(c, b"comments") == 4, "a new relation reused a migrated one's sequence"
+    srv.shutdown()
+    assert os.path.getsize(srv.data + ".cons") > len(body), "legacy .cons not rewritten"
+    srv.start()
+    c = srv.conn()
+    assert upsert(c, 3, 10) == 409 and relation_seq(c, b"posts") == 3
+
+
+def other_databases_rules_cost_nothing(srv):
+    """A write checks its own database's rules only: 60 other databases with 32 rules
+    each must not slow it (each used to scan the whole set, once per stored row)."""
+    c = srv.conn()
+    use_new_db(c, b"busy")
+    assert add_rule(c, UNIQUE, 1) is None
+    for start in range(0, 5000, 2500):
+        assert put_batch(c, *[(1_000_000 + start + i, 1_000_000 + start + i, 0) for i in range(2500)]) is None
+
+    def write_ms():
+        t0 = time.perf_counter()
+        for i in range(50):
+            assert upsert(c, 10 + i, 10 + i + int(t0 * 1000) % 100000) is None
+        return (time.perf_counter() - t0) / 50 * 1000
+
+    before = write_ms()
+    for d in range(60):
+        other = srv.conn()
+        use_new_db(other, b"other%d" % d)
+        for k in range(32):
+            assert add_rule(other, CHECK, 2, -1000 - k, 3) is None
+    after = write_ms()
+    assert after < 5 * before + 2, f"ruled write {before:.2f} ms -> {after:.2f} ms with other databases' rules"
+
+
 def main():
     assert os.path.exists(SRV_BIN), "build the server first (make lats-server)"
     for test in (unique_on_every_write_path, concurrent_writers_cannot_both_win,
                  existing_data_must_satisfy_new_rules, foreign_keys_on_every_write_path,
                  zero_is_no_reference, cascade_is_complete_and_honours_restrict,
                  oversized_cascade_is_refused_whole, cascade_survives_a_crash,
-                 referenced_rows_never_expire, rules_survive_restart, empty_cons_stops_startup):
+                 referenced_rows_never_expire, rules_survive_restart, empty_cons_stops_startup,
+                 limits_are_per_database, legacy_rule_and_catalog_files_load,
+                 other_databases_rules_cost_nothing):
         with_server(test)
 
 

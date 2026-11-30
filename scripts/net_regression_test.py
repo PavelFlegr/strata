@@ -17,6 +17,7 @@ import threading
 import time
 
 import strata_proc
+from uring_support import uring_available
 from review_regression_test import (OP_CREATE_DB, OP_DELTA, OP_ERR, OP_GET, OP_MUTATE, OP_OK, OP_PING,
                                     OP_PUT_BATCH, OP_ROW_DATA, OP_SUBSCRIBE, OP_TX_BATCH, OP_TX_BEGIN, OP_TX_COMMIT,
                                     OP_TX_ID, OP_TX_WRITE, OP_USE_DB, SRV_BIN, Conn,
@@ -610,6 +611,91 @@ def test_auth_challenges_are_random(td):
     print("  [PASS] AUTH challenges are random, also across restarts")
 
 
+def replies_until_closed(c, timeout=5):
+    """(op, req_id) of every reply until the server closes the connection."""
+    c.s.settimeout(timeout)
+    got = []
+    try:
+        while True:
+            hdr = b""
+            while len(hdr) < 12:
+                chunk = c.s.recv(12 - len(hdr))
+                if not chunk:
+                    return got
+                hdr += chunk
+            _, _, op, rid, plen = struct.unpack(">HBBII", hdr)
+            while plen:
+                chunk = c.s.recv(plen)
+                if not chunk:
+                    return got
+                plen -= len(chunk)
+            got.append((op, rid))
+    except (ConnectionResetError, socket.timeout):
+        return got
+
+
+def test_ping_shutdown_and_healthz(td):
+    for n, mode in enumerate(server_modes()):
+        port, metrics_port = next(FRESH_PORTS), next(FRESH_PORTS)
+        p = start_srv(port, os.path.join(td, f"ping{n}.img"),
+                      extra=mode + ("--auth-secret", SECRET, "--metrics-port", str(metrics_port)))
+        try:
+            admin = Conn(port)
+            login(admin)
+            assert admin.rpc(OP_PUT_BATCH, put_batch_pay([(k, 1, 1) for k in range(1, 43)]))[0] == OP_OK
+            # Before login PING must not reveal what STATS refuses (row count, epoch)
+            op, pay = Conn(port).rpc(OP_PING)
+            assert op == OP_OK and struct.unpack(">qI", pay[:12]) == (0, 0), (mode, pay[:12])
+            op, pay = admin.rpc(OP_PING)
+            assert struct.unpack(">qI", pay[:12])[1] == 42, (mode, pay[:12])
+            # HEAD gets the headers only; replies say how long their body is
+            for method, has_body in ((b"GET", True), (b"HEAD", False)):
+                s = socket.create_connection(("127.0.0.1", metrics_port), timeout=5)
+                s.sendall(method + b" /healthz HTTP/1.1\r\n\r\n")
+                resp = b""
+                while chunk := s.recv(4096):
+                    resp += chunk
+                s.close()
+                head, _, body = resp.partition(b"\r\n\r\n")
+                length = [int(h.split(b":")[1]) for h in head.split(b"\r\n") if h.lower().startswith(b"content-length:")]
+                assert length and length[0] > 0, (mode, method, head)
+                assert len(body) == (length[0] if has_body else 0), (mode, method, resp)
+            # No frame pipelined after SHUTDOWN is answered, in either mode
+            admin.s.sendall(frame(OP_PING, 1) + frame(OP_SHUTDOWN, 2) + frame(OP_PING, 3) + frame(OP_GET, 4, get_pay(1)))
+            assert replies_until_closed(admin) == [(OP_OK, 1), (OP_OK, 2)], mode
+            assert p.wait(timeout=20) == 0
+        finally:
+            stop(p)
+    print("  [PASS] PING reveals nothing before login; nothing after SHUTDOWN is answered; HEAD /healthz has no body")
+
+
+def test_uring_ring_holds_the_connection_limit(td):
+    """SO_REUSEPORT spreads clients over the 16 rings unevenly, so every ring must be
+    able to hold as many as --max-connections allows, not a fixed share."""
+    if not uring_available():
+        print("  [SKIP] --uring: io_uring unavailable")
+        return
+    import resource
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    want = 4000
+    if hard < want + 200:
+        print("  [SKIP] ring capacity: open-file limit too low")
+        return
+    resource.setrlimit(resource.RLIMIT_NOFILE, (max(soft, want + 200), hard))
+    port = next(FRESH_PORTS)
+    p = start_srv(port, os.path.join(td, "rings.img"), extra=("--uring", "--max-connections", str(want + 100)))
+    conns = []
+    try:
+        conns = [Conn(port) for _ in range(want)]
+        answered = sum(admitted(c) for c in conns)
+        assert answered == want, f"only {answered} of {want} connections served under the limit"
+    finally:
+        for c in conns:
+            c.close()
+        stop(p)
+    print(f"  [PASS] --uring serves {want} connections under --max-connections (rings sized to the limit)")
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="strata_net_") as td:
         for test in (test_udp_only_answers_reads, test_get_never_returns_blobless_row,
@@ -620,7 +706,8 @@ def main():
                      test_unix_socket_is_not_taken_over, test_listener_failures_stop_the_server,
                      test_healthz_reports_shutdown,
                      test_unauthenticated_idle_timeout, test_pipeline_after_subscribe_fills_buffer,
-                     test_trailing_bytes_in_writes_are_refused, test_auth_challenges_are_random):
+                     test_trailing_bytes_in_writes_are_refused, test_auth_challenges_are_random,
+                     test_ping_shutdown_and_healthz, test_uring_ring_holds_the_connection_limit):
             test(td)
     print("ALL NET REGRESSION TESTS PASSED!")
 

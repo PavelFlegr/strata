@@ -677,6 +677,13 @@
   (assert (== (fts_search_term f "hello" 5 hits 8) 0))
   (assert (== (arrow f live) 0))
   (printf "[PASS] FTS token lists survive removals in any order\n" 0 0 0 0)
+  ; Hits are confirmed by the words themselves, not their hashes: whole words, case
+  ; folded, every query word present
+  (assert (== (fts_text_has_all_words "Hello, brave new World" 22 "world HELLO" 11) 1))
+  (assert (== (fts_text_has_all_words "Hello, brave new World" 22 "hello worlds" 12) 0))
+  (assert (== (fts_text_has_all_words "Hello, brave new World" 22 "hell" 4) 0))
+  (assert (== (fts_text_has_all_words "ab cd" 5 "cd ab ab" 8) 1))
+  (printf "[PASS] FTS hits are confirmed against the words of the text\n" 0 0 0 0)
   (return 0)
 )
 
@@ -738,6 +745,15 @@
   (store64 (+ big_rows 40) 50000000000000001)
   (assert (== (rows_aggregate big_rows 2 2 agg) 1))
   (assert (== (arrow agg avg_x100) 5000000000000000050))
+  ; Only the total is judged: MAX + 5 overflows on the way, MAX + 5 - MAX fits
+  (let wrap_rows (array 72 u8))
+  (store64 (+ wrap_rows 0) 1) (store64 (+ wrap_rows 8) 4) (store64 (+ wrap_rows 16) 0x7FFFFFFFFFFFFFFF)
+  (store64 (+ wrap_rows 24) 2) (store64 (+ wrap_rows 32) 4) (store64 (+ wrap_rows 40) 5)
+  (store64 (+ wrap_rows 48) 3) (store64 (+ wrap_rows 56) 4) (store64 (+ wrap_rows 64) -0x7FFFFFFFFFFFFFFF)
+  (assert (== (rows_aggregate wrap_rows 3 2 agg) 1))
+  (assert (&& (== (arrow agg sum) 5) (== (arrow agg max_val) 0x7FFFFFFFFFFFFFFF)))
+  (assert (== (rows_group_by wrap_rows 3 1 2) 1))
+  (assert (&& (== (load64 (+ wrap_rows 8)) 3) (== (load64 (+ wrap_rows 16)) 5)))
   (let st (struct TableStats))
   (assert (== (analyze_rows 0 rows 3 2 st) 1))
   (assert (&& (== (arrow st row_count) 3) (== (arrow st min_val) 100) (== (arrow st max_val) 300)))

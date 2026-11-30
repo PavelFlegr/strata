@@ -15,9 +15,11 @@ import zlib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from review_regression_test import (  # noqa: E402
     OP_CHECKPOINT, OP_ERR, OP_MUTATE, OP_OK, OP_PUT_BATCH, OP_REPL_BATCH, OP_SET_TTL,
-    OP_TX_BATCH, Conn, err_code, get_row, kill, mutate_pay, repl_keys, repl_pull, start_srv)
+    OP_FTS_HITS, OP_FTS_SEARCH, OP_TX_BATCH, Conn, err_code, get_row, kill, mutate_pay, repl_keys, repl_pull,
+    start_srv)
 
 TXLOG_MAGIC = 0x474F4C5841525453
+TXLOG_BATCH_MAGIC = 0x4843544258415453
 # A shard index checkpoint (.sN.idx) holds 4 i64 columns per slot; a new shard has 16,384
 INDEX_BYTES_PER_SLOT = 32
 INITIAL_SHARD_SLOTS = 16384
@@ -138,6 +140,17 @@ def test_put_batch_intent(td):
     assert get_row(c, 20000)[:2] == (0, 0) and get_row(c, 20299)[:2] == (299, 598), "PUT_BATCH intent not replayed"
     c.close()
     kill(p)
+    # A batch is judged on the rows it stores, so its intent record may hold a row a
+    # later one rewrites that couldn't be stored (k1 -1): replay skips it like the apply
+    rows = [(30005, -1, 0), (30005, 7, 0)]
+    body = struct.pack("<q", len(rows)) + b"".join(struct.pack("<qqq", *r) for r in rows)
+    with open(data + ".txlog", "wb") as f:
+        f.write(struct.pack("<Q", TXLOG_MAGIC) + body + struct.pack("<Q", zlib.crc32(body)))
+    p = start_srv(port, data)
+    c = Conn(port)
+    assert get_row(c, 30005)[:2] == (7, 0), "intent with a superseded row not replayed"
+    c.close()
+    kill(p)
     print("  [PASS] PUT_BATCH is atomic via .txlog; duplicate keys clear TTL; 300-row intent replays")
 
 
@@ -196,6 +209,71 @@ def test_blob_log_corruption(td):
     print("  [PASS] Blob log: torn tail truncated, mid-log corruption refuses to start")
 
 
+def test_batch_edge_cases(td):
+    """PUT_BATCH stores only the last row of a key (its WAL, which replicas pull, holds
+    no superseded row) and refuses bytes after its rows; a TX_BATCH patch carrying a
+    blob near the u16 limit fits its resolved form when that names one column, and
+    replays to the same row."""
+    from model_test import PATCH_ADD, patch_pay  # noqa: E402
+    port = 17487
+    data = os.path.join(td, "edges.img")
+    p = start_srv(port, data)
+    c = Conn(port)
+    assert put_batch(c, [(7, 5, 0), (7, 20, 0)])[0] == OP_OK
+    op, pay = repl_pull(c, 0, 7)
+    assert op == OP_REPL_BATCH and repl_keys(pay) == [7], (op, repl_keys(pay))
+    assert struct.unpack_from("<q", pay, 16)[0] == 20
+    good = struct.pack(">II", 0, 1) + struct.pack(">qqq", 8, 1, 0)
+    op, pay = c.rpc(OP_PUT_BATCH, good + b"\x00")
+    assert op == OP_ERR and err_code(pay) == 400, (op, pay)
+    assert get_row(c, 8) is None
+    # The patch is logged resolved, as the whole row; with k2 = 0 that row names one
+    # column, so it fits as well as the patch did
+    assert c.rpc(OP_MUTATE, mutate_pay(9, 10, 0))[0] == OP_OK
+    big = b"b" * 65500
+    op, pay = c.rpc(OP_TX_BATCH, tx_batch([patch_pay(9, [(1, PATCH_ADD, 5)], big)]))
+    assert op == OP_OK, (op, err_code(pay))
+    assert get_row(c, 9) == (15, 0, big)
+    # Both columns set: the whole row is 11 bytes longer than the patch frame; logs
+    # use 32-bit frame lengths, so it fits too
+    assert c.rpc(OP_MUTATE, mutate_pay(10, 10, 3))[0] == OP_OK
+    op, pay = c.rpc(OP_TX_BATCH, tx_batch([patch_pay(10, [(1, PATCH_ADD, 5)], big)]))
+    assert op == OP_OK, (op, pay)
+    assert get_row(c, 10) == (15, 3, big)
+    c.close()
+    kill(p)
+    p = start_srv(port, data)
+    c = Conn(port)
+    assert get_row(c, 7)[:2] == (20, 0) and get_row(c, 9) == (15, 0, big) and get_row(c, 10) == (15, 3, big)
+    c.close()
+    kill(p)
+    # A live intent record in the wide form logs use (count 0, then u32 count and u32
+    # frame lengths) is replayed at startup, a frame over 65535 bytes included
+    frame = mutate_pay(11, 4, 6, blob=b"w" * 65530)
+    batch = struct.pack(">HI", 0, 1) + struct.pack(">I", len(frame)) + frame
+    assert len(frame) > 0xFFFF
+    rec = struct.pack("<qq", 0, len(batch)) + batch
+    with open(data + ".txlog", "wb") as f:
+        f.write(struct.pack("<Q", TXLOG_BATCH_MAGIC) + rec + struct.pack("<Q", zlib.crc32(rec)))
+    p = start_srv(port, data)
+    c = Conn(port)
+    assert get_row(c, 11) == (4, 6, b"w" * 65530), "wide intent record not replayed"
+    # FTS hits are confirmed against the text once per distinct query word: a query
+    # repeating one word 341 times costs no more than the word alone
+    for k in range(20):
+        assert c.rpc(OP_MUTATE, mutate_pay(40000 + k, 1, 0, blob=b"aa " * 21000 + b"zz"))[0] == OP_OK
+    def fts_time(q):
+        start = time.monotonic()
+        op, _ = c.rpc(OP_FTS_SEARCH, struct.pack(">H", len(q)) + q)
+        assert op == OP_FTS_HITS, op
+        return time.monotonic() - start
+    once, repeated = fts_time(b"zz"), fts_time(b"zz " * 340 + b"zz")
+    assert repeated < 0.5 and repeated < 20 * once + 0.05, (once, repeated)
+    c.close()
+    kill(p)
+    print("  [PASS] PUT_BATCH logs only stored rows and refuses trailing bytes; big-blob TX_BATCH patches fit where they can")
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="strata_durability_") as td:
         test_checkpoint_never_written_in_place(td)
@@ -204,6 +282,7 @@ def main():
         test_put_batch_intent(td)
         test_tx_batch_error_codes(td)
         test_blob_log_corruption(td)
+        test_batch_edge_cases(td)
     print("ALL DURABILITY REGRESSION TESTS PASSED!")
 
 

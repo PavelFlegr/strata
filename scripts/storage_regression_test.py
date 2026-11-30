@@ -281,6 +281,17 @@ def test_zero_tails_and_damage(td):
     assert os.path.getsize(data + ".blobs") == sizes[".blobs"], "torn record not truncated"
     time.sleep(max(0, deadline - time.time()) + 0.1)
     restart_and(data, 17524, lambda c: None if get_row(c, 0) is None else sys.exit("zero tail dropped a TTL"))
+    # So is a zeroed header in front of an intact record (a lost or zeroed sector):
+    # truncating there would drop key 16's acknowledged blob
+    intact = log_bytes(data, ".blobs")
+    with open(data + ".blobs", "r+b") as f:
+        f.seek(16)
+        f.write(bytes(48))
+    zeroed = log_bytes(data, ".blobs")
+    Server(17524, data).refuses_to_start("corrupt at byte 16")
+    assert log_bytes(data, ".blobs") == zeroed, "zeroed header: log changed before refusing"
+    with open(data + ".blobs", "wb") as f:
+        f.write(intact)
     # A damaged record in front of an intact one is corruption, not a torn tail
     with open(data + ".blobs", "r+b") as f:
         f.seek(16 + 48)
@@ -710,6 +721,138 @@ def test_full_ttl_table_misses_stay_cheap(td):
           f"({full:.2f} s vs {baseline:.2f} s for {gets})")
 
 
+OP_VERIFY = 0x25
+OP_VERIFY_DATA = 0x8F
+
+
+def test_verify_reads_the_wal_on_disk(td):
+    """VERIFY checks the WAL records as they are on disk, not only the server's copy
+    in memory, which a damaged .wal file never touches."""
+    data = fresh(td, "verify")
+    s = Server(17538, data).start()
+    try:
+        c = Conn(17538)
+        for k in range(0, 64, 16):  # all on shard 0
+            put(c, k, 1)
+
+        def verify():
+            op, pay = c.rpc(OP_VERIFY)
+            assert op == OP_VERIFY_DATA, op
+            return struct.unpack(">II", pay[:8])
+
+        assert verify() == (4, 0)
+        with open(data + ".s0.wal", "r+b") as f:
+            f.seek(32 + 9)
+            f.write(b"\xff")
+        assert verify() == (4, 1), "VERIFY missed a damaged record in the .wal file"
+        c.close()
+    finally:
+        s.stop()
+    print("  [PASS] VERIFY reports damage in the WAL files on disk")
+
+
+def test_zero_holes_below_durable_mark(td):
+    """A zeroed record in front of later records is the torn end of an unfinished sync
+    (truncated) unless a later record's durable mark says it was synced: then it is
+    damage to acknowledged data, here a SET_TTL (a standalone record), and startup
+    refuses."""
+    data = fresh(td, "zerohole")
+    s = Server(17539, data).start()
+    c = Conn(17539)
+    set_ttl_keys = (1, 2)
+    for k in set_ttl_keys:
+        put(c, k, 1)
+        set_ttl(c, k, 3_600_000)
+    # A later TTL record carries how far the log was durable when it was written
+    put(c, 3, 1)
+    set_ttl(c, 3, 3_600_000)
+    c.close()
+    s.stop()
+    intact = log_bytes(data, ".ttls")
+    # Power-loss shape past the durable mark: a hole, then a record that made it
+    with open(data + ".ttls", "ab") as f:
+        f.write(bytes(48) + meta_record(5, 123))
+    restart_and(data, 17539, lambda c: None)
+    assert log_bytes(data, ".ttls") == intact, "a hole past the durable mark was not truncated"
+    # Zeroing key 1's acknowledged TTL record (below the mark) must not drop it silently
+    with open(data + ".ttls", "r+b") as f:
+        f.seek(16)
+        f.write(bytes(48))
+    zeroed = log_bytes(data, ".ttls")
+    Server(17539, data).refuses_to_start("corrupt at byte 16")
+    assert log_bytes(data, ".ttls") == zeroed
+    # Without syncing nothing is known to be durable: a hole is always a torn tail
+    data = fresh(td, "zerohole_nosync")
+    s = Server(17539, data, ("--no-fsync",)).start()
+    c = Conn(17539)
+    for k in (1, 2, 3):
+        put(c, k, 1, b"blob-%d" % k)
+    c.close()
+    s.stop()
+    with open(data + ".blobs", "r+b") as f:
+        f.seek(16)
+        f.write(bytes(48))
+    restart_and(data, 17539, lambda c: None)
+    assert os.path.getsize(data + ".blobs") == 16, "unsynced log: the hole was not truncated"
+    print("  [PASS] A zeroed blob/TTL record below the durable mark refuses startup; past it, it is a torn tail")
+
+
+def test_pitr_keep(td):
+    """--pitr-keep N keeps the newest N PITR segments, also pruning a backlog at startup."""
+    data = fresh(td, "pitrkeep")
+
+    def segments():
+        return sorted(int(p.split(".")[-2]) for p in glob.glob(data + ".pitr.*.seg"))
+
+    s = Server(17540, data).start()
+    c = Conn(17540)
+    for round_ in range(5):
+        put(c, round_ * 16, 1)
+        assert c.rpc(OP_CHECKPOINT)[0] == OP_OK
+    c.close()
+    s.stop()
+    backlog = segments()
+    assert len(backlog) == 5, backlog
+    # A gap in the numbers (a failed segment write) must not stop the startup sweep
+    os.remove(data + ".pitr.%d.seg" % backlog[2])
+    s = Server(17540, data, ("--pitr-keep", "2")).start()
+    assert segments() == backlog[-2:], ("backlog not pruned at startup", segments())
+    c = Conn(17540)
+    for round_ in range(3):
+        put(c, 100 + round_ * 16, 1)
+        assert c.rpc(OP_CHECKPOINT)[0] == OP_OK
+    c.close()
+    s.stop()
+    kept = segments()
+    assert len(kept) == 2 and kept[-1] == backlog[-1] + 3, kept
+    # A segment write that fails leaves its number unused; pruning goes past the gap
+    data = fresh(td, "pitrgap")
+    s = Server(17540, data, ("--pitr-keep", "1"), arm=True).start()
+    c = Conn(17540)
+    for round_ in range(3):
+        put(c, round_ * 16, 1)
+        assert c.rpc(OP_CHECKPOINT)[0] == OP_OK
+    s.arm("pwrite:*.pitr.*.seg:1:enospc")
+    put(c, 48, 1)
+    assert c.rpc(OP_CHECKPOINT)[0] == OP_ERR
+    for round_ in range(4):
+        put(c, 64 + round_ * 16, 1)
+        assert c.rpc(OP_CHECKPOINT)[0] == OP_OK
+    c.close()
+    s.stop()
+    assert len(segments()) == 1, ("segments left below a failed one", segments())
+    # Startup lists the directory instead of trying every number below the counter
+    data = fresh(td, "pitrbig")
+    with open(data + ".pitr.seq", "wb") as f:
+        f.write(struct.pack("<q", 50_000_000))
+    started = time.monotonic()
+    s = Server(17540, data, ("--pitr-keep", "1")).start()
+    took = time.monotonic() - started
+    s.stop()
+    assert took < 5, f"startup took {took:.1f} s with a large PITR counter"
+    print("  [PASS] --pitr-keep keeps the newest PITR segments and prunes a backlog")
+
+
 def main():
     global SHIM
     with tempfile.TemporaryDirectory(prefix="strata_storage_") as td:
@@ -732,6 +875,9 @@ def main():
         test_set_ttl_waits_for_durable_row(td)
         test_replbase_records(td)
         test_full_ttl_table_misses_stay_cheap(td)
+        test_verify_reads_the_wal_on_disk(td)
+        test_zero_holes_below_durable_mark(td)
+        test_pitr_keep(td)
     print("ALL STORAGE REGRESSION TESTS PASSED!")
 
 

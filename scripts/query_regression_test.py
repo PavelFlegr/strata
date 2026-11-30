@@ -81,6 +81,14 @@ def test_legacy_paging_frames(c):
     next_page = struct.pack(">BBIBBHBq", 2, 1, 0, 2, 1, 0, 2, 4096)
     assert len(next_page) == 19
     assert [r[0] for r in query(c, next_page)] == list(range(4097, 5001))
+    # The zero-filled form (scripts/model_test.py) is the same request
+    zero_form = struct.pack(">BBIBBHBq", 2, 0, 0, 2, 0, 0, 2, 4096)
+    assert [r[0] for r in query(c, zero_form)] == list(range(4097, 5001))
+    # Malformed plans that only resemble that frame are refused, not run unfiltered
+    for bad in (struct.pack(">BBIBBHBq", 2, 1, 2, 2, 1, 0, 2, 4096),   # table id 2
+                struct.pack(">BBIBBHBq", 2, 1, 0, 2, 7, 0, 2, 4096),   # not a FILTER cmp
+                next_page + b"\x00"):                                  # trailing byte
+        assert query_error(c, bad) == 3, bad
     print("  [PASS] legacy paged EVAL_PLAN frames honour the cursor")
 
 
@@ -108,7 +116,12 @@ def test_group_by_overflow(c):
     put_rows(c, [(1, 7, 0x7000000000000000), (2, 7, 0x7000000000000000), (3, 8, 1)])
     assert query_error(c, build_plan([group_by(1, 2)])) == 409
     assert query(c, build_plan([bytes([STAGE_FILTER]) + expr_cmp(1, CMP_EQ, 8), group_by(1, 2)])) == [(8, 1, 1)]
-    print("  [PASS] a GROUP_BY sum that overflows i64 gets 409")
+    # Only the total counts: a running sum that overflows on the way (MAX + 5,
+    # in key order) but ends in range is no overflow
+    i64_max = 0x7FFFFFFFFFFFFFFF
+    put_rows(c, [(11, 9, i64_max), (12, 9, 5), (13, 9, -10)])
+    assert query(c, build_plan([bytes([STAGE_FILTER]) + expr_cmp(1, CMP_EQ, 9), group_by(1, 2)])) == [(9, 3, i64_max - 5)]
+    print("  [PASS] a GROUP_BY sum that overflows i64 gets 409, a partial overflow doesn't")
 
 
 def test_paging(c):
@@ -208,7 +221,10 @@ def test_evicted_index_waits_for_new_scans(c):
         assert query(c, plan) == expected
     assert active_indexes(c) == before + 1
     # 2000 writes and no query that used the index evict it
-    put_rows(c, [(100 + k % 4, 0, 0) for k in range(2000)])
+    # 2000 writes to 4 keys, so the table stays small: one batch per round, since a
+    # PUT_BATCH applies only the last row it holds for a key
+    for _ in range(0, 2000, 4):
+        put_rows(c, [(100 + k, 0, 0) for k in range(4)])
     assert active_indexes(c) == before
     assert query(c, plan) == expected
     assert active_indexes(c) == before, "rebuilt from statistics gathered before the eviction"
