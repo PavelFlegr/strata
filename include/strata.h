@@ -65,12 +65,9 @@ typedef struct {
  * closed, or 507 if storage/blob/FTS capacity is full.
  *
  * 413 in a database with UNIQUE or FOREIGN KEY rules (from the .cons file the
- * server writes): those writes are applied as a one-frame atomic batch, as the
- * server's TX_BATCH, and nothing is changed when it doesn't fit:
- *   - strata_put with a blob over 65496 bytes (the 65535-byte frame limit minus
- *     the 39-byte row header), although 65535 is allowed elsewhere;
- *   - strata_delete whose ON DELETE CASCADE rules reach so many rows that the
- *     deleted row plus every cascaded row exceeds 4096. */
+ * server writes): those writes are applied as an atomic batch, as the server's
+ * TX_BATCH, and nothing is changed when a strata_delete's ON DELETE CASCADE rules
+ * reach so many rows that the deleted row plus every cascaded row exceeds 4096. */
 int64_t strata_put(int64_t db_id, int64_t key, int64_t k1, int64_t k2,
                    const void *blob, int64_t blen);
 /* Upserts `count` rows (no blobs; a rewritten row loses its TTL) with the
@@ -112,7 +109,8 @@ int64_t strata_set_ttl(int64_t db_id, int64_t key, int64_t ttl_ms);
  * already committed/aborted, reaped, or discarded by strata_close - is 409 for
  * read/write/commit and a no-op (0) for abort. Ids are not reused within a
  * process, even across strata_close/strata_open, so a stale id never names a
- * newer transaction. */
+ * newer transaction. A transaction may read 256 and write 256 distinct keys; one
+ * more gets 503 and the transaction stays open (it can still commit or abort). */
 int64_t strata_tx_begin(void);
 int64_t strata_tx_read(int64_t tx_id, int64_t db_id, int64_t key,
                        int64_t *out_k1, int64_t *out_k2);
@@ -157,14 +155,18 @@ int64_t strata_epoch(void);
 #define STRATA_FK_CASCADE  1
 
 /* Add a persistent CHECK, UNIQUE, or FOREIGN KEY constraint on `db_id`.
- * col: 0 (key), 1 (k1), or 2 (k2). Returns 0 on success, 400/404/409/500/503 on error. */
+ * col: 0 (key), 1 (k1), or 2 (k2). Returns 0 on success, 4 if the rule table is full
+ * (32 rules per database, never freed), or 400/404/409/500/503 on error. */
 int64_t strata_add_constraint(int64_t db_id, int64_t kind, int64_t col,
                               int64_t op, int64_t val);
 
 /* Named filtered views (pass op=STRATA_FLT_NONE for unfiltered).
- * strata_define_view returns view id (> 0) or negative error (-4/-400/-404/-503).
+ * strata_define_view returns view id (> 0) or negative error (-400/-404/-503, or -4 when the
+ * database already has 15 views; redefining a name updates it).
  * strata_drop_view returns 0 on success, 404 if not found, 400/503 on error.
- * strata_read_view writes up to max_out rows and returns count (>= 0) or negative error. */
+ * strata_read_view writes up to max_out rows with a key > after_key, ordered by key, and
+ * returns count (>= 0) or negative error; fewer than max_out rows means the view is
+ * exhausted, otherwise pass the last key as after_key for the next page. */
 int64_t strata_define_view(int64_t db_id, const char *name,
                            int64_t col, int64_t op, int64_t val);
 int64_t strata_drop_view(int64_t db_id, const char *name);
@@ -174,6 +176,8 @@ int64_t strata_read_view(int64_t db_id, const char *name, int64_t after_key,
 /* Structured relational query: FILTER + ORDER BY + LIMIT + cursor pagination.
  * filter_op == STRATA_FLT_NONE scans all rows; otherwise filters on filter_col.
  * order_col < 0 sorts by primary key; 0..2 sorts by that column (order_desc != 0 for DESC).
+ * after_key (>= 0) returns only rows with a larger key, so it pages key-ordered results:
+ * with order_col >= 0 it gets -400 (use after_key = -1 and a larger max_out instead).
  * Automatically builds and uses adaptive secondary auto-indexes on k1/k2.
  * Returns row count written (>= 0), or negative error (-400/-404/-503). */
 int64_t strata_query(int64_t db_id, int64_t filter_col, int64_t filter_op,

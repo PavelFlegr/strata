@@ -4,7 +4,10 @@
 (import "wire.lats")
 (import "crypto.lats")
 
-(const MAX_VIEWS 16)
+; Each DB may define MAX_VIEWS_PER_DB views; the registry holds that many for every
+; DB (64) plus the built-in one, so one DB can't use up another's.
+(const MAX_VIEWS_PER_DB 15)
+(const MAX_VIEWS 961)
 (const MAX_VIEW_NAME 32)
 (const FLT_NONE 0)
 (const FLT_EQ 1)
@@ -103,6 +106,17 @@
   (return 0)
 )
 
+(fn view_count_owned ((vr ViewRegistry) db_id)
+  (let n 0)
+  (let i 0)
+  (while (< i MAX_VIEWS)
+    (let v (struct LiveView) (idx (arrow vr views) i))
+    (if (&& (!= (arrow v used) 0) (== (arrow v db_id) db_id)) (set n (+ n 1)))
+    (set i (+ i 1))
+  )
+  (return n)
+)
+
 (fn view_define ((vr ViewRegistry) db_id name nlen col op val lim sort_desc)
   (if (|| (<= nlen 0) (> nlen MAX_VIEW_NAME)) (return 0))
   (if (== (view_filter_valid col op) 0) (return 0))
@@ -117,6 +131,7 @@
       (return (arrow existing id))
     )
   )
+  (if (>= (view_count_owned vr db_id) MAX_VIEWS_PER_DB) (return 0))
   (let i 0)
   (while (< i MAX_VIEWS)
     (if (== (arrow (idx (arrow vr views) i) used) 0)
@@ -151,7 +166,12 @@
   (return 1)
 )
 
-(const MAX_CONSTRAINTS 32)
+; Each DB may have MAX_RULES_PER_DB rules; the set holds that many for every DB (64),
+; so one DB can't use up another's. Rules are never dropped.
+(const MAX_RULES_PER_DB 32)
+(const MAX_CONSTRAINTS 2048)
+; The rule count of .cons files from before rules were limited per DB
+(const LEGACY_MAX_CONSTRAINTS 32)
 (const RULE_NONE 0)
 (const RULE_UNIQUE 1)
 (const RULE_FK 2)
@@ -167,9 +187,47 @@
   (val i64)
 )
 
+; by_db indexes the rules of each DB (MAX_RULES_PER_DB slots per DB, db_count of them
+; used), so a write looks at its own DB's rules only, not the whole set. It is kept
+; up to date by constraints_add and rebuilt from the rules on load (constraints_reindex).
+(const CONS_DBS 64)
 (struct ConstraintSet
   (count i64)
   (rules (array MAX_CONSTRAINTS ConstraintRule))
+  (db_count (array CONS_DBS i64))
+  (by_db (array MAX_CONSTRAINTS i64))
+)
+
+; How many rules db_id has, and the index of its k-th one.
+(fn cons_db_rules ((cs ConstraintSet) db_id)
+  (if (|| (< db_id 0) (>= db_id CONS_DBS)) (return 0))
+  (return (idx (arrow cs db_count) db_id))
+)
+
+(fn cons_db_rule ((cs ConstraintSet) db_id k)
+  (return (idx (arrow cs by_db) (+ (* db_id MAX_RULES_PER_DB) k)))
+)
+
+; Rebuilds by_db from the rules (after they were loaded from a file).
+(fn constraints_reindex ((cs ConstraintSet))
+  (let d 0)
+  (while (< d CONS_DBS)
+    (set (idx (arrow cs db_count) d) 0)
+    (set d (+ d 1))
+  )
+  (let i 0)
+  (while (< i (arrow cs count))
+    (let r (struct ConstraintRule) (idx (arrow cs rules) i))
+    (let db (arrow r db_id))
+    (if (&& (!= (arrow r used) 0) (>= db 0) (< db CONS_DBS) (< (idx (arrow cs db_count) db) MAX_RULES_PER_DB))
+      (do
+        (set (idx (arrow cs by_db) (+ (* db MAX_RULES_PER_DB) (idx (arrow cs db_count) db))) i)
+        (set (idx (arrow cs db_count) db) (+ (idx (arrow cs db_count) db) 1))
+      )
+    )
+    (set i (+ i 1))
+  )
+  (return 0)
 )
 
 (fn constraints_init ((cs ConstraintSet))
@@ -194,21 +252,26 @@
 )
 
 (fn constraints_has_kind ((cs ConstraintSet) db_id kind)
-  (let i 0)
-  (while (< i (arrow cs count))
-    (let r (struct ConstraintRule) (idx (arrow cs rules) i))
-    (if (&& (!= (arrow r used) 0) (== (arrow r db_id) db_id) (== (arrow r kind) kind))
-      (return 1)
-    )
-    (set i (+ i 1))
+  (let k 0)
+  (while (< k (cons_db_rules cs db_id))
+    (let r (struct ConstraintRule) (idx (arrow cs rules) (cons_db_rule cs db_id k)))
+    (if (&& (!= (arrow r used) 0) (== (arrow r kind) kind)) (return 1))
+    (set k (+ k 1))
   )
   (return 0)
 )
 
-; Returns 1 on success, 0 when full, -1 when the rule is unsupported.
+(fn constraints_count_db ((cs ConstraintSet) db_id)
+  (return (cons_db_rules cs db_id))
+)
+
+; Returns 1 on success, 0 when db_id has MAX_RULES_PER_DB rules, -1 when the rule is
+; unsupported.
 (fn constraints_add ((cs ConstraintSet) kind db_id tid col op_ref val)
   (if (== (constraints_rule_supported kind tid col op_ref) 0) (return -1))
   (if (>= (arrow cs count) MAX_CONSTRAINTS) (return 0))
+  (if (|| (< db_id 0) (>= db_id CONS_DBS)) (return -1))
+  (if (>= (constraints_count_db cs db_id) MAX_RULES_PER_DB) (return 0))
   (let idx (arrow cs count))
   (let r (struct ConstraintRule) (idx (arrow cs rules) idx))
   (set (arrow r kind) kind)
@@ -217,23 +280,27 @@
   (set (arrow r col) col)
   (set (arrow r op_ref) op_ref)
   (set (arrow r val) val)
-  ; Publish the fully written rule before readers can see it via count (x86-TSO store order)
+  ; Publish the fully written rule before readers can see it via the counts (x86-TSO
+  ; store order): the rule, then its place in by_db, then the DB's and the set's count
   (set (arrow r used) 1)
+  (let n (idx (arrow cs db_count) db_id))
+  (set (idx (arrow cs by_db) (+ (* db_id MAX_RULES_PER_DB) n)) idx)
+  (set (idx (arrow cs db_count) db_id) (+ n 1))
   (set (arrow cs count) (+ idx 1))
   (return 1)
 )
 
 ; k0 is the DB-local (unscoped) key so rules mean the same thing in every DB.
 (fn constraints_check_row ((cs ConstraintSet) db_id tid k0 k1 k2)
-  (let i 0)
-  (while (< i (arrow cs count))
-    (let r (struct ConstraintRule) (idx (arrow cs rules) i))
-    (if (&& (!= (arrow r used) 0) (== (arrow r kind) RULE_CHECK) (== (arrow r db_id) db_id) (== (arrow r table_id) tid))
+  (let k 0)
+  (while (< k (cons_db_rules cs db_id))
+    (let r (struct ConstraintRule) (idx (arrow cs rules) (cons_db_rule cs db_id k)))
+    (if (&& (!= (arrow r used) 0) (== (arrow r kind) RULE_CHECK) (== (arrow r table_id) tid))
       (if (== (view_eval_filter k0 k1 k2 (arrow r col) (arrow r op_ref) (arrow r val)) 0)
         (return 0)
       )
     )
-    (set i (+ i 1))
+    (set k (+ k 1))
   )
   (return 1)
 )
@@ -524,6 +591,117 @@
 
 ; Stores the query's distinct token hashes, ascending, in out. Returns their number,
 ; or -1 if there are more than FTS_MAX_QUERY_TOKENS.
+; 1 if the words a and b (n bytes each) are equal the way the index sees words (ASCII
+; case folded).
+(fn fts_words_equal (a b n)
+  (let i 0)
+  (while (< i n)
+    (if (!= (fts_tolower (load8 (+ a i))) (fts_tolower (load8 (+ b i)))) (return 0))
+    (set i (+ i 1))
+  )
+  (return 1)
+)
+
+; Hits are confirmed against the text: the index matches words by their 64-bit hash
+; only, and two different words with the same hash (which can be constructed) must
+; not match each other. A query's distinct words are tabulated once per search
+; (fts_query_words_build), sorted by hash, and each candidate text is then read once
+; (fts_text_has_query_words), so neither a long query nor a repeated word multiplies
+; the work done per hit while META_RWLOCK is held.
+;
+; The table: FTS_MAX_QUERY_TOKENS entries of hash, offset in the query, length (i64
+; each), then one "seen" byte per entry.
+(const FTS_QWORD_TABLE_BYTES 13312) ; 512 x (3 x 8 + 1)
+
+(fn fts_qw_hash (tbl i) (return (+ tbl (* i 8))))
+(fn fts_qw_pos (tbl i) (return (+ tbl (* FTS_MAX_QUERY_TOKENS 8) (* i 8))))
+(fn fts_qw_len (tbl i) (return (+ tbl (* FTS_MAX_QUERY_TOKENS 16) (* i 8))))
+(fn fts_qw_seen (tbl i) (return (+ tbl (* FTS_MAX_QUERY_TOKENS 24) i)))
+
+(fn fts_qw_swap (tbl i j)
+  (let k 0)
+  (while (< k 3)
+    (let base (+ tbl (* FTS_MAX_QUERY_TOKENS 8 k)))
+    (let tmp (load64 (+ base (* i 8))))
+    (store64 (+ base (* i 8)) (load64 (+ base (* j 8))))
+    (store64 (+ base (* j 8)) tmp)
+    (set k (+ k 1))
+  )
+  (return 0)
+)
+
+; Fills tbl with query's distinct words sorted by hash. Returns how many, or -1 if
+; there are more than FTS_MAX_QUERY_TOKENS (the index refuses such queries too).
+(fn fts_query_words_build (query qlen tbl)
+  (let wlen (array 8 u8))
+  (let n 0)
+  (let q (fts_next_token query qlen 0 wlen))
+  (while (>= q 0)
+    (let h (fts_hash_token (+ query q) (load64 wlen)))
+    ; Insert in hash order unless the same word is already there
+    (let at (fts_token_pos tbl n h))
+    (let dup 0)
+    (let j at)
+    (while (&& (< j n) (== (load64 (fts_qw_hash tbl j)) h) (== dup 0))
+      (if (&& (== (load64 (fts_qw_len tbl j)) (load64 wlen))
+              (fts_words_equal (+ query (load64 (fts_qw_pos tbl j))) (+ query q) (load64 wlen)))
+        (set dup 1)
+      )
+      (set j (+ j 1))
+    )
+    (if (== dup 0)
+      (do
+        (if (== n FTS_MAX_QUERY_TOKENS) (return -1))
+        (store64 (fts_qw_hash tbl n) h)
+        (store64 (fts_qw_pos tbl n) q)
+        (store64 (fts_qw_len tbl n) (load64 wlen))
+        (let k n)
+        (while (> k at)
+          (fts_qw_swap tbl k (- k 1))
+          (set k (- k 1))
+        )
+        (set n (+ n 1))
+      )
+    )
+    (set q (fts_next_token query qlen (+ q (load64 wlen)) wlen))
+  )
+  (return n)
+)
+
+; 1 if text holds all n words of the table built from query.
+(fn fts_text_has_query_words (text tlen query tbl n)
+  (if (<= n 0) (return 0))
+  (mem_zero (fts_qw_seen tbl 0) n)
+  (let wlen (array 8 u8))
+  (let missing n)
+  (let t (fts_next_token text tlen 0 wlen))
+  (while (&& (>= t 0) (> missing 0))
+    (let h (fts_hash_token (+ text t) (load64 wlen)))
+    (let j (fts_token_pos tbl n h))
+    (while (&& (< j n) (== (load64 (fts_qw_hash tbl j)) h))
+      (if (&& (== (load8 (fts_qw_seen tbl j)) 0) (== (load64 (fts_qw_len tbl j)) (load64 wlen))
+              (fts_words_equal (+ query (load64 (fts_qw_pos tbl j))) (+ text t) (load64 wlen)))
+        (do
+          (store8 (fts_qw_seen tbl j) 1)
+          (set missing (- missing 1))
+        )
+      )
+      (set j (+ j 1))
+    )
+    (set t (fts_next_token text tlen (+ t (load64 wlen)) wlen))
+  )
+  (return (== missing 0))
+)
+
+; One-off form of the two above (tests, single checks).
+(fn fts_text_has_all_words (text tlen query qlen)
+  (let tbl (calloc 1 FTS_QWORD_TABLE_BYTES))
+  (if (== tbl 0) (return 0))
+  (let ok (fts_text_has_query_words text tlen query tbl (fts_query_words_build query qlen tbl)))
+  (free tbl)
+  (return ok)
+)
+
 (fn fts_query_tokens (query qlen out)
   (let n 0)
   (let wlen (array 8 u8))

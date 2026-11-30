@@ -87,7 +87,9 @@
 (const RLOG_HDR 32)
 (const RLOG_REC_HDR 32)
 (const RLOG_HDR_CRC_BYTES 24)
-(const RAFT_APPLY_REC 40)
+(const RAFT_APPLY_REC 48)
+; Records written before they carried the applied stamp: 32 bytes and a crc32
+(const RAFT_APPLY_REC_V1 40)
 ; .raftapply holds two records, far enough apart that one write can't damage both
 (const RAFT_APPLY_SLOT_STRIDE 512)
 
@@ -167,6 +169,29 @@
 (global SRV_RAFT_PENDING 40960)
 ; While the apply thread runs an entry: the leader's clock when it was proposed
 (global SRV_APPLY_TIME_MS 8)
+; The replicated clock writes are judged by (op_clock_ms) must never run backwards.
+; SRV_RAFT_LOG_STAMP (under RAFT_MTX) is the highest timestamp of any entry appended
+; to this node's log (as leader, from a leader, or recovered at startup) and of any
+; leader read clock handed out (raft_read_barrier); SRV_RAFT_APPLIED_STAMP (apply
+; thread only) the highest applied. A new entry is stamped no earlier than either, so
+; after a leader change to a node whose clock is behind, a key an earlier entry saw
+; expired stays expired; a leader read's clock reaches the log, and so later leaders,
+; through raft_commit_read_clock.
+(global SRV_RAFT_APPLIED_STAMP 8)
+(global SRV_RAFT_LOG_STAMP 8)
+; Index of the no-op raft_stamp_after_snapshot appended last, and of the one this
+; node appended on becoming leader
+(global SRV_SNAP_NOOP_INDEX 8)
+(global SRV_LEADER_NOOP_INDEX 8)
+; Leader reads judge TTL expiry with the clock their read barrier fixed, kept per
+; thread (pthread key SRV_READ_CLOCK_KEY); 0 there means "use now_ms".
+(global SRV_READ_CLOCK_KEY 8)
+; Per thread, set when the read running there found a row expired by its clock but
+; not by any applied entry's stamp (read_clock_note_expiry)
+(global SRV_READ_CLOCK_USED_KEY 8)
+(extern pthread_key_create (key dtor) -> i32)
+(extern pthread_setspecific (key val) -> i32)
+(extern pthread_getspecific (key))
 (global SRV_RAFT_SNAP_EVERY 8)
 ; Own snapshot (<data>.snap.*), the one sent to lagging followers; under SNAP_MTX
 (global SRV_SNAP_INDEX 8)
@@ -223,6 +248,75 @@
   (if (>= fd 0) (return fd))
   (if (== (load32 (__errno_location)) ERRNO_ENOENT) (return SNAP_FILE_MISSING))
   (return SNAP_OPEN_FAILED)
+)
+
+; Called once at cluster startup, before any request thread runs.
+(fn read_clock_init ()
+  (if (|| (!= (pthread_key_create SRV_READ_CLOCK_KEY 0) 0) (!= (pthread_key_create SRV_READ_CLOCK_USED_KEY 0) 0))
+    (fatal_exit "cannot create the read clock keys")
+  )
+  (return 0)
+)
+
+; A row with expiry exp was found expired. If that took this leader read's clock (exp
+; is past every applied stamp), the clock must reach the log before the answer does.
+(fn read_clock_note_expiry (exp)
+  (if (== (load64 SRV_RAFT_ON) 0) (return 0))
+  (if (<= (pthread_getspecific (load32 SRV_READ_CLOCK_KEY)) 0) (return 0))
+  (if (> exp (load64 SRV_RAFT_APPLIED_STAMP)) (pthread_setspecific (load32 SRV_READ_CLOCK_USED_KEY) 1))
+  (return 0)
+)
+
+; The clock a read judges TTL expiry by: on a leader, the one its read barrier fixed
+; (see raft_read_barrier), raised to the newest stamp applied by now: entries are
+; stamped in log order, so every write the read can see has a stamp at or below that
+; and every one it can't see (proposed after it arrived) one at or above. Otherwise now.
+(fn read_clock_ms ()
+  (if (== (load64 SRV_RAFT_ON) 0) (return (now_ms)))
+  (let t (pthread_getspecific (load32 SRV_READ_CLOCK_KEY)))
+  (if (<= t 0) (return (now_ms)))
+  (if (< t (load64 SRV_RAFT_APPLIED_STAMP)) (return (load64 SRV_RAFT_APPLIED_STAMP)))
+  (return t)
+)
+
+(fn read_clock_set (t)
+  (if (!= (load64 SRV_RAFT_ON) 0)
+    (do
+      (pthread_setspecific (load32 SRV_READ_CLOCK_KEY) t)
+      (pthread_setspecific (load32 SRV_READ_CLOCK_USED_KEY) 0)
+    )
+  )
+  (return 0)
+)
+
+; After a leader read ran (reply rlen in rep): if it judged a row expired by its own
+; clock, commits that clock (raft_commit_read_clock) before the reply may go out, or
+; replaces the reply with the error that prevented it. Returns the reply length.
+(fn raft_finish_read (req_id rep rlen)
+  (if (== (load64 SRV_RAFT_ON) 0) (return rlen))
+  (if (== (pthread_getspecific (load32 SRV_READ_CLOCK_USED_KEY)) 0) (return rlen))
+  (let rc (raft_commit_read_clock (pthread_getspecific (load32 SRV_READ_CLOCK_KEY))))
+  (if (== rc RAFT_ERR_NOT_LEADER) (return (raft_reply_not_leader rep req_id)))
+  (if (!= rc 0) (return (wire_build_err rep req_id rc)))
+  (return rlen)
+)
+
+; Caller holds RAFT_MTX: an entry with this data reached the log.
+(fn raft_note_log_stamp (data dlen)
+  (if (< dlen RAFT_ENTRY_HDR) (return 0))
+  (let t (load64 (+ data 8)))
+  (if (> t (load64 SRV_RAFT_LOG_STAMP)) (store64 SRV_RAFT_LOG_STAMP t))
+  (return 0)
+)
+
+; Caller holds RAFT_MTX. The timestamp for a new entry (or a leader read): now, but
+; never earlier than anything already in the log, applied, or handed to a read.
+(fn raft_next_stamp ()
+  (let t (now_ms))
+  (if (< t (load64 SRV_RAFT_APPLIED_STAMP)) (set t (load64 SRV_RAFT_APPLIED_STAMP)))
+  (if (< t (load64 SRV_RAFT_LOG_STAMP)) (set t (load64 SRV_RAFT_LOG_STAMP)))
+  (store64 SRV_RAFT_LOG_STAMP t)
+  (return t)
 )
 
 ; The clock SET_TTL computes expiry from. While applying a log entry it is the
@@ -331,10 +425,31 @@
   (return count)
 )
 
-; The host an address reaches, for telling members apart: every 127.x.x.x address
-; and 0.0.0.0 reach this machine, so they count as the same host.
+(extern getifaddrs (ifap) -> i32)
+(extern freeifaddrs (ifa))
+
+; 1 if ip (as parse_ipv4 returns it, network byte order) is assigned to one of this
+; machine's interfaces. struct ifaddrs: ifa_next at 0, ifa_addr at 24; a sockaddr_in
+; has its family (u16) at 0 and its address at 4.
+(fn raft_ip_is_own_interface (ip)
+  (let head (array 8 u8))
+  (if (!= (getifaddrs head) 0) (return 0))
+  (let found 0)
+  (let ifa (load64 head))
+  (while (&& (!= ifa 0) (== found 0))
+    (let sa (load64 (+ ifa 24)))
+    (if (&& (!= sa 0) (== (load16 sa) AF_INET) (== (load32 (+ sa 4)) ip)) (set found 1))
+    (set ifa (load64 ifa))
+  )
+  (freeifaddrs (load64 head))
+  (return found)
+)
+
+; The host an address reaches, for telling members apart: every 127.x.x.x address,
+; 0.0.0.0 and the addresses of this machine's interfaces reach this machine, so they
+; count as the same host.
 (fn raft_host_key (ip)
-  (if (|| (== ip 0) (== (& ip 0xFF) 127)) (return IPV4_LOOPBACK))
+  (if (|| (== ip 0) (== (& ip 0xFF) 127) (raft_ip_is_own_interface ip)) (return IPV4_LOOPBACK))
   (return ip)
 )
 
@@ -621,6 +736,7 @@
   (store64 (+ rec 8) idx)
   (store64 (+ rec 16) term)
   (if (> dlen 0) (memcpy (+ rec RLOG_REC_HDR) data dlen))
+  (raft_note_log_stamp data dlen)
   (store32 (+ rec 28) (crc32_ieee rec RLOG_HDR_CRC_BYTES))
   (store32 (+ rec 24) (rlog_record_crc rec total))
   (let off (load64 SRV_RLOG_END))
@@ -772,6 +888,12 @@
 ; Caller holds RAFT_SYNC_MTX and RAFT_MTX, and nfd holds the whole kept tail
 ; (starting at old offset src_off), synced: it replaces .raftlog.
 (fn rlog_swap_in (nfd tmp path keep base_idx base_term src_off)
+  ; An emptied log is a snapshot that replaces entries we never committed. Committed
+  ; entries always match a snapshot covering them, so this can't happen; if it ever
+  ; did, stop before the rename, while the old log still holds them
+  (if (&& (! keep) (< base_idx (arrow SRV_RAFT commit_index)))
+    (fatal_exit "Raft snapshot conflicts with committed log entries")
+  )
   (if (!= (rename tmp path) 0) (fatal_exit "cannot replace the Raft log"))
   ; Before anything else syncs (and acks) entries in the new file
   (raft_fsync_dir_or_die)
@@ -1002,6 +1124,7 @@
     )
     (rlog_reserve_slot)
     (let idx (raft_append_term SRV_RAFT (load64 (+ rec 16))))
+    (raft_note_log_stamp (+ rec RLOG_REC_HDR) (load32 (+ rec 4)))
     (store64 (+ (load64 SRV_RLOG_OFFS) (* (- idx (arrow SRV_RAFT snap_index) 1) 8)) off)
     (set off (+ off total))
   )
@@ -1016,7 +1139,12 @@
 
 ; --- Applied index (<data>.raftapply) ----------------------------------------
 ; Two slots, at offsets 0 and RAFT_APPLY_SLOT_STRIDE, each holding
-; [last_applied][reserve_index][reserve_offset][reserve_before][crc32 of the first 32]
+; [last_applied][reserve_index][reserve_offset][reserve_before][applied stamp]
+; [crc32 of the first 40]. The applied stamp (SRV_RAFT_APPLIED_STAMP) survives a
+; restart this way even when compaction removed the entries it came from, so a
+; restarted node never stamps entries earlier than ones (or a leader read's no-op)
+; already applied. Records of the older form end after reserve_before with a crc32
+; of the first 32 bytes; they are read with stamp 0.
 ; Records are written to the slots in turn, so a write cut off halfway leaves the
 ; previous record intact: its entry is then re-applied, as after a crash just before
 ; the write. The newer of two valid slots has the larger (last_applied,
@@ -1036,12 +1164,13 @@
 ; value, and startup counts the entry as applied if that counter has changed.
 
 (fn raft_apply_state_write (applied rindex roff rbefore)
-  (let rec (array 40 u8))
+  (let rec (array 48 u8))
   (store64 rec applied)
   (store64 (+ rec 8) rindex)
   (store64 (+ rec 16) roff)
   (store64 (+ rec 24) rbefore)
-  (store64 (+ rec 32) (crc32_ieee rec 32))
+  (store64 (+ rec 32) (load64 SRV_RAFT_APPLIED_STAMP))
+  (store64 (+ rec 40) (crc32_ieee rec 40))
   (let fd (load64 SRV_RAFT_APPLY_FD))
   (let slot (load64 SRV_RAFT_APPLY_SLOT))
   (if (== (pwrite_all fd rec RAFT_APPLY_REC (* slot RAFT_APPLY_SLOT_STRIDE)) 0) (fatal_exit "cannot write .raftapply"))
@@ -1050,24 +1179,34 @@
   (return 1)
 )
 
-; 1 if slot holds a complete record, which is then in rec.
+; 1 if slot holds a complete record, which is then in rec (an older-form record with
+; its stamp read as 0).
 (fn raft_apply_slot_read (slot rec)
   (let off (* slot RAFT_APPLY_SLOT_STRIDE))
-  (if (!= (pread_or_die (load64 SRV_RAFT_APPLY_FD) rec RAFT_APPLY_REC off) RAFT_APPLY_REC) (return 0))
-  (return (== (load64 (+ rec 32)) (crc32_ieee rec 32)))
+  (let got (pread_or_die (load64 SRV_RAFT_APPLY_FD) rec RAFT_APPLY_REC off))
+  (if (&& (== got RAFT_APPLY_REC) (== (load64 (+ rec 40)) (crc32_ieee rec 40))) (return 1))
+  (if (&& (>= got RAFT_APPLY_REC_V1) (== (load64 (+ rec 32)) (crc32_ieee rec 32)))
+    (do
+      (store64 (+ rec 32) 0)
+      (return 1)
+    )
+  )
+  (return 0)
 )
 
 ; Copies the newest record into rec and aims the next write at the other slot.
 ; Returns 0 if nothing was recorded yet.
 (fn raft_apply_state_newest (rec)
-  (let first (array 40 u8))
-  (let second (array 40 u8))
+  (let first (array 48 u8))
+  (let second (array 48 u8))
   (let has_first (raft_apply_slot_read 0 first))
   (let has_second (raft_apply_slot_read 1 second))
   (if (&& (! has_first) (! has_second))
     (do
       ; Shorter than one record: new, or the very first write was cut off
-      (if (>= (lseek (load64 SRV_RAFT_APPLY_FD) 0 2) RAFT_APPLY_REC) (fatal_exit "corrupt .raftapply"))
+      ; (exactly one old-form record's length is damage too, not a cut-off write)
+      (let flen (lseek (load64 SRV_RAFT_APPLY_FD) 0 2))
+      (if (|| (>= flen RAFT_APPLY_REC) (== flen RAFT_APPLY_REC_V1)) (fatal_exit "corrupt .raftapply"))
       (store64 SRV_RAFT_APPLY_SLOT 0)
       (return 0)
     )
@@ -1097,7 +1236,7 @@
   (let fd (open path O_RDWR_CREAT FILE_MODE))
   (if (< fd 0) (fatal_exit "cannot open .raftapply"))
   (store64 SRV_RAFT_APPLY_FD fd)
-  (let rec (array 40 u8))
+  (let rec (array 48 u8))
   (if (== (raft_apply_state_newest rec) 0)
     (do
       ; The file may be new: make its directory entry durable before relying on it
@@ -1108,6 +1247,9 @@
   (let applied (load64 rec))
   (let rindex (load64 (+ rec 8)))
   (let roff (load64 (+ rec 16)))
+  (let stamp (load64 (+ rec 32)))
+  (if (> stamp (load64 SRV_RAFT_APPLIED_STAMP)) (store64 SRV_RAFT_APPLIED_STAMP stamp))
+  (if (> stamp (load64 SRV_RAFT_LOG_STAMP)) (store64 SRV_RAFT_LOG_STAMP stamp))
   (if (&& (> rindex 0) (== rindex (+ applied 1)) (>= roff 0) (< roff (* MAX_DBS CATALOG_SEQS_PER_DB 8)))
     (if (!= (load64 (+ SRV_DB_SEQS roff)) (load64 (+ rec 24))) (set applied rindex))
   )
@@ -1157,7 +1299,7 @@
   (let hdr (array 16 u8))
   (if (|| (!= (pread_or_die fd hdr 16 0) 16) (!= (load64 hdr) index)) (return 0))
   (let len (load64 (+ hdr 8)))
-  (if (|| (<= len 0) (> len MAX_FRAME_LEN)) (return 0))
+  (if (|| (<= len 0) (> len TXLOG_MAX_BATCH)) (return 0))
   (let buf (calloc 1 (+ len 24)))
   (if (== buf 0) (fatal_exit "out of memory reading .raftredo"))
   (if (|| (!= (pread_or_die fd buf (+ len 24) 0) (+ len 24))
@@ -1340,7 +1482,7 @@
 
 ; Keeps every writer of the state files out. Lock order: META_MTX, then shards.
 (fn raft_lock_state ()
-  (pthread_mutex_lock META_MTX)
+  (meta_lock)
   (let s 0)
   (while (< s NUM_SHARDS)
     (pthread_rwlock_wrlock (arrow (idx (arrow SHARDS_T slots) s) rwlock))
@@ -1355,7 +1497,7 @@
     (set s (- s 1))
     (pthread_rwlock_unlock (arrow (idx (arrow SHARDS_T slots) s) rwlock))
   )
-  (pthread_mutex_unlock META_MTX)
+  (meta_unlock)
   (return 0)
 )
 
@@ -1495,9 +1637,40 @@
   (pthread_mutex_unlock RAFT_MTX)
   (let own (load64 SRV_SNAP_INDEX))
   (if (<= applied own) (return 0))
+  ; Nothing but our own post-snapshot stamp no-op since: a snapshot now would only
+  ; append another one, forever
+  (if (== applied (load64 SRV_SNAP_NOOP_INDEX)) (return 0))
   (if (&& (|| (>= (- applied own) (load64 SRV_RAFT_SNAP_EVERY)) (< own log_base)) (! (raft_snapshot_pinned)))
-    (return (raft_create_snapshot applied term))
+    (do
+      (let rc (raft_create_snapshot applied term))
+      (if (== rc 1) (raft_stamp_after_snapshot))
+      (return rc)
+    )
   )
+  (return 0)
+)
+
+; A snapshot doesn't carry entry stamps, so a node that installs one and has no entry
+; after it would know only its own, older stamp (and could be elected while the
+; snapshot covers the newest committed entry). So a leader that compacted its log
+; appends a no-op stamped with its newest stamp: once committed, every node that can
+; still be elected holds it, and an installing node receives it right after.
+(fn raft_stamp_after_snapshot ()
+  (let index 0)
+  (pthread_mutex_lock RAFT_MTX)
+  (if (&& (== (arrow SRV_RAFT role) RAFT_LEADER) (== (load64 SRV_RAFT_INSTALLING) 0))
+    (do
+      (let noop (array 16 u8))
+      (store64 noop 0)
+      (store64 (+ noop 8) (raft_next_stamp))
+      (set index (rlog_append_leader noop RAFT_ENTRY_HDR))
+      (store64 SRV_SNAP_NOOP_INDEX index)
+    )
+  )
+  (pthread_mutex_unlock RAFT_MTX)
+  ; The leader applies only entries durable in its own log
+  (if (> index 0) (rlog_sync_to index))
+  (atomic_add64 SRV_RAFT_HB_KICK 1)
   (return 0)
 )
 
@@ -2055,8 +2228,8 @@
   (store64 SRV_RAFT_LEADER_SINCE_US (mono_us))
   (let noop (array 16 u8))
   (store64 noop 0)
-  (store64 (+ noop 8) (now_ms))
-  (rlog_append_leader noop RAFT_ENTRY_HDR)
+  (store64 (+ noop 8) (raft_next_stamp))
+  (store64 SRV_LEADER_NOOP_INDEX (rlog_append_leader noop RAFT_ENTRY_HDR))
   (rlog_sync_locked)
   (printf "[strata-lats] raft: node %lld is leader for term %lld\n" (arrow SRV_RAFT id) (arrow SRV_RAFT current_term) 0 0)
   (fflush 0)
@@ -2294,8 +2467,14 @@
   (pthread_mutex_lock RAFT_MTX)
   (let leader (== (arrow SRV_RAFT role) RAFT_LEADER))
   (set (arrow s term) (arrow SRV_RAFT current_term))
+  ; A snapshot carries no entry stamps: the stamp no-op covering it (appended after it,
+  ; or on becoming leader if it is older) must be committed first, so that the
+  ; installing node can't be elected without it (see raft_stamp_after_snapshot)
+  (let stamped (&& (>= (arrow SRV_RAFT commit_index) (load64 SRV_SNAP_NOOP_INDEX))
+                   (>= (arrow SRV_RAFT commit_index) (load64 SRV_LEADER_NOOP_INDEX))))
   (pthread_mutex_unlock RAFT_MTX)
   (if (! leader) (return 0))
+  (if (! stamped) (return PEER_SNAPSHOT_UNAVAILABLE))
   ; Held for seconds while the apply thread writes a new snapshot: don't wait for it
   ; here, where p would hear nothing from us meanwhile
   (if (!= (pthread_mutex_trylock SNAP_MTX) 0) (return PEER_SNAPSHOT_UNAVAILABLE))
@@ -2617,8 +2796,13 @@
 ; Runs one committed entry through the normal request handler, as if from an admin
 ; connection using the entry's database. Returns the reply length.
 (fn raft_apply_entry (index data dlen rep)
-  ; The leader's no-op
-  (if (== dlen RAFT_ENTRY_HDR) (return 0))
+  ; The leader's no-op (also the read clock's, see raft_commit_read_clock)
+  (if (== dlen RAFT_ENTRY_HDR)
+    (do
+      (if (> (load64 (+ data 8)) (load64 SRV_RAFT_APPLIED_STAMP)) (store64 SRV_RAFT_APPLIED_STAMP (load64 (+ data 8))))
+      (return 0)
+    )
+  )
   ; Every node skips the same malformed entry, so they stay identical
   (if (== (raft_entry_valid data dlen) 0)
     (do
@@ -2655,7 +2839,11 @@
   )
   (store64 SRV_APPLY_INDEX index)
   (store64 SRV_APPLY_TIME_MS (load64 (+ data 8)))
+  (store64 SRV_APPLY_REDO (!= redo 0))
   (let rlen (execute_op op req_id payload plen rep session authed conn_db))
+  (store64 SRV_APPLY_REDO 0)
+  ; Only once the write is visible: a leader read judging TTLs by this stamp must see it
+  (if (> (load64 (+ data 8)) (load64 SRV_RAFT_APPLIED_STAMP)) (store64 SRV_RAFT_APPLIED_STAMP (load64 (+ data 8))))
   (store64 SRV_APPLY_TIME_MS 0)
   (store64 SRV_APPLY_INDEX 0)
   (if (!= redo 0) (free redo))
@@ -2821,10 +3009,10 @@
   (let entry (calloc 1 dlen))
   (if (== entry 0) (return (wire_build_err rep req_id 503)))
   (store64 entry db_id)
-  (store64 (+ entry 8) (now_ms))
   (wire_write_header (+ entry RAFT_ENTRY_HDR) op req_id plen)
   (if (> plen 0) (memcpy (+ entry RAFT_ENTRY_HDR WIRE_HDR_SIZE) payload plen))
   (pthread_mutex_lock RAFT_MTX)
+  (store64 (+ entry 8) (raft_next_stamp))
   (if (|| (!= (arrow SRV_RAFT role) RAFT_LEADER) (!= (load64 SRV_RAFT_INSTALLING) 0))
     (do
       (let nl (raft_build_not_leader rep req_id))
@@ -2851,14 +3039,23 @@
 
 ; Read index (Raft §6.4): the leader notes its commit index (once an entry of its
 ; term has committed), confirms it is still leader with a heartbeat round sent after
-; the read arrived, and waits until it has applied up to that index. Returns 0 to
-; serve the read, RAFT_ERR_NOT_LEADER, or RAFT_ERR_UNKNOWN_OUTCOME on timeout.
-; Followers and candidates serve local reads (return 0 at once).
-(fn raft_read_barrier ()
+; the read arrived, and waits until it has applied up to that index. Writes are judged
+; by the clock of their proposal, so for TTLs the read is placed among them by clock
+; too: it waits for every entry proposed before it arrived (one of them may revive a
+; row it would otherwise see expired) and stores at clock_out the clock it must judge
+; expiry by, which no later proposal is stamped below. Returns 0 to serve the read,
+; RAFT_ERR_NOT_LEADER, or RAFT_ERR_UNKNOWN_OUTCOME on timeout. Followers and
+; candidates serve local reads at once (return 0, clock_out 0 = now).
+(fn raft_read_barrier (clock_out)
+  (store64 clock_out 0)
   (let start (mono_us))
   (pthread_mutex_lock RAFT_MTX)
   (let leader (== (arrow SRV_RAFT role) RAFT_LEADER))
   (let term (arrow SRV_RAFT current_term))
+  (let proposed_index (arrow SRV_RAFT last_index))
+  ; The read's clock, fixed together with proposed_index: every entry proposed after
+  ; this is stamped no earlier, so none can find live a row this read finds expired
+  (if leader (store64 clock_out (raft_next_stamp)))
   (pthread_mutex_unlock RAFT_MTX)
   (if (! leader) (return 0))
   (atomic_add64 SRV_RAFT_HB_KICK 1)
@@ -2873,13 +3070,59 @@
       )
     )
     (if (&& (< read_index 0) (== (raft_entry_term SRV_RAFT (arrow SRV_RAFT commit_index)) term))
-      (set read_index (arrow SRV_RAFT commit_index))
+      (do
+        (set read_index (arrow SRV_RAFT commit_index))
+        (if (< read_index proposed_index) (set read_index proposed_index))
+      )
     )
     (let ready (&& (>= read_index 0)
                    (>= (raft_recent_quorum_count start) (raft_quorum SRV_RAFT))
                    (>= (arrow SRV_RAFT last_applied) read_index)))
     (pthread_mutex_unlock RAFT_MTX)
     (if ready (return 0))
+    (if (>= (mono_us) (+ start RAFT_CLIENT_TIMEOUT_US)) (return RAFT_ERR_UNKNOWN_OUTCOME))
+    (usleep 200)
+  )
+  (return 0)
+)
+
+; A leader read judges TTLs by `clock`. A later leader stamps its writes no earlier
+; than the entries in its log, but a read's clock is this node's only: after a
+; failover to a node whose wall clock lags, a write could find live a row this read
+; showed expired. So a read that found a row expired by its clock alone (no applied
+; entry is that new; see read_clock_note_expiry) first commits a no-op stamped with
+; it, which every later leader has. Reads that saw no such expiry need nothing.
+; Returns 0, RAFT_ERR_NOT_LEADER or RAFT_ERR_UNKNOWN_OUTCOME.
+(fn raft_commit_read_clock (clock)
+  (if (<= clock (load64 SRV_RAFT_APPLIED_STAMP)) (return 0))
+  (let start (mono_us))
+  (pthread_mutex_lock RAFT_MTX)
+  (if (|| (!= (arrow SRV_RAFT role) RAFT_LEADER) (!= (load64 SRV_RAFT_INSTALLING) 0))
+    (do
+      (pthread_mutex_unlock RAFT_MTX)
+      (return RAFT_ERR_NOT_LEADER)
+    )
+  )
+  (let term (arrow SRV_RAFT current_term))
+  (let noop (array 16 u8))
+  (store64 noop 0)
+  (let stamp (raft_next_stamp))
+  (if (< stamp clock) (set stamp clock))
+  (store64 SRV_RAFT_LOG_STAMP stamp)
+  (store64 (+ noop 8) stamp)
+  (let index (rlog_append_leader noop RAFT_ENTRY_HDR))
+  (pthread_mutex_unlock RAFT_MTX)
+  (if (== index 0) (return RAFT_ERR_NOT_LEADER))
+  (rlog_sync_to index)
+  (atomic_add64 SRV_RAFT_HB_KICK 1)
+  (while (== 1 1)
+    (if (!= (load64 SRV_SHUTDOWN) 0) (return RAFT_ERR_UNKNOWN_OUTCOME))
+    (pthread_mutex_lock RAFT_MTX)
+    (let lost (|| (!= (arrow SRV_RAFT role) RAFT_LEADER) (!= (arrow SRV_RAFT current_term) term)))
+    (let done (>= (arrow SRV_RAFT last_applied) index))
+    (pthread_mutex_unlock RAFT_MTX)
+    (if done (return 0))
+    (if lost (return RAFT_ERR_NOT_LEADER))
     (if (>= (mono_us) (+ start RAFT_CLIENT_TIMEOUT_US)) (return RAFT_ERR_UNKNOWN_OUTCOME))
     (usleep 200)
   )
@@ -2893,9 +3136,12 @@
   (if (raft_op_replicated op) (return (raft_client_write op req_id payload plen rep (load64 conn_db))))
   (if (raft_op_read op)
     (do
-      (let brc (raft_read_barrier))
+      (let clock (array 8 u8))
+      (let brc (raft_read_barrier clock))
       (if (== brc RAFT_ERR_NOT_LEADER) (return (raft_reply_not_leader rep req_id)))
       (if (!= brc 0) (return (wire_build_err rep req_id brc)))
+      ; Cleared by handle_wire_op once the read has run
+      (read_clock_set (load64 clock))
     )
   )
   (return -1)
@@ -3056,7 +3302,7 @@
   (if (|| (> (total_post_count) 0) (> (load64 SRV_EPOCH) 0)) (return 1))
   (if (|| (> (arrow SRV_DBS next_id) 1) (!= (arrow SRV_CAT next_rel_id) 3)) (return 1))
   (let i 0)
-  (while (< i MAX_CATALOG_RELS)
+  (while (< i MAX_CATALOG_SLOTS)
     (if (!= (arrow (idx (arrow SRV_CAT rels) i) used) 0) (return 1))
     (set i (+ i 1))
   )
@@ -3129,6 +3375,7 @@
 ; Called once the state files are recovered: loads the Raft state and starts the
 ; Raft threads.
 (fn raft_cluster_start (data_path)
+  (read_clock_init)
   (store64 SRV_RAFT_ON 1)
   (store64 SRV_SNAPIN_FD -1)
   (let terms (calloc RAFT_INITIAL_LOG_CAP 8))

@@ -311,18 +311,15 @@
 
 ; Returns 1 with the TX's own uncommitted write, 0 when the caller must read the
 ; live shard, -1 when a TX that committed after our snapshot wrote the key
-; (snapshot conflict), -2 when the TX is not active.
+; (snapshot conflict), -2 when the TX is not active, -3 when its read set is full
+; (MAX_TX_KEYS distinct keys): a limit, not a conflict, so the TX stays active and
+; can still commit what it read so far; a retry would only hit the limit again.
 ; Committed versions of other TXs are never returned: they are already persisted
 ; into the shards, and the shard may hold a newer non-transactional write.
 (fn mvcc_read ((m MvccStore) tx_id key (out_row Row))
   (let tp (struct MvccTx) (mvcc_find_tx m tx_id))
   (if (|| (== tp 0) (!= (arrow tp state) MVCC_ACTIVE)) (return -2))
-  (if (== (mvcc_add_read_key tp key) 0)
-    (do
-      (mvcc_abort m tx_id)
-      (return -2)
-    )
-  )
+  (if (== (mvcc_add_read_key tp key) 0) (return -3))
   (let snap (arrow tp snapshot))
   (let saw_newer 0)
   (let i (- (arrow m version_count) 1))
@@ -431,7 +428,8 @@
 )
 
 ; Returns 1 on success, 0 on a write conflict (or inactive TX), -1 if out of version
-; slots (in the table, or under the owner's cap).
+; slots (in the table, or under the owner's cap) or the TX already wrote MAX_TX_KEYS
+; other keys.
 (fn mvcc_write ((m MvccStore) tx_id key k1 k2)
   (let tp (struct MvccTx) (mvcc_find_tx m tx_id))
   (if (|| (== tp 0) (!= (arrow tp state) MVCC_ACTIVE)) (return 0))
@@ -494,13 +492,10 @@
       (if (>= vc MAX_MVCC_VERSIONS) (return -1))
     )
   )
-  ; 3. Record key in write set (aborting TX if capacity exceeded)
-  (if (== (mvcc_add_write_key tp key) 0)
-    (do
-      (mvcc_abort m tx_id)
-      (return 0)
-    )
-  )
+  ; 3. Record key in write set. A full one (MAX_TX_KEYS distinct keys) is a limit
+  ;    like the version slots above (-1), not a conflict: nothing has changed yet,
+  ;    so the TX stays active with its earlier writes
+  (if (== (mvcc_add_write_key tp key) 0) (return -1))
   ; 4. Mark visible prior versions superseded and append new version
   (set i (- vc 1))
   (while (>= i 0)

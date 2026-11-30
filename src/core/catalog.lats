@@ -1,19 +1,25 @@
 ; Strata Relation & Schema Catalog
 ;
 ; Relations belong to one DB (db_id): names only need to be unique within a DB and
-; one tenant can't see or extend another tenant's relations. The 16 slots are a
-; shared pool, like views. The server persists the whole Catalog struct.
+; one tenant can't see or extend another tenant's relations. Each DB may have
+; MAX_CATALOG_RELS relations; the slots are one pool sized for every DB to have that
+; many (MAX_CATALOG_SLOTS = 64 DBs x 16), so one DB can't use up another's. The
+; server persists the whole Catalog struct.
 
 (import "hal.lats")
 (import "wire.lats")
 
 (const MAX_CATALOG_RELS 16)
+(const MAX_CATALOG_SLOTS 1024)
+; The slot count of catalogs written before relations were limited per DB
+(const LEGACY_CATALOG_SLOTS 16)
 (const MAX_CATALOG_ATTRS 8)
 (const MAX_NAME_LEN 32)
 ; RESERVE_IDS keeps CATALOG_SEQS_PER_DB id sequences per DB: 0..2 are free-form
-; client sequences and catalog slot i owns sequence CATALOG_FIRST_SEQ_ID + i, so
-; seq ids are unique within every DB and stable across restarts (the catalog is
-; persisted). CATALOG_SEQS_PER_DB = CATALOG_FIRST_SEQ_ID + MAX_CATALOG_RELS.
+; client sequences and each relation owns one of CATALOG_FIRST_SEQ_ID .. +15, the
+; lowest its DB's other relations don't own, so seq ids are unique within every DB
+; and stable across restarts (the catalog is persisted).
+; CATALOG_SEQS_PER_DB = CATALOG_FIRST_SEQ_ID + MAX_CATALOG_RELS.
 (const CATALOG_FIRST_SEQ_ID 3)
 (const CATALOG_SEQS_PER_DB 19)
 
@@ -36,7 +42,7 @@
 
 (struct Catalog
   (next_rel_id i64)
-  (rels (array MAX_CATALOG_RELS CatalogRel))
+  (rels (array MAX_CATALOG_SLOTS CatalogRel))
 )
 
 (fn catalog_init ((c Catalog))
@@ -52,7 +58,7 @@
 
 (fn catalog_find_slot ((c Catalog) db_id name nlen)
   (let i 0)
-  (while (< i MAX_CATALOG_RELS)
+  (while (< i MAX_CATALOG_SLOTS)
     (let rp (struct CatalogRel) (idx (arrow c rels) i))
     (if (&& (!= (arrow rp used) 0) (== (arrow rp db_id) db_id))
       (if (== (catalog_name_eq (arrow rp name) (arrow rp name_len) name nlen) 1)
@@ -60,6 +66,24 @@
       )
     )
     (set i (+ i 1))
+  )
+  (return -1)
+)
+
+; The lowest relation sequence (CATALOG_FIRST_SEQ_ID ..) none of db_id's relations
+; owns, or -1 if the DB has MAX_CATALOG_RELS relations.
+(fn catalog_free_seq ((c Catalog) db_id)
+  (let seq CATALOG_FIRST_SEQ_ID)
+  (while (< seq CATALOG_SEQS_PER_DB)
+    (let taken 0)
+    (let i 0)
+    (while (&& (< i MAX_CATALOG_SLOTS) (== taken 0))
+      (let rp (struct CatalogRel) (idx (arrow c rels) i))
+      (if (&& (!= (arrow rp used) 0) (== (arrow rp db_id) db_id) (== (arrow rp seq_id) seq)) (set taken 1))
+      (set i (+ i 1))
+    )
+    (if (== taken 0) (return seq))
+    (set seq (+ seq 1))
   )
   (return -1)
 )
@@ -74,7 +98,7 @@
 ; existing relation `name` or, if there is none, with a new relation in a free
 ; slot. Attributes are then added to the draft and catalog_commit_rel installs it,
 ; so a rejected request leaves the catalog unchanged. Returns the slot, -1 if the
-; name is invalid, -2 if every slot is taken.
+; name is invalid, -2 if the DB already has MAX_CATALOG_RELS relations.
 (fn catalog_draft_rel ((c Catalog) (draft CatalogRel) db_id name nlen)
   (if (|| (<= nlen 0) (> nlen MAX_NAME_LEN)) (return -1))
   (let existing (catalog_find_slot c db_id name nlen))
@@ -84,15 +108,17 @@
       (return existing)
     )
   )
+  (let seq_id (catalog_free_seq c db_id))
+  (if (< seq_id 0) (return -2))
   (let i 0)
-  (while (< i MAX_CATALOG_RELS)
+  (while (< i MAX_CATALOG_SLOTS)
     (if (== (arrow (idx (arrow c rels) i) used) 0)
       (do
         (mem_zero draft (sizeof CatalogRel))
         (set (arrow draft used) 1)
         (set (arrow draft db_id) db_id)
         (set (arrow draft id) (arrow c next_rel_id))
-        (set (arrow draft seq_id) (+ CATALOG_FIRST_SEQ_ID i))
+        (set (arrow draft seq_id) seq_id)
         (set (arrow draft name_len) nlen)
         (mem_copy (arrow draft name) name nlen)
         (return i)

@@ -19,9 +19,9 @@
 )
 
 (fn add_rule (kind db_id col)
-  (pthread_mutex_lock META_MTX)
+  (meta_lock)
   (let rc (add_constraint kind db_id 0 col 0 0))
-  (pthread_mutex_unlock META_MTX)
+  (meta_unlock)
   (return rc)
 )
 
@@ -70,14 +70,16 @@
   (return 0)
 )
 
-; In a DB with UNIQUE/FOREIGN KEY rules a write is applied as a one-frame atomic
-; batch, so (see strata.h) a blob over 65496 bytes is 413 rather than stored
+; In a DB with UNIQUE/FOREIGN KEY rules a write is applied and logged as an atomic
+; batch; every blob strata_put accepts must still fit
 (fn test_ruled_blob_limit (db)
   (expect_eq "add UNIQUE(k1) for the blob test" (add_rule RULE_UNIQUE db 1) 0)
   (let blob (calloc 1 65535))
-  (expect_eq "largest blob that fits the frame" (strata_put db 1 1 0 blob 65496) 0)
-  (expect_eq "blob one byte over the frame" (strata_put db 2 2 0 blob 65497) 413)
-  (expect_eq "row 2 after the 413" (row_k1 db 2) -1)
+  ; Logged with 32-bit frame lengths, so any blob the API takes fits
+  (expect_eq "largest blob, both columns set" (strata_put db 1 1 9 blob 65535) 0)
+  (expect_eq "row 1 stored whole" (row_k1 db 1) 1)
+  (expect_eq "largest blob, k2 = 0" (strata_put db 3 3 0 blob 65535) 0)
+  (expect_eq "row 3 stored whole" (row_k1 db 3) 3)
   (free blob)
   (return 0)
 )
@@ -99,9 +101,9 @@
 ; nothing is deleted
 (fn test_cascade_limit (db)
   ; A FOREIGN KEY rule with a non-zero val cascades
-  (pthread_mutex_lock META_MTX)
+  (meta_lock)
   (expect_eq "add FK(k1) ON DELETE CASCADE" (add_constraint RULE_FK db 0 1 0 1) 0)
-  (pthread_mutex_unlock META_MTX)
+  (meta_unlock)
   (expect_eq "put parent" (strata_put db 1 0 0 0 0) 0)
   (expect_eq "put 4096 children" (put_children db 4096) 0)
   (expect_eq "delete reaching 4097 rows" (strata_delete db 1) 413)
