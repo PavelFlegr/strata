@@ -295,7 +295,10 @@ def test_lost_snapshot_meta_keeps_heartbeats(td, so):
         # and writes a new one at startup, whose .snap.seqs fsync takes 3 s
         kill_all(up_to_date)
         for n in up_to_date:
-            os.unlink(n.data + ".snap.meta")
+            # A node killed during a later snapshot, between that unlink and the
+            # rewrite, has already lost it: the state this test sets up anyway
+            if os.path.exists(n.data + ".snap.meta"):
+                os.unlink(n.data + ".snap.meta")
         disk.arm()
         for n in up_to_date:
             n.start()

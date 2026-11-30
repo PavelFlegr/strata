@@ -3,9 +3,8 @@
 lost when a subscriber switches databases, auto-index choice and eviction, and the
 server's idle-transaction reaper.
 
-Some findings are not fixed yet. Their tests check the correct behaviour and, while
-the bug is still there, print a "[KNOWN FAILURE] ..." line (run_tests.py repeats
-those in its summary) instead of failing. Once a bug is fixed its test passes.
+Each test failed on the code the review looked at (bf54d07) and passes since the
+fixes, so a regression fails the suite.
 
 Ports 19000-19049.
 """
@@ -48,7 +47,6 @@ EXPR_CMP = 2
 EXPR_AND = 3
 CMP_EQ = 1
 CMP_GE = 4
-EXPLAIN_PK_RANGE_SCAN = 1
 EXPLAIN_SEC_INDEX_SCAN = 2
 AUTO_INDEX_EVICT_WRITES = 2000  # README: "an index that 2000 writes pass ... is dropped"
 
@@ -59,12 +57,6 @@ REAPER_PORT = 19003
 
 SECRET = "review6-secret"
 SRV_BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build", "strata-lats-server")
-REVIEW = "(review 2026-11-30)"
-
-
-def known_failure(description):
-    # Not indented: run_tests.py only collects lines that start with the marker
-    print(f"[KNOWN FAILURE] {description} {REVIEW}")
 
 
 def frame(op, rid, pay=b""):
