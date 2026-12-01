@@ -693,13 +693,12 @@
   (return (== missing 0))
 )
 
-; One-off form of the two above (tests, single checks).
+; One-off form of the two above (tests, single checks). The table is on the stack:
+; the core is freestanding (no libc allocator).
 (fn fts_text_has_all_words (text tlen query qlen)
-  (let tbl (calloc 1 FTS_QWORD_TABLE_BYTES))
-  (if (== tbl 0) (return 0))
-  (let ok (fts_text_has_query_words text tlen query tbl (fts_query_words_build query qlen tbl)))
-  (free tbl)
-  (return ok)
+  (let tbl (array 13312 u8)) ; FTS_QWORD_TABLE_BYTES
+  (mem_zero tbl FTS_QWORD_TABLE_BYTES)
+  (return (fts_text_has_query_words text tlen query tbl (fts_query_words_build query qlen tbl)))
 )
 
 (fn fts_query_tokens (query qlen out)
