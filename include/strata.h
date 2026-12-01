@@ -92,6 +92,14 @@ int64_t strata_patch_add(int64_t db_id, int64_t key, int64_t col, int64_t delta)
  * may be NULL. Returns 0, 400, 404, 500, or 503. */
 int64_t strata_get(int64_t db_id, int64_t key, int64_t *out_k1, int64_t *out_k2,
                    void *out_blob, int64_t blob_cap, int64_t *out_blen);
+/* Reads n rows at once: for keys[i], out_rc[i] is 0 (found), 404 (missing/expired) or
+ * 400 (bad key), and out_k1[i]/out_k2[i] are set when found (out_k1/out_k2 may be NULL).
+ * Blobs are not returned. Each row is read as strata_get reads it; a batch is faster
+ * than separate calls when the rows aren't in cache, as their memory accesses overlap.
+ * Returns 0 (see out_rc), 400 (n < 0, or keys/out_rc NULL), 404 (db_id never created)
+ * or 503 (closed). */
+int64_t strata_get_many(int64_t db_id, const int64_t *keys, int64_t n,
+                        int64_t *out_k1, int64_t *out_k2, int64_t *out_rc);
 int64_t strata_delete(int64_t db_id, int64_t key);
 
 /* Set (ttl_ms > 0) or clear (ttl_ms <= 0) per-key expiration, as the server's

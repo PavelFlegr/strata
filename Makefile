@@ -98,11 +98,12 @@ lib: build
 	ar rcs build/libstrata.a build/libstrata.o
 	@echo "[OK] Built embedded library: build/libstrata.a (header: include/strata.h, exports only strata_*)"
 
-EMBEDDED_TESTS = build/embedded_c_test build/embedded_regression_test build/embedded_lats_test build/embedded_rules_test
+EMBEDDED_TESTS = build/embedded_c_test build/embedded_regression_test build/embedded_gate_batch_test build/embedded_lats_test build/embedded_rules_test
 
 lib-test-bin: lib
 	gcc -O2 -Iinclude examples/embedded_c_test.c build/libstrata.a -lpthread -o build/embedded_c_test
 	gcc -O2 -Wall -Iinclude examples/embedded_regression_test.c build/libstrata.a -lpthread -o build/embedded_regression_test
+	gcc -O2 -Wall -Iinclude examples/embedded_gate_batch_test.c build/libstrata.a -lpthread -o build/embedded_gate_batch_test
 	$(LATTICE) compile examples/embedded_lats_test.lats -o build/embedded_lats_test
 	$(LATTICE) compile examples/embedded_rules_test.lats -o build/embedded_rules_test
 

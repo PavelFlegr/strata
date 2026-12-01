@@ -11,43 +11,91 @@
 (import "../server/engine.lats")
 
 ; --- Open/close gate -----------------------------------------------------------
-; EMBED_OPEN is 1 while a database is open. Every other API call counts itself in
-; the in-flight count before it checks EMBED_OPEN and out when it returns;
-; strata_close clears EMBED_OPEN first and then waits for the count to reach 0
+; EMBED_OPEN is 1 while a database is open. Every other API call marks itself in
+; flight before it checks EMBED_OPEN, and unmarks itself when it returns;
+; strata_close clears EMBED_OPEN first and then waits until no call is in flight
 ; before it frees the engine. So a call racing close either sees the database
 ; closed (503) or finishes before anything is freed. EMBED_MTX serializes open and
 ; close.
 ;
-; The count is striped over EMBED_STRIPES cache lines, picked by thread: with one
-; shared counter, concurrent GETs spent their time bouncing its cache line between
-; cores (8-thread GET throughput halved). A call increments and decrements the same
-; stripe, as it runs on one thread.
-(const EMBED_STRIPES 64)
+; Each calling thread owns a slot (one cache line of EMBED_SLOTS) and counts its calls
+; there with plain stores: no locked instruction and no cache line shared with other
+; threads. The ordering a locked add used to give (the count visible before EMBED_OPEN
+; is read) comes from strata_close instead: after clearing EMBED_OPEN it runs
+; membarrier, which puts a full barrier on every thread of the process, so either close
+; sees a thread's count or that thread's read of EMBED_OPEN sees 0. Without membarrier
+; (registration failed), and for threads beyond EMBED_MAX_SLOTS (they share the last
+; slot), calls count with locked adds as before.
+(const EMBED_MAX_SLOTS 1024)
+(const EMBED_SLOT_COUNT 0)   ; byte offsets in a slot
+(const EMBED_SLOT_USED 8)
+(const SYS_MEMBARRIER 324)
+(const MEMBARRIER_CMD_PRIVATE_EXPEDITED 8)
+(const MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED 16)
 (global EMBED_OPEN 8)
-; EMBED_STRIPES lines of 64 bytes, plus room to align the first one
-(global EMBED_INFLIGHT 4160)
+; EMBED_MAX_SLOTS + 1 (the shared one) lines of 64 bytes, plus room to align the first
+(global EMBED_SLOTS 65664)
+; 1 once membarrier is registered for the process: calls may count with plain stores
+(global EMBED_PLAIN_STORES 8)
+; pthread key whose destructor frees an exiting thread's slot (EMBED_SLOT_KEY_OK: created)
+(global EMBED_SLOT_KEY 8)
+(global EMBED_SLOT_KEY_OK 8)
+(global EMBED_ATFORK_OK 8)
 (global EMBED_MTX 64)
 (global EMBED_PATH 512)
 ; The next TX id strata_tx_begin may hand out, carried across close/open (see
 ; embed_save_tx_ids). Only read and written with EMBED_MTX held.
 (global EMBED_NEXT_TX_ID 8)
+; This thread's slot (0 until its first call)
+(global EMBED_MY_SLOT 8 (thread_local))
 
-(extern pthread_self () -> u64)
+(fn embed_slots_base ()
+  (return (& (+ EMBED_SLOTS 63) -64))
+)
 
-; The calling thread's in-flight counter
-; This thread's stripe, computed on its first call (0 until then)
-(global EMBED_THREAD_SLOT 8 (thread_local))
+(fn embed_shared_slot ()
+  (return (+ (embed_slots_base) (* EMBED_MAX_SLOTS 64)))
+)
+
+; pthread key destructor: an exiting thread gives its slot back (it is in no call)
+(fn embed_release_slot (slot)
+  (store64 (+ slot EMBED_SLOT_USED) 0)
+  (return 0)
+)
+
+; Claims a free slot for this thread, or returns the shared one if all are taken
+(fn embed_claim_slot ()
+  (let base (embed_slots_base))
+  (let i 0)
+  (while (< i EMBED_MAX_SLOTS)
+    (let slot (+ base (* i 64)))
+    (if (&& (== (load64 (+ slot EMBED_SLOT_USED)) 0) (== (cas64 (+ slot EMBED_SLOT_USED) 0 1) 0))
+      (do
+        (store64 (+ slot EMBED_SLOT_COUNT) 0)
+        (if (!= (load64 EMBED_SLOT_KEY_OK) 0) (pthread_setspecific (load32 EMBED_SLOT_KEY) slot))
+        (return slot)
+      )
+    )
+    (set i (+ i 1))
+  )
+  (return (embed_shared_slot))
+)
 
 (fn embed_inflight_slot ()
-  (let cached (load64 EMBED_THREAD_SLOT))
-  (if (!= cached 0) (return cached))
-  (let lines (& (+ EMBED_INFLIGHT 63) -64))
-  ; pthread_self is the thread's control block address: mix its bits so threads
-  ; whose blocks are a fixed stride apart spread over the stripes
-  (let h (* (pthread_self) 0x9E3779B97F4A7C15))
-  (let slot (+ lines (* (& (>>> h 58) (- EMBED_STRIPES 1)) 64)))
-  (store64 EMBED_THREAD_SLOT slot)
+  (let slot (load64 EMBED_MY_SLOT))
+  (if (!= slot 0) (return slot))
+  ; A thread's first call claims its slot through a function pointer, so the claim loop
+  ; stays out of line: inlined, it would stop embed_enter itself being inlined into
+  ; every API call (the inliner won't copy a function with a loop into many callers)
+  (set slot (call_fn (fn_addr embed_claim_slot)))
+  (store64 EMBED_MY_SLOT slot)
   (return slot)
+)
+
+; 1 if this slot is counted with plain stores (it is this thread's own and membarrier
+; is registered), 0 if with locked adds
+(fn embed_slot_plain (slot)
+  (return (&& (!= (load64 EMBED_PLAIN_STORES) 0) (!= slot (embed_shared_slot))))
 )
 
 ; The engine builds each file name as path + suffix in a 512-byte buffer. The longest
@@ -62,25 +110,70 @@
 ; 1 if the call may proceed (it then must end with embed_leave), 0 if not open.
 (fn embed_enter ()
   (let slot (embed_inflight_slot))
-  ; A locked add is a full barrier: it is visible before EMBED_OPEN is read
-  (atomic_add64 slot 1)
+  (if (embed_slot_plain slot)
+    (do
+      (store64 slot (+ (load64 slot) 1))
+      ; written before EMBED_OPEN is read (for the CPU, strata_close's membarrier)
+      (compiler_fence)
+    )
+    ; a locked add is a full barrier: visible before EMBED_OPEN is read
+    (atomic_add64 slot 1)
+  )
   (if (!= (load64 EMBED_OPEN) 0) (return 1))
-  (atomic_add64 slot -1)
-  (return 0)
+  (return (embed_leave 0))
 )
 
 (fn embed_leave (rc)
-  (atomic_add64 (embed_inflight_slot) -1)
+  (let slot (load64 EMBED_MY_SLOT))
+  ; everything the call did stays before its count drops (x86 keeps stores in order)
+  (compiler_fence)
+  (if (embed_slot_plain slot)
+    (store64 slot (- (load64 slot) 1))
+    (atomic_add64 slot -1)
+  )
   (return rc)
 )
 
 ; 1 while any call is between embed_enter and embed_leave
 (fn embed_calls_in_flight ()
-  (let lines (& (+ EMBED_INFLIGHT 63) -64))
+  (let base (embed_slots_base))
   (let i 0)
-  (while (< i EMBED_STRIPES)
-    (if (> (load64 (+ lines (* i 64))) 0) (return 1))
+  (while (<= i EMBED_MAX_SLOTS)
+    (if (> (load64 (+ base (* i 64))) 0) (return 1))
     (set i (+ i 1))
+  )
+  (return 0)
+)
+
+; fork child: only the forking thread exists, so every other slot is free and in no
+; call; membarrier registration does not carry over to the new process
+(fn embed_slots_after_fork ()
+  (let base (embed_slots_base))
+  (let mine (load64 EMBED_MY_SLOT))
+  (let i 0)
+  (while (<= i EMBED_MAX_SLOTS)
+    (let slot (+ base (* i 64)))
+    (store64 (+ slot EMBED_SLOT_COUNT) 0)
+    (store64 (+ slot EMBED_SLOT_USED) (== slot mine))
+    (set i (+ i 1))
+  )
+  (store64 EMBED_PLAIN_STORES (== (syscall3 SYS_MEMBARRIER MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED 0 0) 0))
+  (return 0)
+)
+
+; Once per process (EMBED_MTX held): membarrier registration, the slot key, the fork hook
+(fn embed_gate_setup ()
+  (if (== (load64 EMBED_PLAIN_STORES) 0)
+    (store64 EMBED_PLAIN_STORES (== (syscall3 SYS_MEMBARRIER MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED 0 0) 0))
+  )
+  (if (== (load64 EMBED_SLOT_KEY_OK) 0)
+    (if (== (pthread_key_create EMBED_SLOT_KEY (fn_addr embed_release_slot)) 0) (store64 EMBED_SLOT_KEY_OK 1))
+  )
+  (if (== (load64 EMBED_ATFORK_OK) 0)
+    (do
+      (pthread_atfork 0 0 (fn_addr embed_slots_after_fork))
+      (store64 EMBED_ATFORK_OK 1)
+    )
   )
   (return 0)
 )
@@ -167,6 +260,7 @@
   (rbac_init SRV_RBAC)
   (strata_engine_init EMBED_PATH 0)
   (embed_restore_tx_ids)
+  (embed_gate_setup)
   (store64 EMBED_OPEN 1)
   (pthread_mutex_unlock EMBED_MTX)
   (return 0)
@@ -179,8 +273,14 @@
   (if (!= (load64 EMBED_OPEN) 0)
     (do
       (store64 EMBED_OPEN 0)
-      ; Orders the store before the load below (see "Open/close gate")
+      ; Orders the store before every slot read below, and every thread's earlier count
+      ; stores before them too (see "Open/close gate")
       (mfence)
+      (if (!= (load64 EMBED_PLAIN_STORES) 0)
+        (if (!= (syscall3 SYS_MEMBARRIER MEMBARRIER_CMD_PRIVATE_EXPEDITED 0 0) 0)
+          (fatal_exit "strata_close: membarrier failed")
+        )
+      )
       (while (embed_calls_in_flight) (usleep EMBED_CLOSE_POLL_US))
       ; No call is in flight, so no strata_tx_begin can take an id after this
       (embed_save_tx_ids)
@@ -403,6 +503,72 @@
   (let rc (embed_get db_id key out_k1 out_k2 out_blob blob_cap out_blen))
   ; Only a miss can have written (the delete of an expired row)
   (if (== rc 0) (return (embed_leave rc)))
+  (return (embed_leave_write rc))
+)
+
+; Rows read per round of strata_get_many: every slot of a round is prefetched before
+; any is read, so their cache misses overlap
+(const EMBED_GET_BATCH 16)
+
+(fn embed_get_many (db_id keys n out_k1 out_k2 out_rc)
+  (if (|| (< n 0) (== keys 0) (== out_rc 0)) (return 400))
+  (let db_err (embed_check_db db_id))
+  (if (!= db_err 0) (return db_err))
+  (let i 0)
+  ; TTLs (expiry) or blobs (the locked read): row by row, exactly as strata_get
+  (if (|| (> (arrow TTL_IDX len) 0) (!= (load64 SRV_BLOB_SEEN) 0))
+    (do
+      (while (< i n)
+        (let k1_out (select (== out_k1 0) 0 (+ out_k1 (* i 8))))
+        (let k2_out (select (== out_k2 0) 0 (+ out_k2 (* i 8))))
+        (store64 (+ out_rc (* i 8)) (embed_get db_id (load64 (+ keys (* i 8))) k1_out k2_out 0 0 0))
+        (set i (+ i 1))
+      )
+      (return 0)
+    )
+  )
+  (let k2_cell (array 1 i64))
+  (while (< i n)
+    (let end (+ i EMBED_GET_BATCH))
+    (if (> end n) (set end n))
+    (let j i)
+    (while (< j end)
+      (let key (load64 (+ keys (* j 8))))
+      (if (key_valid_for_db db_id key) (shard_prefetch_row (scope_key db_id key)))
+      (set j (+ j 1))
+    )
+    (set j i)
+    (while (< j end)
+      (let key (load64 (+ keys (* j 8))))
+      (let rc 400)
+      (if (key_valid_for_db db_id key)
+        (do
+          (let id (scope_key db_id key))
+          (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) (shard_for_key id)))
+          (let k1 (shard_read_row_lockfree sh id k2_cell))
+          (set rc 404)
+          (if (!= k1 -1)
+            (do
+              (set rc 0)
+              (if (!= out_k1 0) (store64 (+ out_k1 (* j 8)) k1))
+              (if (!= out_k2 0) (store64 (+ out_k2 (* j 8)) (load64 k2_cell)))
+            )
+          )
+        )
+      )
+      (store64 (+ out_rc (* j 8)) rc)
+      (set j (+ j 1))
+    )
+    (set i end)
+  )
+  (return 0)
+)
+
+; Reads n rows (see strata.h)
+(fn strata_get_many (db_id keys n out_k1 out_k2 out_rc)
+  (if (== (embed_enter) 0) (return 503))
+  (let rc (embed_get_many db_id keys n out_k1 out_k2 out_rc))
+  ; the row-by-row path may have deleted expired rows
   (return (embed_leave_write rc))
 )
 

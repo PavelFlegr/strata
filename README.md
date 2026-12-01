@@ -146,14 +146,15 @@ strata_get(db, 1, &k1, &k2, buf, sizeof(buf), &blen);
 strata_close();
 ```
 
-Link your C/C++/FFI binary with `build/libstrata.a -lpthread`. Full C API (multi-DB, `strata_put_batch`, `strata_patch_add`, `strata_set_ttl`, `strata_fts_search`, SSI MVCC `strata_tx_*`, `strata_add_constraint` for `CHECK`/`UNIQUE`/`FOREIGN KEY`, `strata_define_view`/`strata_read_view`/`strata_drop_view`, `strata_query`, `strata_group_by`, `strata_eval_plan`, `strata_auto_index_count`, `strata_checkpoint`) is declared in [`include/strata.h`](include/strata.h). The archive exports only these `strata_*` functions; the engine's internal symbols are local, so they can't clash with the host program's.
+Link your C/C++/FFI binary with `build/libstrata.a -lpthread`. Full C API (multi-DB, `strata_put_batch`, `strata_get_many`, `strata_patch_add`, `strata_set_ttl`, `strata_fts_search`, SSI MVCC `strata_tx_*`, `strata_add_constraint` for `CHECK`/`UNIQUE`/`FOREIGN KEY`, `strata_define_view`/`strata_read_view`/`strata_drop_view`, `strata_query`, `strata_group_by`, `strata_eval_plan`, `strata_auto_index_count`, `strata_checkpoint`) is declared in [`include/strata.h`](include/strata.h). The archive exports only these `strata_*` functions; the engine's internal symbols are local, so they can't clash with the host program's.
 
 Behaviour worth knowing (details in `strata.h`):
 
 - Calls that have a server counterpart (PUT_BATCH, SET_TTL, TX_READ, ...) run the server's code and return its status codes. A `db_id` that was never created is refused (404).
 - `strata_put_batch` is all-or-nothing per chunk of 2,500 rows (the size of one `.txlog` intent record), with UNIQUE/FOREIGN KEY rules judged on the chunk's end state. A larger batch is **not** atomic as a whole: if a later chunk fails or the process dies, earlier chunks stay applied.
 - Open failures (missing directory, database locked by another process, path longer than 479 bytes) are returned as negative codes. I/O failures the server treats as fatal (WAL, `.txlog` or blob/TTL log write or fdatasync failing, corrupt data files at open) terminate the process with `exit(1)`, as they do the server; the next open recovers.
-- `strata_close` waits for calls already in progress; calls started after it return 503.
+- `strata_close` waits for calls already in progress; calls started after it return 503. Calls mark themselves in flight in a per-thread slot with plain stores, and close pays for the ordering with one `membarrier` call (locked adds are the fallback if the kernel lacks it), so concurrent calls share no counter.
+- `strata_get_many` reads any number of keys in one call, prefetching each round of 16 rows before reading them: on tables larger than the CPU caches it reads about 1.8x as many rows per second as separate `strata_get` calls.
 
 From **Lattice (`.lats`)**, you don't even need `libstrata.a` — just import [`src/lib/libstrata.lats`](src/lib/libstrata.lats) directly (see [`examples/embedded_lats_test.lats`](examples/embedded_lats_test.lats)):
 

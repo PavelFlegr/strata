@@ -544,6 +544,17 @@
   (return -1)
 )
 
+; Prefetches the key, value and k2 (aux) slots a lookup of id probes first. Only a hint: the
+; table may be resized meanwhile, and a prefetch never faults.
+(fn shard_prefetch_row (id)
+  (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) (& id SHARD_MASK)))
+  (let slot (& (storage_hash64 id) (arrow (arrow sh idx) mask)))
+  (prefetch (+ (arrow (arrow sh idx) keys) (* slot 8)))
+  (prefetch (+ (arrow (arrow sh idx) vals) (* slot 8)))
+  (prefetch (+ (arrow (arrow sh idx) aux) (* slot 8))) ; k2 (aux may be 0: a hint can't fault)
+  (return 0)
+)
+
 (fn shard_for_key (k)
   (return (& k SHARD_MASK))
 )
