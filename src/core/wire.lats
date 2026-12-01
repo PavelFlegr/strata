@@ -48,6 +48,10 @@
 (const OP_RAFT_VOTE 0x30)
 (const OP_RAFT_APPEND 0x31)
 (const OP_RAFT_SNAPSHOT 0x32)
+; Cluster membership: list, add or remove a member (admin)
+(const OP_RAFT_MEMBERS 0x33)
+; A configuration change, only ever inside a Raft log entry
+(const OP_RAFT_CONFIG 0x34)
 (const OP_OK 0x80)
 (const OP_ERR 0x81)
 (const OP_RESERVED 0x82)
@@ -67,6 +71,7 @@
 (const OP_DELTA 0x90)
 (const OP_FTS_HITS 0x91)
 (const OP_RAFT_SNAPSHOT_RESP 0x92)
+(const OP_RAFT_MEMBERS_DATA 0x93)
 (const MUT_UPSERT 1)
 (const MUT_PATCH 2)
 (const MUT_DELETE 3)

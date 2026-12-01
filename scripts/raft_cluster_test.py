@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -283,7 +284,28 @@ def test_snapshot_catch_up(nodes):
     r = other.conn(SECRET)
     assert get_row(r, 4500)[0] == 9
     r.close()
-    print(f"  [PASS] Node {lagger.nid} behind the compacted log caught up via snapshot transfer")
+    # Behind again: the next snapshot shares files with the one it installed (the
+    # shard checkpoints, with no rotation since), and only the rest is sent
+    leader = wait_for_leader(nodes)
+    if lagger is leader:
+        lagger = next(n for n in nodes if n is not leader)
+    installs = lagger.log_text().count("installed snapshot")
+    compactions = leader.log_text().count("log compacted")
+    lagger.kill()
+    c = leader.conn(SECRET)
+    for k in range(4600, 4720):
+        put(c, k, k * 3)
+    c.close()
+    wait_for(lambda: leader.log_text().count("log compacted") > compactions, "a new leader snapshot")
+    lagger.start()
+    wait_for(lambda: lagger.log_text().count("installed snapshot") > installs, "second snapshot install", 20)
+    wait_for(lambda: "already has" in leader.log_text(), "the leader skipping files the follower has")
+    wait_caught_up(nodes, wait_for_leader(nodes))
+    r = lagger.conn(SECRET)
+    assert get_row(r, 4700)[0] == 4700 * 3 and get_row(r, 4007) == (8014, 0, b"snap 4007")
+    r.close()
+    print(f"  [PASS] Node {lagger.nid} behind the compacted log caught up via snapshot transfer, "
+          "the second time without resending the files it had")
 
 
 def test_cluster(td):
@@ -306,6 +328,157 @@ def test_cluster(td):
     finally:
         for n in nodes:
             n.kill()
+
+
+def ipv6_loopback_works():
+    """Some hosts firewall IPv6 even on lo (connections time out)."""
+    try:
+        with socket.socket(socket.AF_INET6) as srv:
+            srv.bind(("::1", 0))
+            srv.listen()
+            socket.create_connection(("::1", srv.getsockname()[1]), timeout=1).close()
+        return True
+    except OSError:
+        return False
+
+
+def test_ipv6_members(td):
+    """Members named as [::1]:port: they elect a leader and replicate over IPv6, and
+    IPv4 clients still reach the (dual-stack) listener."""
+    if not ipv6_loopback_works():
+        print("  [SKIP] IPv6 members: [::1] is unreachable here (firewalled?); "
+              "run in a fresh network namespace: unshare -rn sh -c 'ip link set lo up; python3 ...'")
+        return
+    ports = [17714, 17715, 17716]
+    peers = ",".join(f"[::1]:{p}" for p in ports)
+    nodes = [Node(td, i, ports[i], 17754 + i, peers, name=f"v6node{i}") for i in range(3)]
+    try:
+        for n in nodes:
+            n.start()
+        leader = wait_for_leader(nodes)
+        c = leader.conn()
+        for k in range(1, 11):
+            put(c, k, k * 7)
+        c.close()
+        wait_caught_up(nodes, leader)
+        for n in nodes:
+            r = n.conn()
+            assert get_row(r, 9)[0] == 63, (n.nid, get_row(r, 9))
+            r.close()
+        # The leader hint a follower hands out names the leader as given
+        follower = next(n for n in nodes if n is not leader)
+        r = follower.conn()
+        op, pay = r.rpc(OP_MUTATE, mutate_pay(50, 1))
+        r.close()
+        assert op == OP_ERR and f"[::1]:{leader.port}".encode() in pay, pay
+    except Exception:
+        for n in nodes:
+            print(f"--- node {n.nid} log ---\n{n.log_text()[-3000:]}")
+        raise
+    finally:
+        for n in nodes:
+            n.kill()
+    print("  [PASS] [IPv6]:port members elect a leader and replicate; IPv4 clients still connect")
+
+
+OP_RAFT_MEMBERS, OP_RAFT_MEMBERS_DATA = 0x33, 0x93
+
+
+def members_rpc(node, kind, arg=b""):
+    """OP_RAFT_MEMBERS: kind 0 list, 1 add (arg = address), 2 remove (arg = id byte).
+    Returns (op, payload)."""
+    c = node.conn()
+    try:
+        c.s.settimeout(15)
+        return c.rpc(OP_RAFT_MEMBERS, bytes([kind]) + arg)
+    finally:
+        c.close()
+
+
+def parse_members(pay):
+    """{id: address} of an OP_RAFT_MEMBERS_DATA payload, and its config entry index."""
+    index, mask, off, out = struct.unpack_from(">q", pay)[0], pay[8], 9, {}
+    for i in range(5):
+        n = pay[off]
+        if mask & (1 << i):
+            out[i] = pay[off + 1:off + 1 + n].decode()
+        off += 1 + n
+    return out, index
+
+
+def test_membership(td):
+    """Members are added and removed one at a time through the leader; the
+    configuration survives restarts and log compaction, and a removed leader steps
+    down and stays quiet."""
+    ports = [17721, 17722, 17723, 17724]
+    addr = [f"127.0.0.1:{p}" for p in ports]
+    nodes = [Node(td, i, ports[i], 17761 + i, ",".join(addr[:3]), ("--raft-snapshot-every", "20"),
+                  name=f"mnode{i}") for i in range(3)]
+    try:
+        for n in nodes:
+            n.start()
+        leader = wait_for_leader(nodes)
+        c = leader.conn()
+        for k in range(1, 31):
+            put(c, k, k)
+        c.close()
+        op, pay = members_rpc(leader, 0)
+        assert op == OP_RAFT_MEMBERS_DATA and parse_members(pay)[0] == dict(enumerate(addr[:3])), pay
+        # A follower refuses changes with the leader hint; bad requests are refused
+        follower = next(n for n in nodes if n is not leader)
+        op, pay = members_rpc(follower, 1, addr[3].encode())
+        assert op == OP_ERR and err_code(pay) == 421, (op, pay)
+        assert err_code(members_rpc(leader, 1, addr[0].encode())[1]) == 409, "duplicate address accepted"
+        assert err_code(members_rpc(leader, 1, b"nonsense")[1]) == 400
+        assert err_code(members_rpc(leader, 2, bytes([4]))[1]) == 404
+        # Add a fourth node; it starts knowing the new configuration
+        new = Node(td, 3, ports[3], 17764, ",".join(addr), ("--raft-snapshot-every", "20"), name="mnode3")
+        nodes.append(new)
+        new.start()
+        op, pay = members_rpc(leader, 1, addr[3].encode())
+        assert op == OP_RAFT_MEMBERS_DATA and parse_members(pay)[0] == dict(enumerate(addr)), (op, pay)
+        wait_caught_up(nodes, leader)
+        r = new.conn()
+        assert get_row(r, 30)[0] == 30, "the added member did not catch up"
+        r.close()
+        assert all(n.health()["members"] == 0b1111 for n in nodes)
+        # Enough writes to compact the configuration entry out of the logs, then a
+        # restart: the configuration comes back from .raftconf
+        c = leader.conn()
+        for k in range(100, 160):
+            put(c, k, k)
+        c.close()
+        wait_caught_up(nodes, leader)
+        restarted = next(n for n in nodes if n is not leader)
+        restarted.kill()
+        restarted.start()
+        wait_for(lambda: restarted.health()["members"] == 0b1111, "the configuration after a restart")
+        assert os.path.exists(restarted.data + ".raftconf")
+        # Remove the leader itself: it steps down once that is applied, and the rest
+        # elect a leader among themselves
+        old = leader
+        op, pay = members_rpc(old, 2, bytes([old.nid]))
+        assert op == OP_RAFT_MEMBERS_DATA and old.nid not in parse_members(pay)[0], (op, pay)
+        rest = [n for n in nodes if n is not old]
+        leader = wait_for_leader(rest)
+        wait_for(lambda: old.health()["role"] != "leader", "the removed leader stepping down")
+        c = leader.conn()
+        put(c, 500, 5)
+        c.close()
+        wait_caught_up(rest, leader)
+        term = leader.health()["term"]
+        time.sleep(1.5)
+        h = old.health()
+        assert h["role"] == "follower" and leader.health()["term"] == term, ("a removed node campaigned", h)
+        assert all(n.health()["members"] == 0b1111 & ~(1 << old.nid) for n in rest)
+    except Exception:
+        for n in nodes:
+            print(f"--- node {n.nid} log ---\n{n.log_text()[-3000:]}")
+        raise
+    finally:
+        for n in nodes:
+            n.kill()
+    print("  [PASS] Membership: add a 4th member, keep it across restart and compaction, remove the leader")
 
 
 def test_single_node(td):
@@ -422,7 +595,9 @@ def test_standalone_unchanged(td):
 def test_bad_flags(td):
     data = os.path.join(td, "bad.img")
     for extra in (["--raft-id", "0"], ["--raft-id", "3", "--raft-peers", peers_arg([1, 2, 3])],
-                  ["--raft-id", "0", "--raft-peers", "127.0.0.1"]):
+                  ["--raft-id", "0", "--raft-peers", "127.0.0.1"],
+                  ["--raft-id", "0", "--raft-peers", "[::1::2]:5"], ["--raft-id", "0", "--raft-peers", "[fe80::1%eth0]:5"],
+                  ["--raft-id", "0", "--raft-peers", "[::1]:17709,127.0.0.1:17709"]):
         r = subprocess.run([SRV_BIN, "--port", "17707", "--data", data, *extra], capture_output=True,
                            text=True, timeout=5)
         assert r.returncode == 2, (extra, r.returncode, r.stdout)
@@ -437,6 +612,8 @@ def main():
         test_single_node(td)
         test_raftlog_recovery(td)
         test_cluster(td)
+        test_ipv6_members(td)
+        test_membership(td)
     finally:
         shutil.rmtree(td, ignore_errors=True)
     print("ALL RAFT CLUSTER TESTS PASSED!")

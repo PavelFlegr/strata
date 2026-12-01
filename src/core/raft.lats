@@ -44,7 +44,9 @@
 
 (struct RaftNode
   (id i64)
-  (cluster_size i64)
+  ; Bit i: node i is a voting member in the configuration in use (the newest one in
+  ; the log, see raft_set_members). Ids range over [0, MAX_RAFT_PEERS).
+  (members i64)
   (role i64)
   (current_term i64)
   (voted_for i64)
@@ -65,14 +67,14 @@
   (prevote_mask i64)
 )
 
-; Returns 0, or -1 if cluster_size/id are out of range. next_index/match_index hold
+; Returns 0, or -1 if members/id are out of range. next_index/match_index hold
 ; MAX_RAFT_PEERS 8-byte slots indexed by node id (and votes_mask is a bitmask of
-; ids), so an id outside [0, cluster_size) would write past them.
-(fn raft_init ((n RaftNode) id cluster_size terms terms_cap)
-  (if (|| (< cluster_size 1) (> cluster_size MAX_RAFT_PEERS)) (return -1))
-  (if (|| (< id 0) (>= id cluster_size)) (return -1))
+; ids), so an id outside [0, MAX_RAFT_PEERS) would write past them.
+(fn raft_init ((n RaftNode) id members terms terms_cap)
+  (if (|| (<= members 0) (>= members (<< 1 MAX_RAFT_PEERS))) (return -1))
+  (if (== (raft_valid_id id) 0) (return -1))
   (set (arrow n id) id)
-  (set (arrow n cluster_size) cluster_size)
+  (set (arrow n members) members)
   (set (arrow n role) RAFT_FOLLOWER)
   (set (arrow n current_term) 0)
   (set (arrow n voted_for) -1)
@@ -116,8 +118,36 @@
   (return (raft_entry_term n (arrow n last_index)))
 )
 
+(fn raft_valid_id (id)
+  (return (&& (>= id 0) (< id MAX_RAFT_PEERS)))
+)
+
+(fn raft_is_member ((n RaftNode) id)
+  (return (&& (raft_valid_id id) (!= (& (arrow n members) (<< 1 id)) 0)))
+)
+
+(fn raft_member_count ((n RaftNode))
+  (return (raft_popcount (arrow n members)))
+)
+
+; A majority of the members in use. Only members' votes and acks count toward it,
+; so a leader being removed doesn't count itself (Raft thesis 4.2.2).
 (fn raft_quorum ((n RaftNode))
-  (return (+ (>>> (arrow n cluster_size) 1) 1))
+  (return (+ (>>> (raft_member_count n) 1) 1))
+)
+
+; How many of the ids in mask are members.
+(fn raft_count_members ((n RaftNode) mask)
+  (return (raft_popcount (& mask (arrow n members))))
+)
+
+; Switches to another configuration (one node added or removed at a time, so any
+; majority of the old one overlaps any majority of the new). Takes effect as soon as
+; its log entry is appended, committed or not (Raft thesis 4.1).
+(fn raft_set_members ((n RaftNode) members)
+  (if (|| (<= members 0) (>= members (<< 1 MAX_RAFT_PEERS))) (return -1))
+  (set (arrow n members) members)
+  (return 0)
 )
 
 (fn raft_popcount (mask)
@@ -181,7 +211,7 @@
   (set (arrow out_req candidate_id) (arrow n id))
   (set (arrow out_req last_log_index) (arrow n last_index))
   (set (arrow out_req last_log_term) (raft_last_log_term n))
-  (if (>= (raft_popcount (arrow n votes_mask)) (raft_quorum n))
+  (if (>= (raft_count_members n (arrow n votes_mask)) (raft_quorum n))
     (do
       (raft_become_leader n)
       (return 1)
@@ -205,7 +235,7 @@
   (set (arrow n votes_mask) 0)
   (set (arrow n prevote_round) (+ (arrow n prevote_round) 1))
   (set (arrow n prevote_mask) (<< 1 (arrow n id)))
-  (if (>= (raft_popcount (arrow n prevote_mask)) (raft_quorum n)) (return 1))
+  (if (>= (raft_count_members n (arrow n prevote_mask)) (raft_quorum n)) (return 1))
   (return 0)
 )
 
@@ -224,7 +254,9 @@
   (set (arrow out_resp vote_granted) 0)
   (if (<= (arrow req term) (arrow n current_term)) (return 0))
   (if (|| leader_recent (== (arrow n role) RAFT_LEADER)) (return 0))
-  (if (|| (< (arrow req candidate_id) 0) (>= (arrow req candidate_id) (arrow n cluster_size))) (return 0))
+  ; Not necessarily one of our members: a node being added may campaign before we
+  ; have its configuration entry (Raft thesis 4.2.1)
+  (if (== (raft_valid_id (arrow req candidate_id)) 0) (return 0))
   (if (== (raft_candidate_log_ok n req) 0) (return 0))
   (set (arrow out_resp vote_granted) 1)
   (return 1)
@@ -243,11 +275,11 @@
   (if (|| (!= round (arrow n prevote_round)) (!= (arrow n role) RAFT_FOLLOWER) (>= (arrow n leader_id) 0))
     (return 0)
   )
-  (if (|| (< (arrow resp voter_id) 0) (>= (arrow resp voter_id) (arrow n cluster_size))) (return 0))
+  (if (== (raft_valid_id (arrow resp voter_id)) 0) (return 0))
   (if (== (arrow resp vote_granted) 0) (return 0))
-  (if (>= (raft_popcount (arrow n prevote_mask)) (raft_quorum n)) (return 0))
+  (if (>= (raft_count_members n (arrow n prevote_mask)) (raft_quorum n)) (return 0))
   (set (arrow n prevote_mask) (| (arrow n prevote_mask) (<< 1 (arrow resp voter_id))))
-  (if (>= (raft_popcount (arrow n prevote_mask)) (raft_quorum n)) (return 1))
+  (if (>= (raft_count_members n (arrow n prevote_mask)) (raft_quorum n)) (return 1))
   (return 0)
 )
 
@@ -265,7 +297,7 @@
   )
   ; A vote for an id outside the cluster would be persisted as voted_for and could
   ; never be matched by a real candidate's retry.
-  (let valid_candidate (&& (>= (arrow req candidate_id) 0) (< (arrow req candidate_id) (arrow n cluster_size))))
+  (let valid_candidate (raft_valid_id (arrow req candidate_id)))
   (let up_to_date (raft_candidate_log_ok n req))
   (let can_vote (&& valid_candidate (|| (== (arrow n voted_for) -1) (== (arrow n voted_for) (arrow req candidate_id))) up_to_date))
   (set (arrow out_resp term) (arrow n current_term))
@@ -290,11 +322,11 @@
     (return 0)
   )
   ; A forged or out-of-range voter id must not add votes (or shift by >= 64)
-  (if (|| (< (arrow resp voter_id) 0) (>= (arrow resp voter_id) (arrow n cluster_size))) (return 0))
+  (if (== (raft_valid_id (arrow resp voter_id)) 0) (return 0))
   (if (!= (arrow resp vote_granted) 0)
     (do
       (set (arrow n votes_mask) (| (arrow n votes_mask) (<< 1 (arrow resp voter_id))))
-      (if (>= (raft_popcount (arrow n votes_mask)) (raft_quorum n))
+      (if (>= (raft_count_members n (arrow n votes_mask)) (raft_quorum n))
         (do
           (raft_become_leader n)
           (return 1)
@@ -337,7 +369,7 @@
       (set (arrow n votes_mask) 0)
     )
   )
-  (if (&& (>= leader_id 0) (< leader_id (arrow n cluster_size))) (set (arrow n leader_id) leader_id))
+  (if (raft_valid_id leader_id) (set (arrow n leader_id) leader_id))
   (if (|| (< prev_idx 0) (> prev_idx (arrow n last_index))) (return 0))
   (if (< prev_idx (arrow n snap_index)) (return 1))
   (if (!= (raft_entry_term n prev_idx) prev_term) (return 0))
@@ -412,7 +444,7 @@
     )
   )
   (if (!= resp_term (arrow n current_term)) (return 0))
-  (if (|| (!= (arrow n role) RAFT_LEADER) (< follower_id 0) (>= follower_id (arrow n cluster_size)))
+  (if (|| (!= (arrow n role) RAFT_LEADER) (== (raft_valid_id follower_id) 0))
     (return 0)
   )
   (if (|| (< match_idx 0) (> match_idx (arrow n last_index))) (return 0))
@@ -426,8 +458,8 @@
     (if (!= (raft_entry_term n cand) (arrow n current_term)) (break))
     (let cnt 0)
     (let p 0)
-    (while (< p (arrow n cluster_size))
-      (if (>= (load64 (+ (arrow n match_index) (* p 8))) cand) (set cnt (+ cnt 1)))
+    (while (< p MAX_RAFT_PEERS)
+      (if (&& (raft_is_member n p) (>= (load64 (+ (arrow n match_index) (* p 8))) cand)) (set cnt (+ cnt 1)))
       (set p (+ p 1))
     )
     (if (>= cnt (raft_quorum n))
@@ -455,7 +487,7 @@
     )
   )
   (if (!= resp_term (arrow n current_term)) (return 0))
-  (if (|| (!= (arrow n role) RAFT_LEADER) (< follower_id 0) (>= follower_id (arrow n cluster_size)))
+  (if (|| (!= (arrow n role) RAFT_LEADER) (== (raft_valid_id follower_id) 0))
     (return 0)
   )
   (let next_slot (+ (arrow n next_index) (* follower_id 8)))

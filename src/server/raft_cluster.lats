@@ -67,7 +67,7 @@
 (const RAFT_APPEND_ENTRY_HDR 12)
 (const RAFT_APPEND_RESP_LEN 37)
 (const RAFT_VOTE_RESP_LEN 13)
-(const RAFT_SNAPSHOT_RESP_LEN 14)
+(const RAFT_SNAPSHOT_RESP_LEN 22)
 ; Every Raft reply payload has the responder's id here (after the 12-byte header + term)
 (const RAFT_RESP_ID_OFF 20)
 (const RAFT_APPEND_BUDGET 65536)
@@ -99,14 +99,14 @@
 ; .raftapply holds two records, far enough apart that one write can't damage both
 (const RAFT_APPLY_SLOT_STRIDE 512)
 
-(const SNAP_FILE_COUNT 38)
+(const SNAP_FILE_COUNT 39)
 ; Manifest: [length i64][crc32 i64] of each snapshot file. A snapshot's info is
 ; [index][term][manifest]; its meta file is [magic][info][crc32 of all before].
 (const SNAP_SUM_BYTES 16)
-(const SNAP_MANIFEST_BYTES 608)
-(const SNAP_INFO_BYTES 624)
-(const SNAP_META_MAGIC 0x32544D50414E5353)
-(const SNAP_META_BYTES 640)
+(const SNAP_MANIFEST_BYTES 624)
+(const SNAP_INFO_BYTES 640)
+(const SNAP_META_MAGIC 0x33544D50414E5353)
+(const SNAP_META_BYTES 656)
 ; raft_open_existing results besides an fd
 (const SNAP_FILE_MISSING -1)
 (const SNAP_OPEN_FAILED -2)
@@ -114,6 +114,9 @@
 (const SNAP_REQ_HDR 41)
 (const SNAP_FLAG_FILE_END 1)
 (const SNAP_FLAG_DONE 2)
+; Starts a transfer: the data is the manifest, and the reply says which files the
+; follower already has (see snapin_offer)
+(const SNAP_FLAG_OFFER 4)
 (const SNAP_LIVE 0)
 (const SNAP_OWN 1)
 (const SNAP_STAGED 2)
@@ -147,11 +150,25 @@
 (global RAFT_MTX 64)
 (global RAFT_SYNC_MTX 64)
 (global SNAP_MTX 64)
+; Per member: its IPv4 address (as parse_ipv4 returns it, 0 for an IPv6 member),
+; its address as 16 IPv6 bytes (IPv4 as ::ffff:a.b.c.d), and 1 if it is reached
+; over IPv6
 (global SRV_RAFT_PEER_IP 40)
+(global SRV_RAFT_PEER_IP6 80)
+(global SRV_RAFT_PEER_V6 40)
 (global SRV_RAFT_PEER_PORT 40)
 (global SRV_RAFT_PEER_ADDR 320)
 (global SRV_RAFT_ID_ARG 8)
 (global SRV_RAFT_PEER_COUNT 8)
+(global SRV_RAFT_CMDLINE_MEMBERS 8)
+; The configuration in use and the one before it (see Membership)
+(const CONF_BYTES 336)
+(const RAFTCONF_MAGIC 0x31464E4F43545253)
+(global SRV_CONF_CUR 336)
+(global SRV_CONF_PREV 336)
+(global SRV_RAFT_OWN_PORT 8)
+; Bumped whenever a member's address may have changed (configuration changes)
+(global SRV_RAFT_CONF_GEN 8)
 ; .raftlog: fd, append offset, file offset of each retained entry (parallel to the
 ; core's term array, same capacity), highest fsynced index, truncation counter
 (global SRV_RLOG_FD 8)
@@ -207,7 +224,11 @@
 ; Own snapshot (<data>.snap.*), the one sent to lagging followers; under SNAP_MTX
 (global SRV_SNAP_INDEX 8)
 (global SRV_SNAP_TERM 8)
-(global SRV_SNAP_MANIFEST 608)
+(global SRV_SNAP_MANIFEST 624)
+; 1 once this process wrote the current <data>.snap.* files, and per file the version
+; of its source they were copied at (see snap_source_version)
+(global SRV_SNAP_OWN_VALID 8)
+(global SRV_SNAP_SRC_VER 312)
 ; Per peer: last progress of a snapshot transfer and the catch-up after it, 0 if none
 (global SRV_SNAP_PIN_US 40)
 ; Snapshot being received from the leader (<data>.snapin.*)
@@ -217,7 +238,9 @@
 (global SRV_SNAPIN_NEXT_OFF 8)
 (global SRV_SNAPIN_FD 8)
 (global SRV_SNAPIN_PHASE 8)
-(global SRV_SNAPIN_MANIFEST 608)
+(global SRV_SNAPIN_MANIFEST 624)
+; Bit f: file f of the snapshot being received is taken from our own snapshot
+(global SRV_SNAPIN_HAVE 8)
 ; A snapshot installed at startup, finished once the log is loaded
 (global SRV_INSTALLED_INDEX 8)
 (global SRV_INSTALLED_TERM 8)
@@ -375,6 +398,108 @@
   (return addr)
 )
 
+(fn hex_digit (c)
+  (if (&& (>= c 48) (<= c 57)) (return (- c 48)))
+  (if (&& (>= c 97) (<= c 102)) (return (- c 87)))
+  (if (&& (>= c 65) (<= c 70)) (return (- c 55)))
+  (return -1)
+)
+
+; ip (as parse_ipv4 returns it) as the 16 bytes of ::ffff:a.b.c.d at out.
+(fn ipv4_mapped (out ip)
+  (memset out 0 16)
+  (store8 (+ out 10) 0xFF)
+  (store8 (+ out 11) 0xFF)
+  (store32 (+ out 12) ip)
+  (return 0)
+)
+
+; 1 if the 16 bytes at a are an IPv4-mapped address (::ffff:a.b.c.d).
+(fn ipv6_is_v4_mapped (a)
+  (return (&& (== (load64 a) 0) (== (load16 (+ a 8)) 0) (== (load16 (+ a 10)) 0xFFFF)))
+)
+
+; An IPv6 address in RFC 4291 text (n chars at s) as 16 bytes at out: eight groups
+; of 1-4 hex digits, one "::" standing for one or more zero groups, and optionally a
+; dotted IPv4 address as the last 32 bits. Zone ids (fe80::1%eth0) are not accepted.
+; Returns 1 if valid.
+(fn parse_ipv6 (s n out)
+  (memset out 0 16)
+  (let groups (array 16 u8))
+  (let count 0)
+  (let gap -1)
+  (let i 0)
+  (if (&& (> n 0) (== (load8 s) 58))
+    (do
+      (if (|| (< n 2) (!= (load8 (+ s 1)) 58)) (return 0))
+      (set gap 0)
+      (set i 2)
+    )
+  )
+  (while (< i n)
+    (let j i)
+    (let dotted 0)
+    (while (&& (< j n) (!= (load8 (+ s j)) 58))
+      (if (== (load8 (+ s j)) 46) (set dotted 1))
+      (set j (+ j 1))
+    )
+    (if dotted
+      (do
+        ; Only as the last 32 bits
+        (if (|| (!= j n) (> count 6)) (return 0))
+        (let ip (parse_ipv4 (+ s i) (- j i)))
+        (if (< ip 0) (return 0))
+        (store16 (+ groups (* count 2)) (| (<< (& ip 0xFF) 8) (& (>>> ip 8) 0xFF)))
+        (store16 (+ groups (* (+ count 1) 2)) (| (<< (& (>>> ip 16) 0xFF) 8) (& (>>> ip 24) 0xFF)))
+        (set count (+ count 2))
+        (set i n)
+        (break)
+      )
+    )
+    (if (|| (== j i) (> (- j i) 4) (>= count 8)) (return 0))
+    (let g 0)
+    (let k i)
+    (while (< k j)
+      (let d (hex_digit (load8 (+ s k))))
+      (if (< d 0) (return 0))
+      (set g (| (<< g 4) d))
+      (set k (+ k 1))
+    )
+    (store16 (+ groups (* count 2)) g)
+    (set count (+ count 1))
+    (set i j)
+    (if (< i n)
+      (do
+        (set i (+ i 1))
+        (if (== i n) (return 0))
+        (if (== (load8 (+ s i)) 58)
+          (do
+            (if (>= gap 0) (return 0))
+            (set gap count)
+            (set i (+ i 1))
+          )
+        )
+      )
+    )
+  )
+  (if (&& (< gap 0) (!= count 8)) (return 0))
+  (if (&& (>= gap 0) (> count 7)) (return 0))
+  ; Groups after the gap go to the end
+  (let tail 0)
+  (if (>= gap 0) (set tail (- count gap)))
+  (let head (- count tail))
+  (let g 0)
+  (while (< g count)
+    (let pos g)
+    (if (>= g head) (set pos (+ (- 8 count) g)))
+    (let v (load16 (+ groups (* g 2))))
+    (store8 (+ out (* pos 2)) (>>> v 8))
+    (store8 (+ out (* pos 2) 1) (& v 0xFF))
+    (set g (+ g 1))
+  )
+  (return 1)
+)
+
 ; Up to 5 decimal digits (n chars at s), or -1.
 (fn parse_decimal (s n)
   (if (|| (<= n 0) (> n 5)) (return -1))
@@ -395,8 +520,10 @@
   (return port)
 )
 
-; Parses one "host:port" member (n chars at s) into peer slot. Returns 1 if valid.
-(fn raft_parse_peer (slot s n)
+; Parses an "IPv4:port" or "[IPv6]:port" member address (n chars at s): its address
+; as 16 bytes at a16 (IPv4 as ::ffff:a.b.c.d), and at out [ipv4 i64][v6 i64][port i64]
+; (an IPv4-mapped IPv6 address is the IPv4 member). Returns 1 if valid.
+(fn raft_parse_addr (s n a16 out)
   (if (|| (<= n 0) (> n 63)) (return 0))
   (let colon -1)
   (let i 0)
@@ -405,63 +532,140 @@
     (set i (+ i 1))
   )
   (if (<= colon 0) (return 0))
-  (let ip (parse_ipv4 s colon))
   (let port (parse_port (+ s colon 1) (- n colon 1)))
-  (if (|| (< ip 0) (< port 0)) (return 0))
-  (store64 (+ SRV_RAFT_PEER_IP (* slot 8)) ip)
-  (store64 (+ SRV_RAFT_PEER_PORT (* slot 8)) port)
+  (if (< port 0) (return 0))
+  (let ip 0)
+  (let v6 0)
+  (if (== (load8 s) 91)
+    (do
+      (if (|| (< colon 3) (!= (load8 (+ s colon -1)) 93)) (return 0))
+      (if (== (parse_ipv6 (+ s 1) (- colon 2) a16) 0) (return 0))
+      (if (ipv6_is_v4_mapped a16)
+        (set ip (load32 (+ a16 12)))
+        (set v6 1)
+      )
+    )
+    (do
+      (set ip (parse_ipv4 s colon))
+      (if (< ip 0) (return 0))
+      (ipv4_mapped a16 ip)
+    )
+  )
+  (store64 out ip)
+  (store64 (+ out 8) v6)
+  (store64 (+ out 16) port)
+  (return 1)
+)
+
+; Parses one member address (n chars at s) into peer slot. Returns 1 if valid.
+(fn raft_parse_peer (slot s n)
+  (let parsed (array 24 u8))
+  (if (== (raft_parse_addr s n (+ SRV_RAFT_PEER_IP6 (* slot 16)) parsed) 0) (return 0))
+  (store64 (+ SRV_RAFT_PEER_IP (* slot 8)) (load64 parsed))
+  (store64 (+ SRV_RAFT_PEER_V6 (* slot 8)) (load64 (+ parsed 8)))
+  (store64 (+ SRV_RAFT_PEER_PORT (* slot 8)) (load64 (+ parsed 16)))
   (let dst (+ SRV_RAFT_PEER_ADDR (* slot 64)))
   (memcpy dst s n)
   (store8 (+ dst n) 0)
   (return 1)
 )
 
-; Parses the comma-separated member list. Returns the member count or -1.
+; Parses the comma-separated member list: entry i is member i's address, or "-" for
+; an id that is not a member (one removed earlier). Returns the number of entries
+; (members and placeholders) or -1; the members' bit set goes to SRV_RAFT_CMDLINE_MEMBERS.
 (fn raft_parse_peers (list)
   (let n (strlen list))
   (let count 0)
+  (let members 0)
   (let start 0)
   (let i 0)
   (while (<= i n)
     (if (|| (== i n) (== (load8 (+ list i)) 44))
       (do
         (if (>= count MAX_RAFT_PEERS) (return -1))
-        (if (== (raft_parse_peer count (+ list start) (- i start)) 0) (return -1))
+        (if (&& (== (- i start) 1) (== (load8 (+ list start)) 45))
+          (raft_clear_slot count)
+          (do
+            (if (== (raft_parse_peer count (+ list start) (- i start)) 0) (return -1))
+            (set members (| members (<< 1 count)))
+          )
+        )
         (set count (+ count 1))
         (set start (+ i 1))
       )
     )
     (set i (+ i 1))
   )
+  (store64 SRV_RAFT_CMDLINE_MEMBERS members)
   (return count)
+)
+
+(fn raft_clear_slot (slot)
+  (store64 (+ SRV_RAFT_PEER_IP (* slot 8)) 0)
+  (store64 (+ SRV_RAFT_PEER_V6 (* slot 8)) 0)
+  (store64 (+ SRV_RAFT_PEER_PORT (* slot 8)) 0)
+  (memset (+ SRV_RAFT_PEER_IP6 (* slot 16)) 0 16)
+  (store8 (+ SRV_RAFT_PEER_ADDR (* slot 64)) 0)
+  (return 0)
 )
 
 (extern getifaddrs (ifap) -> i32)
 (extern freeifaddrs (ifa))
 
-; 1 if ip (as parse_ipv4 returns it, network byte order) is assigned to one of this
-; machine's interfaces. struct ifaddrs: ifa_next at 0, ifa_addr at 24; a sockaddr_in
-; has its family (u16) at 0 and its address at 4.
-(fn raft_ip_is_own_interface (ip)
+; 1 if the address (16 bytes at a16, IPv4 as ::ffff:a.b.c.d) is assigned to one of
+; this machine's interfaces. struct ifaddrs: ifa_next at 0, ifa_addr at 24; a
+; sockaddr_in has its family (u16) at 0 and its address at 4, a sockaddr_in6 its
+; address at 8.
+(fn raft_ip_is_own_interface (a16)
   (let head (array 8 u8))
   (if (!= (getifaddrs head) 0) (return 0))
+  (let mapped (ipv6_is_v4_mapped a16))
   (let found 0)
   (let ifa (load64 head))
   (while (&& (!= ifa 0) (== found 0))
     (let sa (load64 (+ ifa 24)))
-    (if (&& (!= sa 0) (== (load16 sa) AF_INET) (== (load32 (+ sa 4)) ip)) (set found 1))
+    (if (!= sa 0)
+      (do
+        (if (&& mapped (== (load16 sa) AF_INET) (== (load32 (+ sa 4)) (load32 (+ a16 12)))) (set found 1))
+        (if (&& (! mapped) (== (load16 sa) AF_INET6) (== (bytes_equal (+ sa 8) a16 16) 1)) (set found 1))
+      )
+    )
     (set ifa (load64 ifa))
   )
   (freeifaddrs (load64 head))
   (return found)
 )
 
-; The host an address reaches, for telling members apart: every 127.x.x.x address,
-; 0.0.0.0 and the addresses of this machine's interfaces reach this machine, so they
-; count as the same host.
-(fn raft_host_key (ip)
-  (if (|| (== ip 0) (== (& ip 0xFF) 127) (raft_ip_is_own_interface ip)) (return IPV4_LOOPBACK))
-  (return ip)
+; The host member i's address reaches, as 16 bytes at out, for telling members
+; apart: every 127.x.x.x address, 0.0.0.0, ::1, :: and the addresses of this
+; machine's interfaces reach this machine, so they all count as ::1.
+(fn raft_host_key (i out)
+  (memcpy out (+ SRV_RAFT_PEER_IP6 (* i 16)) 16)
+  (return (raft_host_key_of out))
+)
+
+; raft_host_key for the 16 address bytes at a16, which it rewrites in place.
+(fn raft_host_key_of (a16)
+  (let out a16)
+  (let local 0)
+  (if (ipv6_is_v4_mapped a16)
+    (do
+      (let ip (load32 (+ a16 12)))
+      (if (|| (== ip 0) (== (& ip 0xFF) 127)) (set local 1))
+    )
+    (if (&& (== (load64 a16) 0) (== (load32 (+ a16 8)) 0) (== (load16 (+ a16 12)) 0) (== (load8 (+ a16 14)) 0)
+            (<= (load8 (+ a16 15)) 1))
+      (set local 1)
+    )
+  )
+  (if (|| local (raft_ip_is_own_interface a16))
+    (do
+      (memset out 0 16)
+      (store8 (+ out 15) 1)
+      (return 1)
+    )
+  )
+  (return 0)
 )
 
 ; Exits unless every member has its own address. Two slots that reach the same
@@ -469,31 +673,49 @@
 ; dialling a slot that is really itself counts its own vote twice. We listen on
 ; own_port on every interface, so another slot naming this machine with that port
 ; is this node too: usually a wrong --raft-id.
-(fn raft_check_member_addresses (count id own_port)
+; The first clash among the members (bit set) in the peer slots: -1 if none, i * 8 + i
+; if member i names this machine with own_port although it isn't id, else i * 8 + j
+; for members i < j at the same address.
+(fn raft_find_address_clash (members id own_port)
+  (let host (array 16 u8))
+  (let other (array 16 u8))
   (let i 0)
-  (while (< i count)
-    (let host (raft_host_key (load64 (+ SRV_RAFT_PEER_IP (* i 8)))))
-    (let port (load64 (+ SRV_RAFT_PEER_PORT (* i 8))))
-    (if (&& (!= i id) (== host IPV4_LOOPBACK) (== port own_port))
+  (while (< i MAX_RAFT_PEERS)
+    (if (!= (& members (<< 1 i)) 0)
       (do
-        (printf "[strata-lats] --raft-peers member %lld (%s) is this node's own --port, but --raft-id is %lld: is --raft-id right?\n" i (+ SRV_RAFT_PEER_ADDR (* i 64)) id 0)
-        (exit 2)
-      )
-    )
-    (let j (+ i 1))
-    (while (< j count)
-      (if (&& (== host (raft_host_key (load64 (+ SRV_RAFT_PEER_IP (* j 8)))))
-              (== port (load64 (+ SRV_RAFT_PEER_PORT (* j 8)))))
-        (do
-          (printf "[strata-lats] --raft-peers members %lld (%s) and %lld (%s) are the same address\n" i (+ SRV_RAFT_PEER_ADDR (* i 64)) j (+ SRV_RAFT_PEER_ADDR (* j 64)))
-          (exit 2)
+        (let local (raft_host_key i host))
+        (let port (load64 (+ SRV_RAFT_PEER_PORT (* i 8))))
+        (if (&& (!= i id) local (== port own_port)) (return (+ (* i 8) i)))
+        (let j (+ i 1))
+        (while (< j MAX_RAFT_PEERS)
+          (if (!= (& members (<< 1 j)) 0)
+            (do
+              (raft_host_key j other)
+              (if (&& (== (bytes_equal host other 16) 1) (== port (load64 (+ SRV_RAFT_PEER_PORT (* j 8)))))
+                (return (+ (* i 8) j))
+              )
+            )
+          )
+          (set j (+ j 1))
         )
       )
-      (set j (+ j 1))
     )
     (set i (+ i 1))
   )
-  (return 1)
+  (return -1)
+)
+
+(fn raft_check_member_addresses (members id own_port)
+  (let clash (raft_find_address_clash members id own_port))
+  (if (< clash 0) (return 1))
+  (let i (udiv clash 8))
+  (let j (& clash 7))
+  (if (== i j)
+    (printf "[strata-lats] --raft-peers member %lld (%s) is this node's own --port, but --raft-id is %lld: is --raft-id right?\n" i (+ SRV_RAFT_PEER_ADDR (* i 64)) id 0)
+    (printf "[strata-lats] --raft-peers members %lld (%s) and %lld (%s) are the same address\n" i (+ SRV_RAFT_PEER_ADDR (* i 64)) j (+ SRV_RAFT_PEER_ADDR (* j 64)))
+  )
+  (exit 2)
+  (return 0)
 )
 
 ; Up to 9 decimal digits (positive integer), or -1.
@@ -546,13 +768,14 @@
   )
   (let count (raft_parse_peers peers_arg))
   (let id (parse_decimal id_arg (strlen id_arg)))
-  (if (|| (< count 1) (< id 0) (>= id count))
+  (if (|| (< count 1) (< id 0) (>= id count) (== (& (load64 SRV_RAFT_CMDLINE_MEMBERS) (<< 1 id)) 0))
     (do
-      (printf "[strata-lats] invalid --raft-peers (1..5 comma-separated IPv4:port members) or --raft-id (0-based index into them)\n" 0 0 0 0)
+      (printf "[strata-lats] invalid --raft-peers (1..5 comma-separated IPv4:port or [IPv6]:port members, - for an id that is not one) or --raft-id (0-based index of a member)\n" 0 0 0 0)
       (exit 2)
     )
   )
-  (raft_check_member_addresses count id own_port)
+  (raft_check_member_addresses (load64 SRV_RAFT_CMDLINE_MEMBERS) id own_port)
+  (store64 SRV_RAFT_OWN_PORT own_port)
   (store64 SRV_RAFT_ID_ARG id)
   (store64 SRV_RAFT_PEER_COUNT count)
   (return 1)
@@ -686,7 +909,7 @@
   )
   (let term (load64 rec))
   (let vote (load64 (+ rec 8)))
-  (if (|| (< term 0) (< vote -1) (>= vote (arrow SRV_RAFT cluster_size)))
+  (if (|| (< term 0) (< vote -1) (>= vote MAX_RAFT_PEERS))
     (fatal_exit "invalid .raft term/vote record")
   )
   (set (arrow SRV_RAFT current_term) term)
@@ -757,6 +980,7 @@
   (free rec)
   (store64 (+ (load64 SRV_RLOG_OFFS) (* (- idx (arrow SRV_RAFT snap_index) 1) 8)) off)
   (store64 SRV_RLOG_END (+ off total))
+  (raft_note_config_entry idx data dlen)
   (return idx)
 )
 
@@ -786,6 +1010,8 @@
   (if (!= (ftruncate fd off) 0) (fatal_exit "Raft log truncate failed"))
   (if (&& (!= (load64 SRV_SYNC_IO) 0) (!= (fdatasync fd) 0)) (fatal_exit "Raft log fdatasync after truncate failed"))
   (store64 SRV_RLOG_END off)
+  ; A configuration taken from a dropped entry is dropped with it (Raft thesis 4.1)
+  (if (>= (load64 SRV_CONF_CUR) idx) (conf_install SRV_CONF_PREV))
   (if (> (load64 SRV_RLOG_SYNCED) (- idx 1)) (store64 SRV_RLOG_SYNCED (- idx 1)))
   (atomic_add64 SRV_RLOG_GEN 1)
   (return 1)
@@ -1353,6 +1579,337 @@
   (return 0)
 )
 
+
+; --- Membership ----------------------------------------------------------------
+; Members are added or removed one at a time (Raft thesis 4.1): a configuration
+; entry in the log (frame op OP_RAFT_CONFIG) holds the whole new set, and each node
+; uses the newest one in its log from the moment it is appended, committed or not. A
+; dropped entry (a follower's conflicting suffix) takes its configuration with it,
+; back to the previous one; at most one change is uncommitted at a time, so that one
+; is committed. Applying the entry records it in <data>.raftconf, which snapshots
+; carry, so the configuration survives log compaction. Before any configuration entry
+; the members are --raft-peers.
+
+; A configuration record: [index of its log entry, 0 for --raft-peers][members bit
+; set][MAX_RAFT_PEERS x 64-byte address, NUL-terminated]
+
+(fn conf_addr (conf i)
+  (return (+ conf 16 (* i 64)))
+)
+
+; The configuration in use, as a record of entry index.
+(fn conf_capture (conf index)
+  (memset conf 0 CONF_BYTES)
+  (store64 conf index)
+  (store64 (+ conf 8) (arrow SRV_RAFT members))
+  (let i 0)
+  (while (< i MAX_RAFT_PEERS)
+    (if (raft_is_member SRV_RAFT i) (memcpy (conf_addr conf i) (+ SRV_RAFT_PEER_ADDR (* i 64)) 64))
+    (set i (+ i 1))
+  )
+  (return 0)
+)
+
+; Puts a configuration record in use (its addresses were checked when it was read).
+; Peer threads notice the change and reconnect. Caller holds RAFT_MTX (or runs before
+; any Raft thread).
+(fn conf_install (conf)
+  (let rec (array 336 u8))
+  (memcpy rec conf CONF_BYTES)
+  (let members (load64 (+ rec 8)))
+  (let i 0)
+  (while (< i MAX_RAFT_PEERS)
+    (if (!= (& members (<< 1 i)) 0)
+      (if (== (raft_parse_peer i (conf_addr rec i) (strlen (conf_addr rec i))) 0)
+        (fatal_exit "invalid member address in a Raft configuration")
+      )
+      (raft_clear_slot i)
+    )
+    (set i (+ i 1))
+  )
+  (raft_set_members SRV_RAFT members)
+  (memcpy SRV_CONF_CUR rec CONF_BYTES)
+  (atomic_add64 SRV_RAFT_CONF_GEN 1)
+  (return 0)
+)
+
+; The frame payload of a configuration entry: [members u8] then per id [len u8][address].
+(fn conf_encode (conf out)
+  (store8 out (load64 (+ conf 8)))
+  (let n 1)
+  (let i 0)
+  (while (< i MAX_RAFT_PEERS)
+    (let len 0)
+    (if (!= (& (load64 (+ conf 8)) (<< 1 i)) 0) (set len (strlen (conf_addr conf i))))
+    (store8 (+ out n) len)
+    (memcpy (+ out n 1) (conf_addr conf i) len)
+    (set n (+ n 1 len))
+    (set i (+ i 1))
+  )
+  (return n)
+)
+
+; Reads a configuration payload into a record of entry index. Returns 1 if it is
+; well-formed: some members, each with a valid address, no address for the others.
+(fn conf_decode (payload plen conf index)
+  (memset conf 0 CONF_BYTES)
+  (store64 conf index)
+  (if (< plen 1) (return 0))
+  (let members (load8 payload))
+  (if (|| (== members 0) (>= members (<< 1 MAX_RAFT_PEERS))) (return 0))
+  (store64 (+ conf 8) members)
+  (let a16 (array 16 u8))
+  (let parsed (array 24 u8))
+  (let n 1)
+  (let i 0)
+  (while (< i MAX_RAFT_PEERS)
+    (if (>= n plen) (return 0))
+    (let len (load8 (+ payload n)))
+    (if (> (+ n 1 len) plen) (return 0))
+    (if (!= (& members (<< 1 i)) 0)
+      (do
+        (if (== (raft_parse_addr (+ payload n 1) len a16 parsed) 0) (return 0))
+        (memcpy (conf_addr conf i) (+ payload n 1) len)
+      )
+      (if (!= len 0) (return 0))
+    )
+    (set n (+ n 1 len))
+    (set i (+ i 1))
+  )
+  (return (== n plen))
+)
+
+; Entry data (log entry layout) holding a configuration change, else 0: its payload.
+(fn conf_entry_payload (data dlen)
+  (if (< dlen (+ RAFT_ENTRY_HDR WIRE_HDR_SIZE)) (return 0))
+  (let frame (+ data RAFT_ENTRY_HDR))
+  (if (!= (load8 (+ frame 3)) OP_RAFT_CONFIG) (return 0))
+  (return (+ frame WIRE_HDR_SIZE))
+)
+
+; Entry idx with this data was appended to the log: a configuration in it is in use
+; from now on. Caller holds RAFT_MTX.
+(fn raft_note_config_entry (idx data dlen)
+  (let payload (conf_entry_payload data dlen))
+  (if (== payload 0) (return 0))
+  (if (<= idx (load64 SRV_CONF_CUR)) (return 0))
+  (let conf (array 336 u8))
+  ; A malformed one is skipped (and refused when applied) on every node alike
+  (if (== (conf_decode payload (- dlen RAFT_ENTRY_HDR WIRE_HDR_SIZE) conf idx) 0) (return 0))
+  (memcpy SRV_CONF_PREV SRV_CONF_CUR CONF_BYTES)
+  (conf_install conf)
+  (printf "[strata-lats] raft: entry %lld: configuration with %lld members\n" idx (raft_member_count SRV_RAFT) 0 0)
+  (fflush 0)
+  (return 1)
+)
+
+; <data>.raftconf: [magic][configuration record][crc32], replaced atomically.
+(fn raft_conf_persist (conf)
+  (let rec (array 352 u8))
+  (store64 rec RAFTCONF_MAGIC)
+  (memcpy (+ rec 8) conf CONF_BYTES)
+  (store64 (+ rec 8 CONF_BYTES) (crc32_ieee rec (+ 8 CONF_BYTES)))
+  (let path (array 512 u8))
+  (let tmp (array 520 u8))
+  (raft_file_path path "raftconf")
+  (snprintf tmp 520 "%s.new" path 0 0)
+  (if (|| (== (write_file_synced tmp rec 352) 0) (!= (rename tmp path) 0)) (fatal_exit "cannot write .raftconf"))
+  (raft_fsync_dir_or_die)
+  (return 0)
+)
+
+; Loads <data>.raftconf into conf. Returns 1, or 0 if there is none (or it is empty, as
+; a snapshot of a cluster that never changed its members has it).
+(fn raft_conf_read (conf)
+  (let path (array 512 u8))
+  (raft_file_path path "raftconf")
+  (let fd (raft_open_existing path))
+  (if (== fd SNAP_FILE_MISSING) (return 0))
+  (if (< fd 0) (fatal_exit "cannot open .raftconf"))
+  (let rec (array 352 u8))
+  (let got (pread fd rec 352 0))
+  (close fd)
+  (if (== got 0) (return 0))
+  (if (|| (!= got 352) (!= (load64 rec) RAFTCONF_MAGIC) (!= (load64 (+ rec 8 CONF_BYTES)) (crc32_ieee rec (+ 8 CONF_BYTES))))
+    (fatal_exit "corrupt .raftconf")
+  )
+  (memcpy conf (+ rec 8) CONF_BYTES)
+  (return 1)
+)
+
+; Startup, once the log is loaded: the configuration is the newest of .raftconf (or
+; --raft-peers) and the configuration entries in the log.
+(fn raft_conf_rebuild ()
+  (let conf (array 336 u8))
+  (if (== (raft_conf_read conf) 1) (conf_install conf) (conf_capture SRV_CONF_CUR 0))
+  (memcpy SRV_CONF_PREV SRV_CONF_CUR CONF_BYTES)
+  (let buf (calloc 1 RAFT_MAX_ENTRY))
+  (if (== buf 0) (fatal_exit "out of memory reading the Raft log"))
+  (pthread_mutex_lock RAFT_MTX)
+  (let idx (+ (arrow SRV_RAFT snap_index) 1))
+  (while (<= idx (arrow SRV_RAFT last_index))
+    (let dlen (rlog_read_entry idx buf RAFT_MAX_ENTRY))
+    (raft_note_config_entry idx buf dlen)
+    (set idx (+ idx 1))
+  )
+  (pthread_mutex_unlock RAFT_MTX)
+  (free buf)
+  (return 0)
+)
+
+; Applying configuration entry index: records it, and a leader it removed steps down.
+; Returns the reply (OP_RAFT_MEMBERS_DATA) for the client that asked for the change.
+(fn raft_apply_config (index payload plen rep req_id)
+  (let conf (array 336 u8))
+  (if (== (conf_decode payload plen conf index) 0)
+    (do
+      (printf "[strata-lats] raft: skipping malformed configuration entry %lld\n" index 0 0 0)
+      (fflush 0)
+      (return (wire_build_err rep req_id 400))
+    )
+  )
+  (let saved (array 336 u8))
+  (if (|| (== (raft_conf_read saved) 0) (< (load64 saved) index)) (raft_conf_persist conf))
+  (pthread_mutex_lock RAFT_MTX)
+  (if (&& (== (arrow SRV_RAFT role) RAFT_LEADER) (! (raft_is_member SRV_RAFT (arrow SRV_RAFT id))))
+    (do
+      (printf "[strata-lats] raft: node %lld is no longer a member; stepping down\n" (arrow SRV_RAFT id) 0 0 0)
+      (fflush 0)
+      (raft_abdicate SRV_RAFT)
+    )
+  )
+  (pthread_mutex_unlock RAFT_MTX)
+  (return (conf_reply conf rep req_id))
+)
+
+; OP_RAFT_MEMBERS_DATA reply: [config entry index i64][members u8] then per id
+; [len u8][address].
+(fn conf_reply (conf rep req_id)
+  (let pay (+ rep WIRE_HDR_SIZE))
+  (wire_put_i64 pay 0 (load64 conf))
+  (let n (+ 8 (conf_encode conf (+ pay 8))))
+  (wire_write_header rep OP_RAFT_MEMBERS_DATA req_id n)
+  (return (+ WIRE_HDR_SIZE n))
+)
+
+; The host and port of an address (n chars at s) as a 24-byte key at out, comparable
+; with raft_member_key's.
+(fn raft_addr_key (s n out)
+  (let parsed (array 24 u8))
+  (if (== (raft_parse_addr s n out parsed) 0) (return 0))
+  (store64 (+ out 16) (load64 (+ parsed 16)))
+  (raft_host_key_of out)
+  (return 1)
+)
+
+; OP_RAFT_MEMBERS: [kind u8] then for kind 1 (add) the new member's address, for
+; kind 2 (remove) [id u8]; kind 0 lists the members. A change is made by the leader,
+; one at a time: it is refused (409) while the previous one is uncommitted, and until
+; an entry of the leader's term has committed (Raft thesis 4.1, the single-server
+; change fix). The reply, once the change is applied, lists the new members.
+(fn raft_handle_members (req_id payload plen rep)
+  (if (< plen 1) (return (wire_build_err rep req_id 400)))
+  (let kind (load8 payload))
+  (pthread_mutex_lock RAFT_MTX)
+  (if (== kind 0)
+    (do
+      (let rlen (conf_reply SRV_CONF_CUR rep req_id))
+      (pthread_mutex_unlock RAFT_MTX)
+      (return rlen)
+    )
+  )
+  (if (|| (> kind 2) (&& (== kind 2) (!= plen 2)) (&& (== kind 1) (< plen 2)))
+    (do
+      (pthread_mutex_unlock RAFT_MTX)
+      (return (wire_build_err rep req_id 400))
+    )
+  )
+  (if (|| (!= (arrow SRV_RAFT role) RAFT_LEADER) (!= (load64 SRV_RAFT_INSTALLING) 0))
+    (do
+      (let nl (raft_build_not_leader rep req_id))
+      (pthread_mutex_unlock RAFT_MTX)
+      (return nl)
+    )
+  )
+  (let code 0)
+  (if (> (load64 SRV_CONF_CUR) (arrow SRV_RAFT commit_index)) (set code 409))
+  (if (&& (== code 0) (!= (raft_entry_term SRV_RAFT (arrow SRV_RAFT commit_index)) (arrow SRV_RAFT current_term)))
+    (set code 503)
+  )
+  (let conf (array 336 u8))
+  (memcpy conf SRV_CONF_CUR CONF_BYTES)
+  (let members (load64 (+ conf 8)))
+  (if (&& (== code 0) (== kind 2))
+    (do
+      (let id (load8 (+ payload 1)))
+      (if (|| (>= id MAX_RAFT_PEERS) (== (& members (<< 1 id)) 0)) (set code 404))
+      (if (&& (== code 0) (== (raft_popcount members) 1)) (set code 409))
+      (if (== code 0)
+        (do
+          (set members (& members (~ (<< 1 id))))
+          (memset (conf_addr conf id) 0 64)
+        )
+      )
+    )
+  )
+  (if (&& (== code 0) (== kind 1))
+    (do
+      (let alen (- plen 1))
+      (let key (array 24 u8))
+      (if (|| (> alen 63) (== (raft_addr_key (+ payload 1) alen key) 0)) (set code 400))
+      ; The lowest free id
+      (let id 0)
+      (while (&& (< id MAX_RAFT_PEERS) (!= (& members (<< 1 id)) 0)) (set id (+ id 1)))
+      (if (&& (== code 0) (>= id MAX_RAFT_PEERS)) (set code 409))
+      ; Not an address a member already has
+      (let other (array 24 u8))
+      (let i 0)
+      (while (&& (== code 0) (< i MAX_RAFT_PEERS))
+        (if (!= (& members (<< 1 i)) 0)
+          (do
+            (raft_addr_key (conf_addr conf i) (strlen (conf_addr conf i)) other)
+            (if (== (bytes_equal key other 24) 1) (set code 409))
+          )
+        )
+        (set i (+ i 1))
+      )
+      (if (== code 0)
+        (do
+          (set members (| members (<< 1 id)))
+          (memcpy (conf_addr conf id) (+ payload 1) alen)
+          (store8 (+ (conf_addr conf id) alen) 0)
+        )
+      )
+    )
+  )
+  (if (!= code 0)
+    (do
+      (pthread_mutex_unlock RAFT_MTX)
+      (return (wire_build_err rep req_id code))
+    )
+  )
+  (store64 (+ conf 8) members)
+  ; The entry: [db 0][stamp][frame OP_RAFT_CONFIG]
+  (let entry (array 512 u8))
+  (memset entry 0 512)
+  (let cplen (conf_encode conf (+ entry RAFT_ENTRY_HDR WIRE_HDR_SIZE)))
+  (wire_write_header (+ entry RAFT_ENTRY_HDR) OP_RAFT_CONFIG req_id cplen)
+  (store64 (+ entry 8) (raft_next_stamp))
+  (let term (arrow SRV_RAFT current_term))
+  (let slot (raft_pending_alloc (+ (arrow SRV_RAFT last_index) 1) term rep))
+  (if (< slot 0)
+    (do
+      (pthread_mutex_unlock RAFT_MTX)
+      (return (wire_build_err rep req_id 503))
+    )
+  )
+  (let index (rlog_append_leader entry (+ RAFT_ENTRY_HDR WIRE_HDR_SIZE cplen)))
+  (pthread_mutex_unlock RAFT_MTX)
+  (rlog_sync_to index)
+  (atomic_add64 SRV_RAFT_HB_KICK 1)
+  (return (raft_wait_for_apply slot index term rep req_id))
+)
+
 ; --- Snapshots ---------------------------------------------------------------
 ; A snapshot is the set of state files below at one applied index. The shard WAL
 ; files are included (written from the flushed in-memory WAL), so loading a snapshot
@@ -1367,7 +1924,8 @@
   (if (== k 2) (return (snprintf buf 64 "ttls" 0 0 0)))
   (if (== k 3) (return (snprintf buf 64 "catalog" 0 0 0)))
   (if (== k 4) (return (snprintf buf 64 "dbs" 0 0 0)))
-  (return (snprintf buf 64 "seqs" 0 0 0))
+  (if (== k 5) (return (snprintf buf 64 "seqs" 0 0 0)))
+  (return (snprintf buf 64 "raftconf" 0 0 0))
 )
 
 ; kind: SNAP_LIVE (<data>.X), SNAP_OWN (<data>.snap.X), SNAP_STAGED (<data>.snapin.X)
@@ -1478,7 +2036,7 @@
 
 ; Writes info ([index][term][manifest]) to a temp file and renames it into place.
 (fn snap_meta_write (path info)
-  (let rec (array 640 u8))
+  (let rec (array SNAP_META_BYTES u8))
   (store64 rec SNAP_META_MAGIC)
   (memcpy (+ rec 8) info SNAP_INFO_BYTES)
   (store64 (+ rec 8 SNAP_INFO_BYTES) (crc32_ieee rec (+ 8 SNAP_INFO_BYTES)))
@@ -1495,7 +2053,7 @@
   (let fd (raft_open_existing path))
   (if (== fd SNAP_FILE_MISSING) (return 0))
   (if (< fd 0) (fatal_exit "cannot open a Raft snapshot meta file"))
-  (let rec (array 640 u8))
+  (let rec (array SNAP_META_BYTES u8))
   (let r (pread fd rec SNAP_META_BYTES 0))
   (close fd)
   (if (< r 0) (fatal_exit "cannot read a Raft snapshot meta file"))
@@ -1534,7 +2092,7 @@
   (if (!= (arrow SRV_RAFT role) RAFT_LEADER) (return 0))
   (let now (mono_us))
   (let p 0)
-  (while (< p (arrow SRV_RAFT cluster_size))
+  (while (< p MAX_RAFT_PEERS)
     (let pin (load64 (+ SRV_SNAP_PIN_US (* p 8))))
     (if (&& (!= pin 0) (< (- now pin) RAFT_SNAP_PIN_TIMEOUT_US)) (return 1))
     (set p (+ p 1))
@@ -1552,9 +2110,9 @@
     (do
       (let live_since (- (mono_us) RAFT_FOLLOWER_LIVE_US))
       (let p 0)
-      (while (< p (arrow SRV_RAFT cluster_size))
+      (while (< p MAX_RAFT_PEERS)
         (let match (load64 (+ (arrow SRV_RAFT match_index) (* p 8))))
-        (if (&& (!= p (arrow SRV_RAFT id)) (> (load64 (+ SRV_RAFT_ACK_SENT_US (* p 8))) live_since)
+        (if (&& (!= p (arrow SRV_RAFT id)) (raft_is_member SRV_RAFT p) (> (load64 (+ SRV_RAFT_ACK_SENT_US (* p 8))) live_since)
                 (< match base) (<= (- index match) (load64 SRV_RAFT_SNAP_EVERY)))
           (set base match)
         )
@@ -1566,8 +2124,75 @@
   (return base)
 )
 
+; Which version of its source snapshot file f would copy, for writing only what
+; changed since the previous snapshot. Between two equal versions:
+;   - a shard .idx checkpoint is the same file (it only changes when rewritten);
+;   - a shard WAL (written from memory) and the blob and TTL logs have only grown
+;     (a rotation, compaction or cut changes the version).
+; -1: always copied in full (the small files).
+(fn snap_source_version (f)
+  (if (< f NUM_SHARDS)
+    (do
+      (let ish (struct ShardSlot) (idx (arrow SHARDS_T slots) f))
+      (return (arrow ish ckpt_gen))
+    )
+  )
+  (if (< f (* 2 NUM_SHARDS))
+    (do
+      (let wsh (struct ShardSlot) (idx (arrow SHARDS_T slots) (- f NUM_SHARDS)))
+      (return (arrow wsh wal_base_rec))
+    )
+  )
+  (let k (- f (* 2 NUM_SHARDS)))
+  (if (|| (== k 1) (== k 2)) (return (load64 SRV_META_REWRITES)))
+  (return -1)
+)
+
+; Appends n bytes at data to path, which holds `from` bytes, syncs it and stores the
+; grown file's [length][crc32] at sum, continuing the crc it had (prev_crc).
+(fn append_file_synced (path data n from prev_crc sum)
+  (let fd (open path 2 0))
+  (if (< fd 0) (return 0))
+  (let ok (|| (== n 0) (!= (pwrite_all fd data n from) 0)))
+  (if (&& ok (!= (ftruncate fd (+ from n)) 0)) (set ok 0))
+  (if (&& ok (!= (load64 SRV_SYNC_IO) 0) (!= (fdatasync fd) 0)) (set ok 0))
+  (close fd)
+  (store64 sum (+ from n))
+  (store64 (+ sum 8) (crc32_extend prev_crc data n))
+  (return ok)
+)
+
+; Copies the bytes src gained past `from` onto the end of dst (which holds `from`
+; bytes), as append_file_synced does.
+(fn append_file_tail_synced (src dst from prev_crc sum)
+  (let sfd (raft_open_existing src))
+  (if (< sfd 0) (return 0))
+  (let size (lseek sfd 0 2))
+  (if (< size from)
+    (do
+      (close sfd)
+      (return 0)
+    )
+  )
+  (let n (- size from))
+  (let buf (calloc 1 (+ n 1)))
+  (if (== buf 0)
+    (do
+      (close sfd)
+      (return 0)
+    )
+  )
+  (let ok (== (raft_pread_full sfd buf n from) n))
+  (close sfd)
+  (if ok (set ok (append_file_synced dst buf n from prev_crc sum)))
+  (free buf)
+  (return ok)
+)
+
 ; Writes the set of <data>.snap.* files for the current state and fills in their
-; manifest. Caller holds the state locks and SNAP_MTX. Returns 0 on failure.
+; manifest. Caller holds the state locks and SNAP_MTX. Returns 0 on failure. Files
+; whose source is unchanged since the previous snapshot this process wrote are
+; kept, and grown ones only get their new bytes appended (snap_source_version).
 (fn raft_write_snapshot_files (manifest)
   (let path (array 512 u8))
   (let src (array 512 u8))
@@ -1575,18 +2200,38 @@
   (let f 0)
   (while (&& (!= ok 0) (< f SNAP_FILE_COUNT))
     (snap_file_path path SNAP_OWN f)
+    (snap_file_path src SNAP_LIVE f)
     (let sum (snap_manifest_entry manifest f))
-    (if (&& (>= f NUM_SHARDS) (< f (* 2 NUM_SHARDS)))
-      (do
-        (let wsh (struct ShardSlot) (idx (arrow SHARDS_T slots) (- f NUM_SHARDS)))
-        (let wal (arrow (arrow wsh idx) wal_buf))
-        (let wal_len (arrow (arrow wsh idx) wal_len))
-        (store64 sum wal_len)
-        (store64 (+ sum 8) (crc32_ieee wal wal_len))
-        (set ok (write_file_synced path wal wal_len))
+    (let prev (snap_manifest_entry SRV_SNAP_MANIFEST f))
+    (let ver (snap_source_version f))
+    (let same (&& (!= (load64 SRV_SNAP_OWN_VALID) 0) (!= ver -1) (== ver (load64 (+ SRV_SNAP_SRC_VER (* f 8))))))
+    (if (< f NUM_SHARDS)
+      (if same
+        (memcpy sum prev SNAP_SUM_BYTES)
+        (set ok (copy_file_synced src path sum))
       )
-      (set ok (copy_file_synced (snap_file_path src SNAP_LIVE f) path sum))
+      (if (< f (* 2 NUM_SHARDS))
+        (do
+          (let wsh (struct ShardSlot) (idx (arrow SHARDS_T slots) (- f NUM_SHARDS)))
+          (let wal (arrow (arrow wsh idx) wal_buf))
+          (let wal_len (arrow (arrow wsh idx) wal_len))
+          (if (&& same (>= wal_len (load64 prev)))
+            (set ok (append_file_synced path (+ wal (load64 prev)) (- wal_len (load64 prev)) (load64 prev) (load64 (+ prev 8)) sum))
+            (do
+              (store64 sum wal_len)
+              (store64 (+ sum 8) (crc32_ieee wal wal_len))
+              (set ok (write_file_synced path wal wal_len))
+            )
+          )
+        )
+        ; (A log that was empty may not exist at all: copied in full, as an empty file)
+        (if (&& same (> (load64 prev) 0))
+          (set ok (append_file_tail_synced src path (load64 prev) (load64 (+ prev 8)) sum))
+          (set ok (copy_file_synced src path sum))
+        )
+      )
     )
+    (store64 (+ SRV_SNAP_SRC_VER (* f 8)) ver)
     (set f (+ f 1))
   )
   (return ok)
@@ -1619,9 +2264,10 @@
   (raft_file_path meta_path "snap.meta")
   (unlink meta_path)
   (raft_fsync_dir_or_die)
-  (let info (array 624 u8))
+  (let info (array SNAP_INFO_BYTES u8))
   (store64 info index)
   (store64 (+ info 8) term)
+  ; Until the new set is complete, the files no longer match SRV_SNAP_MANIFEST
   (let ok (raft_write_snapshot_files (+ info 16)))
   (if (!= ok 0) (raft_fsync_dir_or_die))
   (if (&& (!= ok 0) (== (snap_meta_write meta_path info) 0)) (set ok 0))
@@ -1630,6 +2276,7 @@
       (store64 SRV_SNAP_INDEX index)
       (store64 SRV_SNAP_TERM term)
       (memcpy SRV_SNAP_MANIFEST (+ info 16) SNAP_MANIFEST_BYTES)
+      (store64 SRV_SNAP_OWN_VALID 1)
     )
   )
   (pthread_mutex_unlock SNAP_MTX)
@@ -1715,7 +2362,38 @@
   (store64 SRV_SNAPIN_TERM snap_term)
   (store64 SRV_SNAPIN_NEXT_FILE 0)
   (store64 SRV_SNAPIN_NEXT_OFF 0)
+  (store64 SRV_SNAPIN_HAVE 0)
   (return 0)
+)
+
+; The first file at or after f that the leader has to send.
+(fn snapin_next_needed (f)
+  (let n f)
+  (while (&& (< n SNAP_FILE_COUNT) (!= (& (load64 SRV_SNAPIN_HAVE) (<< 1 n)) 0)) (set n (+ n 1)))
+  (return n)
+)
+
+; The leader offers a snapshot whose manifest (big-endian) is data. Files our own
+; snapshot holds with the same length and CRC needn't be sent: they are copied from
+; it once the rest has arrived (snapin_finish_worker), so an unchanged file (a
+; shard's checkpoint with no rotation since, say) only crosses the network once.
+; Returns the bit set of those files. Caller holds RAFT_MTX.
+(fn snapin_offer (data dlen)
+  (if (|| (!= dlen SNAP_MANIFEST_BYTES) (== (load64 SRV_SNAP_INDEX) 0)) (return 0))
+  ; Our own snapshot may be being rewritten (for seconds): then take nothing from it
+  (if (!= (pthread_mutex_trylock SNAP_MTX) 0) (return 0))
+  (let have 0)
+  (let f 0)
+  (while (< f SNAP_FILE_COUNT)
+    (let own (snap_manifest_entry SRV_SNAP_MANIFEST f))
+    (if (&& (== (load64 own) (wire_read_i64 data (* f SNAP_SUM_BYTES)))
+            (== (load64 (+ own 8)) (wire_read_i64 data (+ (* f SNAP_SUM_BYTES) 8))))
+      (set have (| have (<< 1 f)))
+    )
+    (set f (+ f 1))
+  )
+  (pthread_mutex_unlock SNAP_MTX)
+  (return have)
 )
 
 ; All files have arrived and data is the leader's manifest: verify and sync them on
@@ -1741,7 +2419,14 @@
   (if (!= (load64 SRV_SNAPIN_PHASE) SNAPIN_RECEIVING)
     (return (&& done (snapin_matches snap_index snap_term)))
   )
-  (if (&& (! done) (== file_no 0) (== off 0)) (snapin_start snap_index snap_term))
+  (if (!= (& flags SNAP_FLAG_OFFER) 0)
+    (do
+      (snapin_start snap_index snap_term)
+      (store64 SRV_SNAPIN_HAVE (snapin_offer data dlen))
+      (store64 SRV_SNAPIN_NEXT_FILE (snapin_next_needed 0))
+      (return 1)
+    )
+  )
   (if (! (snapin_matches snap_index snap_term)) (return 0))
   (if done (return (snapin_begin_verify data dlen)))
   (if (|| (>= file_no SNAP_FILE_COUNT) (!= file_no (load64 SRV_SNAPIN_NEXT_FILE)) (!= off (load64 SRV_SNAPIN_NEXT_OFF)))
@@ -1762,7 +2447,7 @@
     (do
       (close (load64 SRV_SNAPIN_FD))
       (store64 SRV_SNAPIN_FD -1)
-      (store64 SRV_SNAPIN_NEXT_FILE (+ file_no 1))
+      (store64 SRV_SNAPIN_NEXT_FILE (snapin_next_needed (+ file_no 1)))
       (store64 SRV_SNAPIN_NEXT_OFF 0)
     )
   )
@@ -1772,12 +2457,32 @@
 ; Verifies and syncs the received files, records them in the install marker and
 ; schedules the restart that loads them.
 (fn snapin_finish_worker (arg)
-  (let info (array 624 u8))
+  (let info (array SNAP_INFO_BYTES u8))
   (let snap_index (load64 SRV_SNAPIN_INDEX))
   (store64 info snap_index)
   (store64 (+ info 8) (load64 SRV_SNAPIN_TERM))
   (memcpy (+ info 16) SRV_SNAPIN_MANIFEST SNAP_MANIFEST_BYTES)
-  (let ok (snap_files_match SNAP_STAGED (+ info 16) 1))
+  ; The files the leader didn't send come from our own snapshot. If that changed
+  ; since the offer, the check below fails and the leader starts over.
+  (let ok 1)
+  (let have (load64 SRV_SNAPIN_HAVE))
+  (if (!= have 0)
+    (do
+      (let own (array 512 u8))
+      (let staged (array 512 u8))
+      (let sum (array 16 u8))
+      (pthread_mutex_lock SNAP_MTX)
+      (let f 0)
+      (while (&& ok (< f SNAP_FILE_COUNT))
+        (if (!= (& have (<< 1 f)) 0)
+          (set ok (copy_file_synced (snap_file_path own SNAP_OWN f) (snap_file_path staged SNAP_STAGED f) sum))
+        )
+        (set f (+ f 1))
+      )
+      (pthread_mutex_unlock SNAP_MTX)
+    )
+  )
+  (if ok (set ok (snap_files_match SNAP_STAGED (+ info 16) 1)))
   (if ok (raft_fsync_dir_or_die))
   (pthread_mutex_lock RAFT_MTX)
   ; Appends may have taken us past the snapshot meanwhile: installing it now would
@@ -1814,7 +2519,7 @@
 (fn raft_install_staged_snapshot ()
   (let marker (array 512 u8))
   (raft_file_path marker "snapin.meta")
-  (let info (array 624 u8))
+  (let info (array SNAP_INFO_BYTES u8))
   (let state (snap_meta_read marker info))
   (if (== state 0) (return 0))
   (if (< state 0) (fatal_exit "corrupt .snapin.meta (or written by an older version)"))
@@ -2025,7 +2730,7 @@
   (if (< len (+ RAFT_ENTRY_HDR WIRE_HDR_SIZE)) (return 0))
   (let db_id (load64 data))
   (let frame (+ data RAFT_ENTRY_HDR))
-  (return (&& (>= db_id 0) (< db_id MAX_DBS) (raft_op_replicated (load8 (+ frame 3)))
+  (return (&& (>= db_id 0) (< db_id MAX_DBS) (|| (raft_op_replicated (load8 (+ frame 3))) (== (load8 (+ frame 3)) OP_RAFT_CONFIG))
               (== (wire_read_u32 frame 8) (- len RAFT_ENTRY_HDR WIRE_HDR_SIZE))))
 )
 
@@ -2139,6 +2844,7 @@
   (let old_vote (arrow SRV_RAFT voted_for))
   (let ok 0)
   (let installed SNAP_REPLY_PENDING)
+  (let have 0)
   ; One from our own id is refused, changing nothing (see raft_handle_append)
   (if (! (raft_rpc_from_own_id leader))
     (if (== (load64 SRV_RAFT_INSTALLING) 0)
@@ -2152,7 +2858,10 @@
               (set ok 1)
               (set installed SNAP_REPLY_COVERED)
             )
-            (set ok (snapin_accept_chunk snap_index snap_term file_no off flags (+ payload SNAP_REQ_HDR) (- plen SNAP_REQ_HDR)))
+            (do
+              (set ok (snapin_accept_chunk snap_index snap_term file_no off flags (+ payload SNAP_REQ_HDR) (- plen SNAP_REQ_HDR)))
+              (if (&& ok (!= (& flags SNAP_FLAG_OFFER) 0)) (set have (load64 SRV_SNAPIN_HAVE)))
+            )
           )
           ; Afterwards: the time spent on the message is not time without a leader
           (raft_reset_election_deadline)
@@ -2174,6 +2883,7 @@
   (wire_put_u32 rep 20 (arrow SRV_RAFT id))
   (store8 (+ rep 24) ok)
   (store8 (+ rep 25) installed)
+  (wire_put_i64 rep 26 have)
   (pthread_mutex_unlock RAFT_MTX)
   (return (+ WIRE_HDR_SIZE RAFT_SNAPSHOT_RESP_LEN))
 )
@@ -2245,7 +2955,9 @@
 )
 
 (fn peer_connect (p req resp)
-  (let fd (socket AF_INET SOCK_STREAM 0))
+  (let v6 (!= (load64 (+ SRV_RAFT_PEER_V6 (* p 8))) 0))
+  (let fd -1)
+  (if v6 (set fd (socket AF_INET6 SOCK_STREAM 0)) (set fd (socket AF_INET SOCK_STREAM 0)))
   (if (< fd 0) (return -1))
   (let tv (array 16 u8))
   (store64 tv 0)
@@ -2255,13 +2967,22 @@
   (let one (array 4 u8))
   (store32 one 1)
   (setsockopt fd IPPROTO_TCP TCP_NODELAY one 4)
-  (let addr (array 16 u8))
-  (store64 addr 0)
-  (store64 (+ addr 8) 0)
-  (store16 addr AF_INET)
+  (let addr (array 28 u8))
+  (memset addr 0 28)
   (wire_put_u16 addr 2 (load64 (+ SRV_RAFT_PEER_PORT (* p 8))))
-  (store32 (+ addr 4) (load64 (+ SRV_RAFT_PEER_IP (* p 8))))
-  (if (< (connect fd addr 16) 0)
+  (let alen 16)
+  (if v6
+    (do
+      (store16 addr AF_INET6)
+      (memcpy (+ addr 8) (+ SRV_RAFT_PEER_IP6 (* p 16)) 16)
+      (set alen 28)
+    )
+    (do
+      (store16 addr AF_INET)
+      (store32 (+ addr 4) (load64 (+ SRV_RAFT_PEER_IP (* p 8))))
+    )
+  )
+  (if (< (connect fd addr alen) 0)
     (do
       (close fd)
       (return -1)
@@ -2533,6 +3254,17 @@
   (return 0)
 )
 
+; Puts our manifest (big-endian) as the data of the next snapshot message.
+(fn snap_put_manifest ((s SnapSend))
+  (let data (+ (arrow s req) WIRE_HDR_SIZE SNAP_REQ_HDR))
+  (let off 0)
+  (while (< off SNAP_MANIFEST_BYTES)
+    (wire_put_i64 data off (load64 (+ (arrow s manifest) off)))
+    (set off (+ off 8))
+  )
+  (return 0)
+)
+
 ; Sends DONE with the manifest until the follower has verified and installed the
 ; files; the repeats double as heartbeats while it does. A follower that installed
 ; them restarts to load them, and refuses appends until then (which would walk
@@ -2541,12 +3273,7 @@
 ; Polling instead of sleeping through its restart keeps its acks counting toward
 ; check-quorum for as long as it answers.
 (fn peer_send_snapshot_done ((s SnapSend))
-  (let data (+ (arrow s req) WIRE_HDR_SIZE SNAP_REQ_HDR))
-  (let off 0)
-  (while (< off SNAP_MANIFEST_BYTES)
-    (wire_put_i64 data off (load64 (+ (arrow s manifest) off)))
-    (set off (+ off 8))
-  )
+  (snap_put_manifest s)
   (let delivered 0)
   (let result SNAP_SEND_OK)
   (while (|| (== result SNAP_SEND_OK) (== result SNAP_SEND_RESTARTING))
@@ -2595,10 +3322,20 @@
   ; None since startup (.snap.meta lost or from an older version): the apply thread
   ; writes one, as the log starts past it (raft_maybe_snapshot)
   (if (== (arrow s index) 0) (return PEER_SNAPSHOT_UNAVAILABLE))
-  (let result SNAP_SEND_OK)
+  ; Offer it: the follower answers which files it already has
+  (snap_put_manifest s)
+  (let result (peer_snapshot_rpc s SNAP_FILE_COUNT 0 SNAP_FLAG_OFFER SNAP_MANIFEST_BYTES))
+  (let have 0)
+  (if (== result SNAP_SEND_OK) (set have (wire_read_i64 (arrow s resp) 26)))
+  (if (!= have 0)
+    (do
+      (printf "[strata-lats] raft: node %lld already has %lld of the %lld files of snapshot %lld\n" p (raft_popcount have) SNAP_FILE_COUNT (arrow s index))
+      (fflush 0)
+    )
+  )
   (let f 0)
   (while (&& (== result SNAP_SEND_OK) (< f SNAP_FILE_COUNT))
-    (set result (peer_send_snapshot_file s f))
+    (if (== (& have (<< 1 f)) 0) (set result (peer_send_snapshot_file s f)))
     (set f (+ f 1))
   )
   ; A chunk can be answered RESTARTING (we reconnected to a follower about to load
@@ -2751,7 +3488,24 @@
   (let fd -1)
   (let last_send_us 0)
   (let seen_kick 0)
+  (let seen_conf -1)
   (while (== (load64 SRV_SHUTDOWN) 0)
+    ; A configuration change may have given id p another address, or removed it
+    (let conf (load64 SRV_RAFT_CONF_GEN))
+    (let member (raft_is_member SRV_RAFT p))
+    (if (|| (! member) (!= conf seen_conf))
+      (do
+        (if (>= fd 0) (close fd))
+        (set fd -1)
+        (set seen_conf conf)
+        (if (! member)
+          (do
+            (usleep 20000)
+            (continue)
+          )
+        )
+      )
+    )
     (if (< fd 0)
       (do
         (set fd (peer_connect p req resp))
@@ -2812,10 +3566,13 @@
 ; Caller holds RAFT_MTX. Peers whose ack of an append sent within the last election
 ; timeout we have seen, plus ourselves.
 (fn raft_recent_quorum_count (since_us)
-  (let cnt 1)
+  (let cnt 0)
+  (if (raft_is_member SRV_RAFT (arrow SRV_RAFT id)) (set cnt 1))
   (let p 0)
-  (while (< p (arrow SRV_RAFT cluster_size))
-    (if (&& (!= p (arrow SRV_RAFT id)) (> (load64 (+ SRV_RAFT_ACK_SENT_US (* p 8))) since_us)) (set cnt (+ cnt 1)))
+  (while (< p MAX_RAFT_PEERS)
+    (if (&& (!= p (arrow SRV_RAFT id)) (raft_is_member SRV_RAFT p) (> (load64 (+ SRV_RAFT_ACK_SENT_US (* p 8))) since_us))
+      (set cnt (+ cnt 1))
+    )
     (set p (+ p 1))
   )
   (return cnt)
@@ -2829,7 +3586,9 @@
     (if (&& (> restart_at 0) (>= now restart_at) (!= (load64 SRV_RAFT_APPLY_IDLE) 0)) (raft_reexec))
     (pthread_mutex_lock RAFT_MTX)
     (if (!= (arrow SRV_RAFT role) RAFT_LEADER)
-      (if (&& (>= now (load64 SRV_RAFT_DEADLINE_US)) (== (load64 SRV_RAFT_INSTALLING) 0))
+      ; A node that is not (or no longer) a member never campaigns
+      (if (&& (>= now (load64 SRV_RAFT_DEADLINE_US)) (== (load64 SRV_RAFT_INSTALLING) 0)
+              (raft_is_member SRV_RAFT (arrow SRV_RAFT id)))
         (do
           ; Campaign only once a quorum would vote for us (at once when alone)
           (raft_reset_election_deadline)
@@ -2840,7 +3599,7 @@
         ; Kept in the future while we lead, so that however we step down, we wait
         ; a full election timeout before campaigning instead of doing so at once
         (raft_reset_election_deadline)
-        (if (&& (> (arrow SRV_RAFT cluster_size) 1)
+        (if (&& (> (raft_member_count SRV_RAFT) 1)
                 (> (- now (load64 SRV_RAFT_LEADER_SINCE_US)) (+ RAFT_ELECTION_MIN_US RAFT_ELECTION_SPREAD_US))
                 (< (raft_recent_quorum_count (- now RAFT_ELECTION_MIN_US)) (raft_quorum SRV_RAFT)))
           (do
@@ -2922,6 +3681,12 @@
   (let op (load8 (+ frame 3)))
   (let req_id (wire_read_u32 frame 4))
   (let plen (wire_read_u32 frame 8))
+  (if (== op OP_RAFT_CONFIG)
+    (do
+      (if (> (load64 (+ data 8)) (load64 SRV_RAFT_APPLIED_STAMP)) (store64 SRV_RAFT_APPLIED_STAMP (load64 (+ data 8))))
+      (return (raft_apply_config index (+ frame WIRE_HDR_SIZE) plen rep req_id))
+    )
+  )
   (let session (struct ConnSession))
   (let authed (array 8 u8))
   (let conn_db (array 8 u8))
@@ -3239,6 +4004,9 @@
 ; Returns the reply length, or -1 to execute the request locally.
 (fn raft_route_request (op req_id payload plen rep conn_db)
   (if (raft_op_unsupported op) (return (wire_build_err rep req_id RAFT_ERR_UNSUPPORTED)))
+  (if (== op OP_RAFT_MEMBERS) (return (raft_handle_members req_id payload plen rep)))
+  ; Only ever inside a log entry
+  (if (== op OP_RAFT_CONFIG) (return (wire_build_err rep req_id 400)))
   (if (raft_op_replicated op) (return (raft_client_write op req_id payload plen rep (load64 conn_db))))
   (if (raft_op_read op)
     (do
@@ -3387,9 +4155,11 @@
   (let leader (arrow SRV_RAFT leader_id))
   (let commit (arrow SRV_RAFT commit_index))
   (let applied (arrow SRV_RAFT last_applied))
+  (let members (arrow SRV_RAFT members))
   (pthread_mutex_unlock RAFT_MTX)
   (let n (snprintf buf cap "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"status\":\"ok\",\"role\":\"%s\",\"term\":%lld," (raft_role_name role) term 0))
   (set n (+ n (snprintf (+ buf n) (- cap n) "\"leader\":%lld,\"commit\":%lld,\"applied\":%lld," leader commit applied)))
+  (set n (+ n (snprintf (+ buf n) (- cap n) "\"members\":%lld," members 0 0)))
   (set n (+ n (snprintf (+ buf n) (- cap n) "\"shards\":16,\"posts\":%lld,\"epoch\":%lld}\n" (total_post_count) (load64 SRV_EPOCH) 0)))
   (return n)
 )
@@ -3460,7 +4230,7 @@
 ; raft_maybe_snapshot writes a new one if the log needs it.
 (fn raft_load_own_snapshot ()
   (let path (array 512 u8))
-  (let info (array 624 u8))
+  (let info (array SNAP_INFO_BYTES u8))
   (let state (snap_meta_read (raft_file_path path "snap.meta") info))
   (if (< state 0)
     (do
@@ -3489,13 +4259,14 @@
   (if (|| (== terms 0) (== offs 0)) (fatal_exit "out of memory for the Raft log index"))
   (store64 SRV_RLOG_OFFS offs)
   (store64 SRV_RLOG_CAP RAFT_INITIAL_LOG_CAP)
-  (if (!= (raft_init SRV_RAFT (load64 SRV_RAFT_ID_ARG) (load64 SRV_RAFT_PEER_COUNT) terms RAFT_INITIAL_LOG_CAP) 0)
+  (if (!= (raft_init SRV_RAFT (load64 SRV_RAFT_ID_ARG) (load64 SRV_RAFT_CMDLINE_MEMBERS) terms RAFT_INITIAL_LOG_CAP) 0)
     (fatal_exit "invalid Raft node id / cluster size")
   )
   (raft_refuse_standalone_data)
   (raft_load_hard_state data_path)
   (rlog_recover)
   (raft_finish_install)
+  (raft_conf_rebuild)
   (raft_load_own_snapshot)
   (let applied (raft_apply_state_load))
   (raft_redo_open)
@@ -3506,13 +4277,14 @@
   (if (< (arrow SRV_RAFT commit_index) applied) (set (arrow SRV_RAFT commit_index) applied))
   (store64 SRV_RAFT_RNG (| (^ (mono_us) (* (+ (arrow SRV_RAFT id) 1) 0x9E3779B97F4A7C15)) 1))
   (raft_reset_election_deadline)
-  (printf "[strata-lats] raft: node %lld of %lld, term %lld, applied %lld" (arrow SRV_RAFT id) (arrow SRV_RAFT cluster_size) (arrow SRV_RAFT current_term) applied)
+  (printf "[strata-lats] raft: node %lld of %lld, term %lld, applied %lld" (arrow SRV_RAFT id) (raft_member_count SRV_RAFT) (arrow SRV_RAFT current_term) applied)
   (printf ", log %lld..%lld\n" (+ (arrow SRV_RAFT snap_index) 1) (arrow SRV_RAFT last_index) 0 0)
   (fflush 0)
   (raft_start_thread (fn_addr raft_apply_worker) 0)
   (raft_start_thread (fn_addr raft_ticker_worker) 0)
+  ; One per possible member: each idles while its id is not a member
   (let p 0)
-  (while (< p (arrow SRV_RAFT cluster_size))
+  (while (< p MAX_RAFT_PEERS)
     (if (!= p (arrow SRV_RAFT id)) (raft_start_thread (fn_addr raft_peer_worker) p))
     (set p (+ p 1))
   )

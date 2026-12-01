@@ -589,7 +589,7 @@ def test_failed_rotation_archives_once(td):
         for path in segments:
             with open(path, "rb") as f:
                 raw = f.read()
-            keys.append([struct.unpack_from("<q", raw, i + 8)[0] for i in range(0, len(raw), 32)])
+            keys.append([struct.unpack_from("<q", raw, i + 8)[0] for i in range(64, len(raw), 32)])  # after the header
         return keys
 
     put(c, 0, 1)
@@ -905,6 +905,63 @@ def test_pitr_keep(td):
     print("  [PASS] --pitr-keep keeps the newest PITR segments and prunes a backlog")
 
 
+def test_pitr_restore(td):
+    """--pitr-restore rebuilds a data directory's rows from PITR segments, as of the
+    last segment wanted, and refuses when an earlier segment of a shard is gone."""
+    data = fresh(td, "pitrsrc")
+    s = Server(17541, data).start()
+    c = Conn(17541)
+
+    def segments():
+        return sorted(int(p.split(".")[-2]) for p in glob.glob(data + ".pitr.*.seg"))
+
+    for version in (1, 2, 3):
+        for k in range(48):
+            put(c, k, version * 100 + k)
+        delete(c, 10 * version)
+        assert c.rpc(OP_CHECKPOINT)[0] == OP_OK
+        if version == 2:
+            second = segments()[-1]
+    put(c, 47, 999)  # still only in the live WAL, never archived
+    c.close()
+    s.stop()
+
+    def restore(name, *extra):
+        out = os.path.join(td, name, "d.img")
+        os.mkdir(os.path.dirname(out))
+        r = subprocess.run([SRV_BIN, "--data", out, "--pitr-restore", data, *extra],
+                           capture_output=True, text=True, timeout=60)
+        return out, r
+
+    def rows_are(out, version):
+        s = Server(17541, out).start()
+        c = Conn(17541)
+        try:
+            for k in range(48):
+                # Each round rewrote every key, then deleted key 10 * round
+                want = None if k == 10 * version else version * 100 + k
+                row = get_row(c, k)
+                assert (row[0] if row else None) == want, (k, row, want)
+        finally:
+            c.close()
+            s.stop()
+
+    out, r = restore("pitr_all")
+    assert r.returncode == 0 and "PITR restore:" in r.stdout, r.stdout
+    rows_are(out, 3)
+    out, r = restore("pitr_upto", "--pitr-upto", str(second))
+    assert r.returncode == 0, r.stdout
+    rows_are(out, 2)
+    # A restored directory is an ordinary one; restoring onto it again is refused
+    r = subprocess.run([SRV_BIN, "--data", out, "--pitr-restore", data], capture_output=True, text=True, timeout=60)
+    assert r.returncode != 0 and "holds no data" in r.stdout, r.stdout
+    # The first segment pruned: shard records are missing, so no restore
+    os.remove(data + ".pitr.1.seg")
+    out, r = restore("pitr_gap")
+    assert r.returncode == 1 and "missing records" in r.stdout, r.stdout
+    print("  [PASS] --pitr-restore rebuilds the rows as of a segment; a pruned segment refuses")
+
+
 def main():
     global SHIM
     with tempfile.TemporaryDirectory(prefix="strata_storage_") as td:
@@ -930,6 +987,7 @@ def main():
         test_verify_reads_the_wal_on_disk(td)
         test_zero_holes_below_durable_mark(td)
         test_wal_zero_hole_below_durable_mark(td)
+        test_pitr_restore(td)
         test_pitr_keep(td)
     print("ALL STORAGE REGRESSION TESTS PASSED!")
 

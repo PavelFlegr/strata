@@ -174,11 +174,11 @@
 (fn test_raft_elections ()
   (let rn (struct RaftNode) (calloc 1 (sizeof RaftNode)))
   (let terms (calloc 64 8))
-  ; Ids index fixed MAX_RAFT_PEERS-slot arrays, so out-of-range ids/sizes are refused
-  (assert (== (raft_init rn 5 3 terms 64) -1))
-  (assert (== (raft_init rn 3 3 terms 64) -1))
-  (assert (== (raft_init rn -1 3 terms 64) -1))
-  (assert (== (raft_init rn 0 6 terms 64) -1))
+  ; Ids index fixed MAX_RAFT_PEERS-slot arrays, so out-of-range ids and member sets
+  ; (bit masks of ids) are refused
+  (assert (== (raft_init rn 5 7 terms 64) -1))
+  (assert (== (raft_init rn -1 7 terms 64) -1))
+  (assert (== (raft_init rn 0 32 terms 64) -1))
   (assert (== (raft_init rn 0 0 terms 64) -1))
   ; A single-node cluster elects itself without any vote reply
   (let vreq (struct RaftVoteReq))
@@ -193,7 +193,7 @@
   (assert (== (raft_leader_ack rn (arrow rn current_term) 0 1) 1))
   (assert (== (arrow rn commit_index) 1))
   ; Votes: one per term, only for in-cluster candidates; a newer term resets it
-  (assert (== (raft_init rn 1 3 terms 64) 0))
+  (assert (== (raft_init rn 1 7 terms 64) 0))
   (set (arrow vreq term) 4)
   (set (arrow vreq candidate_id) 7)
   (set (arrow vreq last_log_index) 0)
@@ -220,7 +220,7 @@
   (set (arrow vreq last_log_term) 5)
   (assert (== (raft_handle_vote_req rn vreq vresp) 1))
   ; Candidate (id 0 of 3) wins with one granted reply; stale-term replies don't count
-  (assert (== (raft_init rn 0 3 terms 64) 0))
+  (assert (== (raft_init rn 0 7 terms 64) 0))
   (raft_start_election rn vreq)
   (assert (== (arrow rn role) RAFT_CANDIDATE))
   (set (arrow vresp term) 0)
@@ -237,9 +237,31 @@
   (let t (arrow rn current_term))
   (raft_abdicate rn)
   (assert (&& (== (arrow rn role) RAFT_FOLLOWER) (== (arrow rn current_term) t) (== (arrow rn leader_id) -1)))
+  ; Members {0, 1, 3} (id 2 removed): a quorum is 2 of them, and a non-member's vote
+  ; or ack doesn't count
+  (assert (== (raft_init rn 0 11 terms 64) 0))
+  (assert (== (raft_quorum rn) 2))
+  (raft_start_election rn vreq)
+  (set (arrow vresp term) (arrow rn current_term))
+  (set (arrow vresp vote_granted) 1)
+  (set (arrow vresp voter_id) 2)
+  (assert (== (raft_handle_vote_resp rn vresp) 0))
+  (set (arrow vresp voter_id) 3)
+  (assert (== (raft_handle_vote_resp rn vresp) 1))
+  (assert (== (raft_leader_propose rn) 1))
+  (assert (== (raft_leader_ack rn (arrow rn current_term) 0 1) 0))
+  (assert (== (raft_leader_ack rn (arrow rn current_term) 2 1) 0))
+  (assert (== (raft_leader_ack rn (arrow rn current_term) 1 1) 1))
+  ; A leader removing itself ({1, 3} in use) no longer counts its own copy
+  (assert (== (raft_set_members rn 10) 0))
+  (assert (== (raft_leader_propose rn) 2))
+  (assert (== (raft_leader_ack rn (arrow rn current_term) 0 2) 0))
+  (assert (== (raft_leader_ack rn (arrow rn current_term) 1 2) 0))
+  (assert (== (raft_leader_ack rn (arrow rn current_term) 3 2) 1))
+  (assert (== (raft_set_members rn 0) -1))
   (free terms)
   (free rn)
-  (printf "[PASS] Raft elections: id validation, single-node commit, one vote per term, up-to-date check, abdicate\n" 0 0 0 0)
+  (printf "[PASS] Raft elections: id validation, single-node commit, one vote per term, up-to-date check, abdicate, member sets\n" 0 0 0 0)
   (return 0)
 )
 
@@ -252,7 +274,7 @@
   (assert (== (raft_init rn 0 1 terms 64) 0))
   (assert (== (raft_start_pre_vote rn) 1))
   ; Node 0 of 3 at term 4 asks; nothing changes term or role until a quorum agrees
-  (assert (== (raft_init rn 0 3 terms 64) 0))
+  (assert (== (raft_init rn 0 7 terms 64) 0))
   (set (arrow rn current_term) 4)
   (assert (== (raft_start_pre_vote rn) 0))
   (let round (arrow rn prevote_round))
@@ -276,7 +298,7 @@
   ; Voter (node 1 at term 4, voted for 2): grants a pre-vote for term 5 without
   ; changing its term or vote; refuses for a term not above its own, a log behind
   ; its own, or while it hears from a leader
-  (assert (== (raft_init rn 1 3 terms 64) 0))
+  (assert (== (raft_init rn 1 7 terms 64) 0))
   (set (arrow rn current_term) 4)
   (set (arrow rn voted_for) 2)
   (set (arrow vreq term) 5)
@@ -308,7 +330,7 @@
   (let rn (struct RaftNode) (calloc 1 (sizeof RaftNode)))
   (let terms (calloc 64 8))
   ; Follower (id 1 of 3) appends three term-1 entries from leader 0
-  (assert (== (raft_init rn 1 3 terms 64) 0))
+  (assert (== (raft_init rn 1 7 terms 64) 0))
   (assert (== (raft_follower_begin_append rn 1 0 0 0) 1))
   (assert (== (arrow rn leader_id) 0))
   (assert (== (raft_follower_entry_action rn 1 1) RAFT_ENTRY_APPEND))
@@ -352,7 +374,7 @@
   (let vreq (struct RaftVoteReq))
   (let vresp (struct RaftVoteResp))
   ; Leader (id 0 of 3): only the fsynced self-ack plus one follower commit an entry
-  (assert (== (raft_init rn 0 3 terms 64) 0))
+  (assert (== (raft_init rn 0 7 terms 64) 0))
   (raft_start_election rn vreq)
   (set (arrow vresp term) (arrow rn current_term))
   (set (arrow vresp voter_id) 1)
@@ -378,7 +400,7 @@
   (assert (== (load64 (+ (arrow rn next_index) 16)) 1))
   (assert (== (raft_leader_handle_reject rn term 2 0 1) 0))
   ; Entries from an older term are not committed by counting replicas (§5.4.2)
-  (assert (== (raft_init rn 0 3 terms 64) 0))
+  (assert (== (raft_init rn 0 7 terms 64) 0))
   (raft_append_term rn 1)
   (set (arrow rn current_term) 1)
   (raft_start_election rn vreq)
@@ -406,7 +428,7 @@
   (store64 (+ (arrow rn next_index) 16) 2)
   (assert (== (raft_peer_needs_snapshot rn 2) 0))
   ; A prev_idx inside the snapshot matches (committed); its entries are skipped
-  (assert (== (raft_init rn 1 3 terms 64) 0))
+  (assert (== (raft_init rn 1 7 terms 64) 0))
   (raft_compact_log rn 10 3)
   (assert (&& (== (arrow rn last_index) 10) (== (arrow rn commit_index) 10) (== (arrow rn last_applied) 10)))
   (assert (== (raft_follower_begin_append rn 3 0 4 1) 1))
@@ -440,8 +462,8 @@
   (let follower_terms (calloc 64 8))
   (let conflict_term (array 8 u8))
   (let conflict_index (array 8 u8))
-  (assert (== (raft_init leader 0 3 leader_terms 64) 0))
-  (assert (== (raft_init follower 1 3 follower_terms 64) 0))
+  (assert (== (raft_init leader 0 7 leader_terms 64) 0))
+  (assert (== (raft_init follower 1 7 follower_terms 64) 0))
   ; Shared prefix of term 1 (1..3), then leader 4..13 of term 3, follower 4..23 of term 2
   (let i 0)
   (while (< i 3)
