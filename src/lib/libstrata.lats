@@ -35,12 +35,19 @@
 (extern pthread_self () -> u64)
 
 ; The calling thread's in-flight counter
+; This thread's stripe, computed on its first call (0 until then)
+(global EMBED_THREAD_SLOT 8 (thread_local))
+
 (fn embed_inflight_slot ()
+  (let cached (load64 EMBED_THREAD_SLOT))
+  (if (!= cached 0) (return cached))
   (let lines (& (+ EMBED_INFLIGHT 63) -64))
   ; pthread_self is the thread's control block address: mix its bits so threads
   ; whose blocks are a fixed stride apart spread over the stripes
   (let h (* (pthread_self) 0x9E3779B97F4A7C15))
-  (return (+ lines (* (& (>>> h 58) (- EMBED_STRIPES 1)) 64)))
+  (let slot (+ lines (* (& (>>> h 58) (- EMBED_STRIPES 1)) 64)))
+  (store64 EMBED_THREAD_SLOT slot)
+  (return slot)
 )
 
 ; The engine builds each file name as path + suffix in a 512-byte buffer. The longest
@@ -64,21 +71,6 @@
 
 (fn embed_leave (rc)
   (atomic_add64 (embed_inflight_slot) -1)
-  (return rc)
-)
-
-; embed_enter/embed_leave for a caller that keeps the slot (strata_get): the stripe is
-; computed once per call instead of twice. embed_enter_slot returns 0 if not open.
-(fn embed_enter_slot ()
-  (let slot (embed_inflight_slot))
-  (atomic_add64 slot 1)
-  (if (!= (load64 EMBED_OPEN) 0) (return slot))
-  (atomic_add64 slot -1)
-  (return 0)
-)
-
-(fn embed_leave_slot (slot rc)
-  (atomic_add64 slot -1)
   (return rc)
 )
 
@@ -429,13 +421,11 @@
 ; Any output pointer may be NULL (0) if not needed.
 ; Returns 0 if found, 404 if missing/expired, 400 on bad key.
 (fn strata_get (db_id key out_k1 out_k2 out_blob blob_cap out_blen)
-  (let slot (embed_enter_slot))
-  (if (== slot 0) (return 503))
+  (if (== (embed_enter) 0) (return 503))
   (let rc (embed_get db_id key out_k1 out_k2 out_blob blob_cap out_blen))
   ; Only a miss can have written (the delete of an expired row)
-  (if (== rc 0) (return (embed_leave_slot slot rc)))
-  (meta_maybe_compact)
-  (return (embed_leave_slot slot rc))
+  (if (== rc 0) (return (embed_leave rc)))
+  (return (embed_leave_write rc))
 )
 
 (fn embed_delete (db_id key)
