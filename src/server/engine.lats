@@ -488,6 +488,62 @@
   (return (+ (* (load64 ts) 1000) (udiv (load64 (+ ts 8)) 1000000)))
 )
 
+; A row's k1 (-1 if missing) and, when found, its k2 (stored at out_k2), read lock-free
+; under the shard seqlock. The table (keys, vals, aux, capacity, mask) is snapshot into
+; locals and validated BEFORE probing, so a concurrent shard_maybe_grow can never cause an
+; out-of-bounds probe. The probe is hash_lookup_slot's, written out here so it reads the
+; snapshot from registers instead of a struct.
+(fn shard_read_row_lockfree ((sh ShardSlot) id out_k2)
+  (if (|| (< id 0) (>= id 0x7FFFFFFFFFFFFFFF)) (return -1))
+  ; Everything that depends only on the key is computed once, outside the seqlock window:
+  ; keys are stored as key + 1 (0 = empty, -1 = tombstone), probing from the key's hash
+  (let target (+ id 1))
+  (let hash (storage_hash64 id))
+  (while (== 1 1)
+    (let seq1 (load64 (arrow sh seq)))
+    (compiler_fence) ; seqlock: nothing below may be read before the sequence
+    (if (!= (& seq1 1) 0)
+      (do
+        (pause)
+        (continue)
+      )
+    )
+    (let keys (arrow (arrow sh idx) keys))
+    (let vals (arrow (arrow sh idx) vals))
+    (let aux (arrow (arrow sh idx) aux))
+    (let cap (arrow (arrow sh idx) capacity))
+    (let mask (arrow (arrow sh idx) mask))
+    (compiler_fence) ; seqlock: the sequence is re-read after everything above
+    (if (!= (load64 (arrow sh seq)) seq1) (continue))
+    (let k1 -1)
+    (if (> cap 0)
+      (do
+        ; at most cap probes
+        (let slot (& hash mask))
+        (let left cap)
+        (let sk (load64 (+ keys (* slot 8))))
+        (while (&& (!= sk target) (!= sk 0) (> left 1))
+          (set slot (& (+ slot 1) mask))
+          (set left (- left 1))
+          (set sk (load64 (+ keys (* slot 8))))
+        )
+        (if (== sk target)
+          (do
+            (set k1 (load64 (+ vals (* slot 8))))
+            (if (== aux 0)
+              (store64 out_k2 0)
+              (store64 out_k2 (load64 (+ aux (* slot 8))))
+            )
+          )
+        )
+      )
+    )
+    (compiler_fence) ; seqlock: the sequence is re-read after everything above
+    (if (== (load64 (arrow sh seq)) seq1) (return k1))
+  )
+  (return -1)
+)
+
 (fn shard_for_key (k)
   (return (& k SHARD_MASK))
 )
@@ -4529,31 +4585,9 @@
       (if (! read_locked)
         (do
           ; No blobs: the row alone is read lock-free under the shard seqlock
-          (let local_idx (struct LgIndexState))
-          (let k2_out (array 1 i64)) ; hash_lookup_val_aux's aux result
-          (while (== 1 1)
-            (let s1 (load64 (arrow sh seq)))
-            (compiler_fence) ; seqlock: nothing below may be read before the sequence
-            (if (!= (& s1 1) 0)
-              (do
-                (pause)
-                (continue)
-              )
-            )
-            ; Snapshot (keys, vals, aux, capacity, mask) and validate seqlock BEFORE probing
-            ; so a concurrent shard_maybe_grow can never cause an out-of-bounds probe.
-            (set (arrow local_idx keys) (arrow (arrow sh idx) keys))
-            (set (arrow local_idx vals) (arrow (arrow sh idx) vals))
-            (set (arrow local_idx aux) (arrow (arrow sh idx) aux))
-            (set (arrow local_idx capacity) (arrow (arrow sh idx) capacity))
-            (set (arrow local_idx mask) (arrow (arrow sh idx) mask))
-            (compiler_fence) ; seqlock: the sequence is re-read after everything above
-            (if (!= (load64 (arrow sh seq)) s1) (continue))
-            (set k1 (hash_lookup_val_aux local_idx id k2_out)) ; one probe for both columns
-            (if (!= k1 -1) (set k2 (load64 k2_out)))
-            (compiler_fence) ; seqlock: the sequence is re-read after everything above
-            (if (== (load64 (arrow sh seq)) s1) (break))
-          )
+          (let k2_out (array 1 i64))
+          (set k1 (shard_read_row_lockfree sh id k2_out))
+          (if (!= k1 -1) (set k2 (load64 k2_out)))
           ; The row may come from a write whose blob (the first ever) landed after the
           ; check above; the flag is set before the row, so it is visible now.
           (set read_locked (!= (load64 SRV_BLOB_SEEN) 0))
@@ -6048,29 +6082,9 @@
             (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) (& id SHARD_MASK)))
             (let k1 -1)
             (let k2 0)
-            (let local_idx (struct LgIndexState))
-            (let k2_out (array 1 i64)) ; hash_lookup_val_aux's aux result
-            (while (== 1 1)
-              (let s1 (load64 (arrow sh seq)))
-              (compiler_fence) ; seqlock: nothing below may be read before the sequence
-              (if (!= (& s1 1) 0)
-                (do
-                  (pause)
-                  (continue)
-                )
-              )
-              (set (arrow local_idx keys) (arrow (arrow sh idx) keys))
-              (set (arrow local_idx vals) (arrow (arrow sh idx) vals))
-              (set (arrow local_idx aux) (arrow (arrow sh idx) aux))
-              (set (arrow local_idx capacity) (arrow (arrow sh idx) capacity))
-              (set (arrow local_idx mask) (arrow (arrow sh idx) mask))
-              (compiler_fence) ; seqlock: the sequence is re-read after everything above
-              (if (!= (load64 (arrow sh seq)) s1) (continue))
-              (set k1 (hash_lookup_val_aux local_idx id k2_out)) ; one probe for both columns
-              (if (!= k1 -1) (set k2 (load64 k2_out)))
-              (compiler_fence) ; seqlock: the sequence is re-read after everything above
-              (if (== (load64 (arrow sh seq)) s1) (break))
-            )
+            (let k2_out (array 1 i64))
+            (set k1 (shard_read_row_lockfree sh id k2_out))
+            (if (!= k1 -1) (set k2 (load64 k2_out)))
             ; A blob installed since the check above may belong to the row just read:
             ; then answer through the locked path below instead
             (if (== (load64 SRV_BLOB_SEEN) 0)
@@ -6662,29 +6676,9 @@
           (let sh (struct ShardSlot) (idx (arrow SHARDS_T slots) (& id SHARD_MASK)))
           (let k1 -1)
           (let k2 0)
-          (let local_idx (struct LgIndexState))
-          (let k2_out (array 1 i64)) ; hash_lookup_val_aux's aux result
-          (while (== 1 1)
-            (let s1 (load64 (arrow sh seq)))
-            (compiler_fence) ; seqlock: nothing below may be read before the sequence
-            (if (!= (& s1 1) 0)
-              (do
-                (pause)
-                (continue)
-              )
-            )
-            (set (arrow local_idx keys) (arrow (arrow sh idx) keys))
-            (set (arrow local_idx vals) (arrow (arrow sh idx) vals))
-            (set (arrow local_idx aux) (arrow (arrow sh idx) aux))
-            (set (arrow local_idx capacity) (arrow (arrow sh idx) capacity))
-            (set (arrow local_idx mask) (arrow (arrow sh idx) mask))
-            (compiler_fence) ; seqlock: the sequence is re-read after everything above
-            (if (!= (load64 (arrow sh seq)) s1) (continue))
-            (set k1 (hash_lookup_val_aux local_idx id k2_out)) ; one probe for both columns
-            (if (!= k1 -1) (set k2 (load64 k2_out)))
-            (compiler_fence) ; seqlock: the sequence is re-read after everything above
-            (if (== (load64 (arrow sh seq)) s1) (break))
-          )
+          (let k2_out (array 1 i64))
+          (set k1 (shard_read_row_lockfree sh id k2_out))
+          (if (!= k1 -1) (set k2 (load64 k2_out)))
           ; A blob installed since the check above may belong to the row just read:
           ; then answer through the locked path below instead
           (if (== (load64 SRV_BLOB_SEEN) 0)

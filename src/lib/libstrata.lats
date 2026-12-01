@@ -339,31 +339,9 @@
   (if (== (load64 SRV_BLOB_SEEN) 0)
     (do
       ; No blob ever existed: the row alone is read lock-free under the shard seqlock
-      (let local_idx (struct LgIndexState))
-      (let k2_out (array 1 i64)) ; hash_lookup_val_aux's aux result
-      (while (== 1 1)
-        (let seq1 (load64 (arrow sh seq)))
-        (compiler_fence) ; seqlock: nothing below may be read before the sequence
-        (if (!= (& seq1 1) 0)
-          (do
-            (pause)
-            (continue)
-          )
-        )
-        ; Snapshot the table and validate it BEFORE probing, so a concurrent
-        ; shard_maybe_grow can't make the probe run out of bounds
-        (set (arrow local_idx keys) (arrow (arrow sh idx) keys))
-        (set (arrow local_idx vals) (arrow (arrow sh idx) vals))
-        (set (arrow local_idx aux) (arrow (arrow sh idx) aux))
-        (set (arrow local_idx capacity) (arrow (arrow sh idx) capacity))
-        (set (arrow local_idx mask) (arrow (arrow sh idx) mask))
-        (compiler_fence) ; seqlock: the sequence is re-read after everything above
-        (if (!= (load64 (arrow sh seq)) seq1) (continue))
-        (set k1 (hash_lookup_val_aux local_idx id k2_out)) ; one probe for both columns
-        (if (!= k1 -1) (set k2 (load64 k2_out)))
-        (compiler_fence) ; seqlock: the sequence is re-read after everything above
-        (if (== (load64 (arrow sh seq)) seq1) (break))
-      )
+      (let k2_out (array 1 i64))
+      (set k1 (shard_read_row_lockfree sh id k2_out))
+      (if (!= k1 -1) (set k2 (load64 k2_out)))
       ; The row may come from a write whose blob (the first ever) landed after the
       ; check above; the flag is set before the row, so it is visible now (tested next).
     )
