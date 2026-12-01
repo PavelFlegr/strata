@@ -4,7 +4,9 @@ MAIN_CHECKOUT := $(patsubst %/.git,%,$(shell git rev-parse --path-format=absolut
 SIBLINGS := $(abspath $(or $(MAIN_CHECKOUT),$(CURDIR))/..)
 
 # The Lattice compiler. Override on the command line or in the environment.
-LATTICE ?= $(SIBLINGS)/lattice/lattice
+# Lattice review-9-fixes (imperative Plane 0); lattice main is the purely algebraic
+# language, which has no while/set/load/store and cannot compile strata
+LATTICE ?= $(SIBLINGS)/lattice-r9/lattice
 # Optional: set STRATA_KERNEL_DIR to a directory containing boot.S and linker.ld
 # to also link a bootable Ring-0 Multiboot ELF (build/strata-lats-kernel.elf).
 # When unset, `make kernel` builds and verifies the freestanding build/kernel.o.
