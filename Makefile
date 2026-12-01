@@ -4,9 +4,7 @@ MAIN_CHECKOUT := $(patsubst %/.git,%,$(shell git rev-parse --path-format=absolut
 SIBLINGS := $(abspath $(or $(MAIN_CHECKOUT),$(CURDIR))/..)
 
 # The Lattice compiler. Override on the command line or in the environment.
-# Lattice review-9-fixes (imperative Plane 0); lattice main is the purely algebraic
-# language, which has no while/set/load/store and cannot compile strata
-LATTICE ?= $(SIBLINGS)/lattice-r9/lattice
+LATTICE ?= $(SIBLINGS)/lattice/lattice
 # The test scripts compile helpers too (net_regression_test.py): give them the same compiler
 export LATTICE
 # Optional: set STRATA_KERNEL_DIR to a directory containing boot.S and linker.ld
