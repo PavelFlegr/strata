@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from review_regression_test import (  # noqa: E402
@@ -331,6 +332,23 @@ def test_single_node(td):
     print("  [PASS] Single-node cluster elects itself, commits, and recovers across SIGKILL")
 
 
+def raft_record(index, term, data, mark=0):
+    """A .raftlog record as the server writes it (mark: last index known durable)."""
+    head = struct.pack("<IIqq", 0x32524C52, len(data), index, term)
+    rec = bytearray(head + struct.pack("<IIq", 0, zlib.crc32(head), mark) + data)
+    struct.pack_into("<I", rec, 24, zlib.crc32(rec))
+    return bytes(rec)
+
+
+def last_record_offset(log):
+    """Offset of the last record in .raftlog bytes."""
+    off, last = 32, None
+    while off + 40 <= len(log):
+        last = off
+        off += 40 + struct.unpack_from("<I", log, off + 4)[0]
+    return last
+
+
 def test_raftlog_recovery(td):
     node = Node(td, 0, 17710, 17750, peers_arg([17710]), name="logrec")
     try:
@@ -351,6 +369,18 @@ def test_raftlog_recovery(td):
         c = node.conn()
         assert get_row(c, 5) == (5, 0, b"x" * 100)
         c.close()
+        node.kill()
+        assert open(log, "rb").read()[:len(good)] == good
+        # Power lost mid-sync: a torn record, then a later one that reached the disk.
+        # Its durable mark (an index before the torn one) shows the torn one was never
+        # synced, so it is a torn tail too
+        idx = struct.unpack_from("<q", good, last_record_offset(good) + 8)[0]
+        torn = bytearray(raft_record(idx + 1, 1, b"y" * 64, mark=idx))
+        torn[50] ^= 0xFF
+        with open(log, "ab") as f:
+            f.write(bytes(torn) + raft_record(idx + 2, 1, b"z" * 64, mark=idx))
+        node.start()
+        wait_for(lambda: node.health()["role"] == "leader", "restart after an unsynced torn record")
         node.kill()
         assert open(log, "rb").read()[:len(good)] == good
         # A damaged record with valid ones after it refuses to start

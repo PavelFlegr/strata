@@ -444,10 +444,10 @@ def test_member_data_refused_standalone(td):
     print("  [PASS] A member's directory doesn't start standalone until it deliberately leaves the cluster")
 
 
-def log_record(index, term, data):
-    """A .raftlog record as the server writes it."""
-    head = struct.pack("<IIqq", 0x31524C52, len(data), index, term)
-    rec = bytearray(head + struct.pack("<II", 0, zlib.crc32(head)) + data)
+def log_record(index, term, data, mark=0):
+    """A .raftlog record as the server writes it (mark: last index known durable)."""
+    head = struct.pack("<IIqq", 0x32524C52, len(data), index, term)
+    rec = bytearray(head + struct.pack("<IIq", 0, zlib.crc32(head), mark) + data)
     struct.pack_into("<I", rec, 24, zlib.crc32(rec))
     return bytes(rec)
 
@@ -613,8 +613,10 @@ def test_replies_from_wrong_member_ignored(td):
     node = Node(td, 0, ports[0], 18198, peers_arg(ports), name="wrongpeer")
     try:
         node.start()
+        term = node.health()["term"]
         never_leader(node, 2.0)
-        assert node.health()["term"] > 1, "no election was attempted"
+        # The misattributed pre-vote grants make no quorum, so it never even campaigns
+        assert node.health()["term"] == term, "misattributed pre-vote grants started an election"
         assert "answers as member" in node.log_text(), node.log_text()
     finally:
         node.kill()

@@ -23,7 +23,7 @@
   (arena_len i64)
   (arena_cap i64)
   (vers ptr)
-  (tx_seq i64)
+  (wal_mark i64)
   (wal_buf ptr)
   (wal_len i64)
   (wal_cap i64)

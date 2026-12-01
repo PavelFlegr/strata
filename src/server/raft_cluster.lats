@@ -82,10 +82,16 @@
 (const RAFT_PEND_APPLYING 2)
 (const RAFT_PEND_DONE 3)
 
-(const RLOG_FILE_MAGIC 0x31474C5446415253)
-(const RLOG_REC_MAGIC 0x31524C52)
+(const RLOG_FILE_MAGIC 0x32474C5446415253)
+; Logs with 32-byte record headers (no durable mark), refused at startup
+(const RLOG_FILE_MAGIC_V1 0x31474C5446415253)
+(const RLOG_REC_MAGIC 0x32524C52)
 (const RLOG_HDR 32)
-(const RLOG_REC_HDR 32)
+; Record header: [magic u32][dlen u32][index i64][term i64][crc u32][header crc u32]
+; [durable mark i64]. The crc covers header (crc field zeroed) and data; the header
+; crc covers the first 24 bytes, enough to trust the length. The mark is the last
+; index known durable when the record was written (0 without syncing): see rlog_recover.
+(const RLOG_REC_HDR 40)
 (const RLOG_HDR_CRC_BYTES 24)
 (const RAFT_APPLY_REC 48)
 ; Records written before they carried the applied stamp: 32 bytes and a crc32
@@ -164,6 +170,11 @@
 ; check-quorum), and the term in which it last answered a vote request
 (global SRV_RAFT_ACK_SENT_US 40)
 (global SRV_RAFT_VOTE_SENT_TERM 40)
+; Per peer: the pre-vote round it last answered
+(global SRV_RAFT_PREVOTE_SENT 40)
+; When an append or snapshot message of the current term's leader last arrived. While
+; that is under an election timeout ago, we refuse pre-votes (see raft_start_pre_vote)
+(global SRV_RAFT_HEARD_LEADER_US 8)
 ; Bumped by read-index waiters so peer threads send a heartbeat round right away
 (global SRV_RAFT_HB_KICK 8)
 (global SRV_RAFT_PENDING 40960)
@@ -735,6 +746,8 @@
   (store32 (+ rec 4) dlen)
   (store64 (+ rec 8) idx)
   (store64 (+ rec 16) term)
+  ; SRV_RLOG_SYNCED only ever counts synced entries of this log (a truncation lowers it)
+  (if (!= (load64 SRV_SYNC_IO) 0) (store64 (+ rec 32) (load64 SRV_RLOG_SYNCED)))
   (if (> dlen 0) (memcpy (+ rec RLOG_REC_HDR) data dlen))
   (raft_note_log_stamp data dlen)
   (store32 (+ rec 28) (crc32_ieee rec RLOG_HDR_CRC_BYTES))
@@ -827,7 +840,7 @@
 
 ; Payload length of retained entry idx (from its record header). Caller holds RAFT_MTX.
 (fn rlog_entry_length (idx)
-  (let hdr (array 32 u8))
+  (let hdr (array 40 u8))
   (if (!= (pread (load64 SRV_RLOG_FD) hdr RLOG_REC_HDR (rlog_entry_offset idx)) RLOG_REC_HDR)
     (fatal_exit "cannot read the Raft log")
   )
@@ -1041,8 +1054,10 @@
   (return (+ off RLOG_REC_HDR (load32 (+ rec 4))))
 )
 
-; 1 if a valid record starts anywhere in fd at or after offset `from` (up to size).
-(fn rlog_valid_record_after (fd from size)
+; 1 if a valid record starts anywhere in fd at or after offset `from` (up to size)
+; whose durable mark shows that entry idx had been synced: the mark is idx or later,
+; and, as for every genuine record, before the record's own index.
+(fn rlog_durable_record_after (fd from size idx)
   (let n (- size from))
   (if (< n RLOG_REC_HDR) (return 0))
   (let buf (calloc 1 n))
@@ -1051,7 +1066,13 @@
   (let found 0)
   (let pos 0)
   (while (&& (== found 0) (<= (+ pos RLOG_REC_HDR) n))
-    (if (> (rlog_record_len_in (+ buf pos) (- n pos)) 0) (set found 1))
+    (let rec (+ buf pos))
+    (if (> (rlog_record_len_in rec (- n pos)) 0)
+      (do
+        (let mark (load64 (+ rec 32)))
+        (if (&& (>= mark idx) (< mark (load64 (+ rec 8)))) (set found 1))
+      )
+    )
     (set pos (+ pos 1))
   )
   (free buf)
@@ -1059,9 +1080,11 @@
 )
 
 ; Startup: loads .raftlog into SRV_RAFT (after raft_init). A torn tail (an append a
-; crash cut off; never acked, since acks follow the fsync) is truncated. A damaged
-; record followed by a valid one is mid-log corruption and stops startup, as for the
-; shard WALs: truncating would silently drop acked entries behind it.
+; crash cut off; never acked, since acks follow the fsync) is truncated. Power lost
+; during a sync of several records can also leave a damaged or zeroed record with
+; later ones intact behind it; none of them was acked either, so that is truncated
+; too. Unless a later record's durable mark shows the damaged one had been synced:
+; then it is corruption of acked entries, and startup stops rather than drop them.
 (fn rlog_recover ()
   (let path (array 512 u8))
   (raft_file_path path "raftlog")
@@ -1081,7 +1104,11 @@
     )
   )
   (let h (array 32 u8))
-  (if (|| (!= (pread fd h RLOG_HDR 0) RLOG_HDR) (!= (load64 h) RLOG_FILE_MAGIC) (!= (load64 (+ h 24)) (crc32_ieee h 24)))
+  (if (!= (pread fd h RLOG_HDR 0) RLOG_HDR) (fatal_exit "cannot read the .raftlog header"))
+  (if (== (load64 h) RLOG_FILE_MAGIC_V1)
+    (fatal_exit ".raftlog has the record format of an older version, which this one does not read")
+  )
+  (if (|| (!= (load64 h) RLOG_FILE_MAGIC) (!= (load64 (+ h 24)) (crc32_ieee h 24)))
     (fatal_exit "corrupt .raftlog header")
   )
   (raft_compact_log SRV_RAFT (load64 (+ h 8)) (load64 (+ h 16)))
@@ -1110,9 +1137,9 @@
     )
     (if (== total 0)
       (do
-        (if (== (rlog_valid_record_after fd (rlog_search_start rec avail off) size) 1)
+        (if (== (rlog_durable_record_after fd (rlog_search_start rec avail off) size (+ (arrow SRV_RAFT last_index) 1)) 1)
           (do
-            (printf "[strata-lats] FATAL: .raftlog corrupt at byte %lld with valid records after it; refusing to truncate (inspect/restore %s)\n" off path 0 0)
+            (printf "[strata-lats] FATAL: .raftlog corrupt at byte %lld, and a later record shows it had been synced; refusing to truncate (inspect/restore %s)\n" off path 0 0)
             (fflush 0)
             (exit 1)
           )
@@ -1896,7 +1923,7 @@
 )
 
 ; --- Inbound RPCs ------------------------------------------------------------
-; VOTE      [term i64][candidate u32][last_log_index i64][last_log_term i64]
+; VOTE      [term i64][candidate u32][last_log_index i64][last_log_term i64][pre u8, optional: 1 = pre-vote]
 ;        -> [term i64][voter u32][granted u8]
 ; APPEND    [term i64][leader u32][prev_idx i64][prev_term i64][leader_commit i64]
 ;           [count u32] then count x ([term i64][len u32][entry bytes])
@@ -1936,8 +1963,10 @@
   (return 1)
 )
 
+; A vote request with a 29th byte of 1 is a pre-vote: it changes nothing here.
 (fn raft_handle_vote (req_id payload plen rep)
   (if (< plen 28) (return (wire_build_err rep req_id 3)))
+  (if (&& (>= plen 29) (== (load8 (+ payload 28)) 1)) (return (raft_handle_pre_vote req_id payload rep)))
   (let vreq (struct RaftVoteReq))
   (let vresp (struct RaftVoteResp))
   (set (arrow vreq term) (wire_read_i64 payload 0))
@@ -1956,6 +1985,31 @@
     (if (== (raft_handle_vote_req SRV_RAFT vreq vresp) 1) (raft_reset_election_deadline))
   )
   (raft_sync_if_changed old_term old_vote)
+  (pthread_mutex_unlock RAFT_MTX)
+  (wire_write_header rep OP_RAFT_VOTE_RESP req_id RAFT_VOTE_RESP_LEN)
+  (wire_put_i64 rep 12 (arrow vresp term))
+  (wire_put_u32 rep 20 (arrow vresp voter_id))
+  (store8 (+ rep 24) (arrow vresp vote_granted))
+  (return (+ WIRE_HDR_SIZE RAFT_VOTE_RESP_LEN))
+)
+
+(fn raft_handle_pre_vote (req_id payload rep)
+  (let vreq (struct RaftVoteReq))
+  (let vresp (struct RaftVoteResp))
+  (set (arrow vreq term) (wire_read_i64 payload 0))
+  (set (arrow vreq candidate_id) (wire_read_u32 payload 8))
+  (set (arrow vreq last_log_index) (wire_read_i64 payload 12))
+  (set (arrow vreq last_log_term) (wire_read_i64 payload 20))
+  (pthread_mutex_lock RAFT_MTX)
+  (let leader_recent (< (- (mono_us) (load64 SRV_RAFT_HEARD_LEADER_US)) RAFT_ELECTION_MIN_US))
+  (if (|| (!= (load64 SRV_RAFT_INSTALLING) 0) (raft_rpc_from_own_id (arrow vreq candidate_id)))
+    (do
+      (set (arrow vresp term) (arrow SRV_RAFT current_term))
+      (set (arrow vresp voter_id) (arrow SRV_RAFT id))
+      (set (arrow vresp vote_granted) 0)
+    )
+    (raft_handle_pre_vote_req SRV_RAFT vreq vresp leader_recent)
+  )
   (pthread_mutex_unlock RAFT_MTX)
   (wire_write_header rep OP_RAFT_VOTE_RESP req_id RAFT_VOTE_RESP_LEN)
   (wire_put_i64 rep 12 (arrow vresp term))
@@ -2014,7 +2068,10 @@
   ; finding where a divergent log matches can take longer than an election timeout,
   ; and campaigning meanwhile would depose the leader that is repairing us
   (if (&& usable (== term (arrow SRV_RAFT current_term)))
-    (raft_reset_election_deadline)
+    (do
+      (raft_reset_election_deadline)
+      (store64 SRV_RAFT_HEARD_LEADER_US (mono_us))
+    )
   )
   (let verified prev_idx)
   (if ok
@@ -2099,6 +2156,7 @@
           )
           ; Afterwards: the time spent on the message is not time without a leader
           (raft_reset_election_deadline)
+          (store64 SRV_RAFT_HEARD_LEADER_US (mono_us))
         )
       )
       ; About to restart to load a snapshot: tell its sender how far that got
@@ -2265,6 +2323,56 @@
   (raft_sync_if_changed old_term old_vote)
   (pthread_mutex_unlock RAFT_MTX)
   (store64 (+ SRV_RAFT_VOTE_SENT_TERM (* p 8)) term)
+  (return 0)
+)
+
+; Starts an election (after a pre-vote quorum). Caller holds RAFT_MTX.
+(fn raft_campaign ()
+  (let vreq (struct RaftVoteReq))
+  (let old_term (arrow SRV_RAFT current_term))
+  (let old_vote (arrow SRV_RAFT voted_for))
+  (let won (raft_start_election SRV_RAFT vreq))
+  ; The self-vote is durable before any vote request goes out (peer threads read
+  ; the candidate state under this lock, after we release it)
+  (raft_sync_if_changed old_term old_vote)
+  (raft_reset_election_deadline)
+  (if (== won 1) (raft_on_become_leader))
+  (return 0)
+)
+
+; Asks peer p whether it would vote for us in the next term (pre-vote round `round`).
+; Returns 0, or -1 on I/O error.
+(fn peer_request_pre_vote (p fd req resp round)
+  (let pay (+ req WIRE_HDR_SIZE))
+  (pthread_mutex_lock RAFT_MTX)
+  (if (|| (!= (arrow SRV_RAFT prevote_round) round) (!= (arrow SRV_RAFT role) RAFT_FOLLOWER) (>= (arrow SRV_RAFT leader_id) 0))
+    (do
+      (pthread_mutex_unlock RAFT_MTX)
+      (store64 (+ SRV_RAFT_PREVOTE_SENT (* p 8)) round)
+      (return 0)
+    )
+  )
+  (wire_put_i64 pay 0 (+ (arrow SRV_RAFT current_term) 1))
+  (wire_put_u32 pay 8 (arrow SRV_RAFT id))
+  (wire_put_i64 pay 12 (arrow SRV_RAFT last_index))
+  (wire_put_i64 pay 20 (raft_last_log_term SRV_RAFT))
+  (store8 (+ pay 28) 1)
+  (pthread_mutex_unlock RAFT_MTX)
+  (let rop (peer_rpc fd OP_RAFT_VOTE req 29 resp 64))
+  (if (== (raft_reply_valid p rop resp OP_RAFT_VOTE_RESP RAFT_VOTE_RESP_LEN) 0) (return -1))
+  (let vresp (struct RaftVoteResp))
+  (set (arrow vresp term) (wire_read_i64 resp 12))
+  ; raft_reply_valid checked that the reply names p as the voter
+  (set (arrow vresp voter_id) p)
+  (set (arrow vresp vote_granted) (load8 (+ resp 24)))
+  (pthread_mutex_lock RAFT_MTX)
+  (let old_term (arrow SRV_RAFT current_term))
+  (let old_vote (arrow SRV_RAFT voted_for))
+  (let quorum (raft_handle_pre_vote_resp SRV_RAFT vresp round))
+  (raft_sync_if_changed old_term old_vote)
+  (if (== quorum 1) (raft_campaign))
+  (pthread_mutex_unlock RAFT_MTX)
+  (store64 (+ SRV_RAFT_PREVOTE_SENT (* p 8)) round)
   (return 0)
 )
 
@@ -2659,8 +2767,12 @@
     (let role (arrow SRV_RAFT role))
     (let term (arrow SRV_RAFT current_term))
     (let has_entries (<= (load64 (+ (arrow SRV_RAFT next_index) (* p 8))) (arrow SRV_RAFT last_index)))
+    (let round (arrow SRV_RAFT prevote_round))
+    (let prevoting (&& (== role RAFT_FOLLOWER) (< (arrow SRV_RAFT leader_id) 0) (> round 0)
+                       (!= (load64 (+ SRV_RAFT_PREVOTE_SENT (* p 8))) round)))
     (pthread_mutex_unlock RAFT_MTX)
     (let rc 0)
+    (if prevoting (set rc (peer_request_pre_vote p fd req resp round)))
     (if (== role RAFT_CANDIDATE)
       (if (!= (load64 (+ SRV_RAFT_VOTE_SENT_TERM (* p 8))) term)
         (set rc (peer_request_vote p fd req resp term))
@@ -2679,7 +2791,7 @@
             (usleep 1000)
           )
         )
-        (usleep 5000)
+        (if (! prevoting) (usleep 5000))
       )
     )
     (if (< rc 0)
@@ -2710,7 +2822,6 @@
 )
 
 (fn raft_ticker_worker (arg)
-  (let vreq (struct RaftVoteReq))
   (while (== (load64 SRV_SHUTDOWN) 0)
     (usleep 10000)
     (let now (mono_us))
@@ -2720,14 +2831,9 @@
     (if (!= (arrow SRV_RAFT role) RAFT_LEADER)
       (if (&& (>= now (load64 SRV_RAFT_DEADLINE_US)) (== (load64 SRV_RAFT_INSTALLING) 0))
         (do
-          (let old_term (arrow SRV_RAFT current_term))
-          (let old_vote (arrow SRV_RAFT voted_for))
-          (let won (raft_start_election SRV_RAFT vreq))
-          ; The self-vote is durable before any vote request goes out (peer threads
-          ; read the candidate state under this lock, after we release it)
-          (raft_sync_if_changed old_term old_vote)
+          ; Campaign only once a quorum would vote for us (at once when alone)
           (raft_reset_election_deadline)
-          (if (== won 1) (raft_on_become_leader))
+          (if (== (raft_start_pre_vote SRV_RAFT) 1) (raft_campaign))
         )
       )
       (do

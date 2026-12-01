@@ -317,12 +317,12 @@ def raft_log(node):
     with open(node.data + ".raftlog", "rb") as f:
         buf = f.read()
     out, off = [], 32
-    while off + 32 <= len(buf):
+    while off + 40 <= len(buf):
         magic, dlen, idx, term = struct.unpack_from("<IIqq", buf, off)
-        if magic != 0x31524C52 or off + 32 + dlen > len(buf):
+        if magic != 0x32524C52 or off + 40 + dlen > len(buf):
             break
-        out.append((idx, term, buf[off + 32:off + 32 + dlen]))
-        off += 32 + dlen
+        out.append((idx, term, buf[off + 40:off + 40 + dlen]))
+        off += 40 + dlen
     return out
 
 
@@ -832,6 +832,29 @@ def scenario_partitioned_leader(td):
               "(documented behaviour: followers serve local reads)")
 
 
+def scenario_isolated_follower(td):
+    """Pre-vote: a follower cut off for many election timeouts asks in vain and never
+    raises its term, so its return doesn't depose the working leader."""
+    with Cluster(td, "prevote", 3, 3) as cluster:
+        lead = cluster.leader()
+        put_value(lead, 1, 1)
+        wait_caught_up(cluster.nodes, lead)
+        term = lead.health()["term"]
+        cut = next(n for n in cluster.nodes if n is not lead)
+        cluster.net.partition([cut.nid])
+        time.sleep(3.0)
+        assert cut.health()["term"] == term, f"isolated follower raised its term: {cut.health()}"
+        cluster.net.heal()
+        put_value(lead, 1, 2)
+        wait_caught_up(cluster.nodes, lead)
+        time.sleep(1.0)
+        h = lead.health()
+        assert (h["role"], h["term"]) == ("leader", term), f"leader was deposed after the follower returned: {h}"
+        assert value_on(cut, 1) == ("ok", 2)
+        cluster.check_one_leader_per_term()
+    print("  [PASS] Isolated follower: term unchanged for 3 s cut off, leader kept after it returns (pre-vote)")
+
+
 PTRACE_DETACH, PTRACE_SEIZE, PTRACE_INTERRUPT, WALL = 17, 0x4206, 0x4207, 0x40000000
 
 
@@ -1021,7 +1044,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--seed", type=int, default=1, help="fault schedule and client choices (default 1)")
     ap.add_argument("--seconds", type=int, default=45, help="length of each random run (default 45)")
-    ap.add_argument("--only", action="append", help="run only these: partitioned_leader, stale_leader, "
+    ap.add_argument("--only", action="append", help="run only these: partitioned_leader, stale_leader, isolated_follower, "
                     "overwritten_entry, term_before_log, compaction_under_load, random3, random5")
     ap.add_argument("--strict", action="store_true", help="known failures fail the run")
     ap.add_argument("--keep", action="store_true", help="keep the data directory and node logs")
@@ -1030,6 +1053,7 @@ def main():
     tests = {
         "partitioned_leader": scenario_partitioned_leader,
         "stale_leader": scenario_stale_leader,
+        "isolated_follower": scenario_isolated_follower,
         "overwritten_entry": scenario_overwritten_entry,
         "term_before_log": scenario_term_before_log,
         "compaction_under_load": scenario_compaction_under_load,

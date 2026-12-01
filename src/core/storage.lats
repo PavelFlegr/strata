@@ -13,16 +13,24 @@
 ;   [64]  arena_len : i64
 ;   [72]  arena_cap : i64
 ;   [80]  vers      : i64*
-;   [88]  tx_seq    : i64
+;   [88]  wal_mark  : i64            (WAL records known durable; stamped into each new record)
 ;   [96]  wal_buf   : u8*            (32-byte CRC-32 WAL records)
 ;   [104] wal_len   : i64
 ;   [112] wal_cap   : i64
+;
+; WAL record (32 B): [crc u32][op u16][mark u16][key i64][val i64][aux i64]; the crc
+; covers bytes 4..32. mark = how many records of this WAL were durable when the record
+; was appended (wal_mark, kept by the owner; 0 = unknown). At recovery a zero-filled
+; record that a later record's mark lies beyond had been synced, so it is damage to
+; acknowledged data rather than a torn tail (see storage_wal_corrupt_at).
 
 (import "hal.lats")
 
 (const STORAGE_WAL_REC_SIZE 32)
 (const STORAGE_WAL_OP_UPSERT 1)
 (const STORAGE_WAL_OP_DELETE 2)
+; The op field's low 16 bits; the high 16 bits are the record's durable mark
+(const STORAGE_WAL_OP_MASK 0xFFFF)
 
 (fn storage_hash64 (k)
   (let h (^ k (>>> k 33)))
@@ -38,7 +46,10 @@
   (let wcap (load64 (+ st 112)))
   (if (> (+ wlen STORAGE_WAL_REC_SIZE) wcap) (return 0))
   (let rec (+ wbuf wlen))
-  (store32 (+ rec 4) op)
+  ; A smaller mark claims less, so clamping one too big for 16 bits stays truthful
+  (let mark (load64 (+ st 88)))
+  (if (> mark 0xFFFF) (set mark 0xFFFF))
+  (store32 (+ rec 4) (| op (<< mark 16)))
   (store64 (+ rec 8) key)
   (store64 (+ rec 16) val)
   (store64 (+ rec 24) aux)
@@ -53,7 +64,7 @@
   (let corrupted 0)
   (while (<= (+ pos STORAGE_WAL_REC_SIZE) wal_len)
     (let rec (+ wal_buf pos))
-    (let op (load32 (+ rec 4)))
+    (let op (& (load32 (+ rec 4)) STORAGE_WAL_OP_MASK))
     (let stored_crc (load32 (+ rec 0)))
     (let calc_crc (crc32_ieee (+ rec 4) 28))
     (if (|| (&& (!= op STORAGE_WAL_OP_UPSERT) (!= op STORAGE_WAL_OP_DELETE)) (!= stored_crc calc_crc))
@@ -250,7 +261,7 @@
 )
 
 (fn storage_wal_rec_valid (rec)
-  (let op (load32 (+ rec 4)))
+  (let op (& (load32 (+ rec 4)) STORAGE_WAL_OP_MASK))
   (if (&& (!= op STORAGE_WAL_OP_UPSERT) (!= op STORAGE_WAL_OP_DELETE)) (return 0))
   (if (!= (load32 (+ rec 0)) (crc32_ieee (+ rec 4) 28)) (return 0))
   (return 1)
@@ -271,11 +282,32 @@
   (return 0)
 )
 
-; Mid-log corruption = a NON-ZERO invalid record followed by a valid one. A torn
-; multi-page write can leave zero holes before later pages that did reach disk;
-; those records were never acked, so a zero hole is truncated like a torn tail.
+; 1 if a valid record after the one at byte pos carries a durable mark showing that
+; record pos had been synced: the mark lies beyond it and, as for every genuine
+; record, not beyond the marking record's own position.
+(fn storage_wal_durable_after (wal_buf pos wal_len)
+  (let hole (udiv pos STORAGE_WAL_REC_SIZE))
+  (let at (+ pos STORAGE_WAL_REC_SIZE))
+  (while (<= (+ at STORAGE_WAL_REC_SIZE) wal_len)
+    (let rec (+ wal_buf at))
+    (if (== (storage_wal_rec_valid rec) 1)
+      (do
+        (let mark (>>> (load32 (+ rec 4)) 16))
+        (if (&& (> mark hole) (<= mark (udiv at STORAGE_WAL_REC_SIZE))) (return 1))
+      )
+    )
+    (set at (+ at STORAGE_WAL_REC_SIZE))
+  )
+  (return 0)
+)
+
+; Mid-log corruption = a NON-ZERO invalid record followed by a valid one. Records
+; never straddle a sector, so a torn multi-page write leaves whole zeroed records
+; before later pages that did reach disk; those records were never acked, so such a
+; zero hole is truncated like a torn tail. Unless a later record's durable mark
+; shows the hole had been synced: then it is damage to acked records.
 (fn storage_wal_corrupt_at (wal_buf pos wal_len)
-  (if (== (storage_wal_rec_zero (+ wal_buf pos)) 1) (return 0))
+  (if (== (storage_wal_rec_zero (+ wal_buf pos)) 1) (return (storage_wal_durable_after wal_buf pos wal_len)))
   (return (storage_wal_has_valid_after wal_buf (+ pos STORAGE_WAL_REC_SIZE) wal_len))
 )
 
@@ -302,7 +334,7 @@
       )
     )
     (let key (load64 (+ rec 8)))
-    (if (== (load32 (+ rec 4)) STORAGE_WAL_OP_UPSERT)
+    (if (== (& (load32 (+ rec 4)) STORAGE_WAL_OP_MASK) STORAGE_WAL_OP_UPSERT)
       (do
         (if (>= (+ (load64 (+ st 16)) (load64 tombs_ptr)) max_used) (return STORAGE_REPLAY_NEEDS_ROOM))
         (if (< (hash_upsert_raw st key (load64 (+ rec 16)) (load64 (+ rec 24)) 0 0) 0)

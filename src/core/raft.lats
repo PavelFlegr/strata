@@ -60,6 +60,9 @@
   (terms_cap i64)
   (next_index (array 40 u8))
   (match_index (array 40 u8))
+  ; Pre-vote round in progress (see raft_start_pre_vote), and the ids that agreed
+  (prevote_round i64)
+  (prevote_mask i64)
 )
 
 ; Returns 0, or -1 if cluster_size/id are out of range. next_index/match_index hold
@@ -84,6 +87,8 @@
   (set (arrow n terms_cap) terms_cap)
   (mem_zero (arrow n next_index) 40)
   (mem_zero (arrow n match_index) 40)
+  (set (arrow n prevote_round) 0)
+  (set (arrow n prevote_mask) 0)
   (return 0)
 )
 
@@ -185,6 +190,67 @@
   (return 0)
 )
 
+; Pre-vote (Raft thesis 9.6). A node whose election timer fires first asks the
+; others whether they would vote for it in the next term, changing no term or vote
+; anywhere, and campaigns (raft_start_election) only once a quorum agrees. Peers
+; refuse while they have heard from a leader within an election timeout. So a node
+; cut off from the cluster never raises its term, and rejoining doesn't depose a
+; working leader.
+
+; Starts a new pre-vote round, counting our own agreement. A candidate whose election
+; went nowhere asks again too. Returns 1 if that alone is a quorum (single node).
+(fn raft_start_pre_vote ((n RaftNode))
+  (set (arrow n role) RAFT_FOLLOWER)
+  (set (arrow n leader_id) -1)
+  (set (arrow n votes_mask) 0)
+  (set (arrow n prevote_round) (+ (arrow n prevote_round) 1))
+  (set (arrow n prevote_mask) (<< 1 (arrow n id)))
+  (if (>= (raft_popcount (arrow n prevote_mask)) (raft_quorum n)) (return 1))
+  (return 0)
+)
+
+; 1 if the candidate's log is at least as up to date as ours (5.4.1).
+(fn raft_candidate_log_ok ((n RaftNode) (req RaftVoteReq))
+  (let my_term (raft_last_log_term n))
+  (return (|| (> (arrow req last_log_term) my_term)
+              (&& (== (arrow req last_log_term) my_term) (>= (arrow req last_log_index) (arrow n last_index)))))
+)
+
+; req.term is the term the candidate would campaign in. Changes nothing here. A
+; refusal carries our term, so a candidate that is behind catches up from it.
+(fn raft_handle_pre_vote_req ((n RaftNode) (req RaftVoteReq) (out_resp RaftVoteResp) leader_recent)
+  (set (arrow out_resp voter_id) (arrow n id))
+  (set (arrow out_resp term) (arrow n current_term))
+  (set (arrow out_resp vote_granted) 0)
+  (if (<= (arrow req term) (arrow n current_term)) (return 0))
+  (if (|| leader_recent (== (arrow n role) RAFT_LEADER)) (return 0))
+  (if (|| (< (arrow req candidate_id) 0) (>= (arrow req candidate_id) (arrow n cluster_size))) (return 0))
+  (if (== (raft_candidate_log_ok n req) 0) (return 0))
+  (set (arrow out_resp vote_granted) 1)
+  (return 1)
+)
+
+; A reply to pre-vote round `round`. Returns 1 when it completes a quorum: the
+; caller then starts the election.
+(fn raft_handle_pre_vote_resp ((n RaftNode) (resp RaftVoteResp) round)
+  (if (> (arrow resp term) (arrow n current_term))
+    (do
+      (raft_step_down n (arrow resp term))
+      (return 0)
+    )
+  )
+  ; Superseded round, or a leader turned up meanwhile (its appends set leader_id)
+  (if (|| (!= round (arrow n prevote_round)) (!= (arrow n role) RAFT_FOLLOWER) (>= (arrow n leader_id) 0))
+    (return 0)
+  )
+  (if (|| (< (arrow resp voter_id) 0) (>= (arrow resp voter_id) (arrow n cluster_size))) (return 0))
+  (if (== (arrow resp vote_granted) 0) (return 0))
+  (if (>= (raft_popcount (arrow n prevote_mask)) (raft_quorum n)) (return 0))
+  (set (arrow n prevote_mask) (| (arrow n prevote_mask) (<< 1 (arrow resp voter_id))))
+  (if (>= (raft_popcount (arrow n prevote_mask)) (raft_quorum n)) (return 1))
+  (return 0)
+)
+
 (fn raft_handle_vote_req ((n RaftNode) (req RaftVoteReq) (out_resp RaftVoteResp))
   (set (arrow out_resp voter_id) (arrow n id))
   (set (arrow out_resp vote_granted) 0)
@@ -197,11 +263,10 @@
   (if (> (arrow req term) (arrow n current_term))
     (raft_step_down n (arrow req term))
   )
-  (let my_term (raft_last_log_term n))
   ; A vote for an id outside the cluster would be persisted as voted_for and could
   ; never be matched by a real candidate's retry.
   (let valid_candidate (&& (>= (arrow req candidate_id) 0) (< (arrow req candidate_id) (arrow n cluster_size))))
-  (let up_to_date (|| (> (arrow req last_log_term) my_term) (&& (== (arrow req last_log_term) my_term) (>= (arrow req last_log_index) (arrow n last_index)))))
+  (let up_to_date (raft_candidate_log_ok n req))
   (let can_vote (&& valid_candidate (|| (== (arrow n voted_for) -1) (== (arrow n voted_for) (arrow req candidate_id))) up_to_date))
   (set (arrow out_resp term) (arrow n current_term))
   (if can_vote

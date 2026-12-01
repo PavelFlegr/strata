@@ -178,7 +178,7 @@ def test_tx_batch_error_codes(td):
 def test_blob_log_corruption(td):
     port = 17486
     data = os.path.join(td, "blobc.img")
-    p = start_srv(port, data)
+    p = start_srv(port, data, fsync=True)
     c = Conn(port)
     assert c.rpc(OP_MUTATE, mutate_pay(6000, 1, blob=b"first"))[0] == OP_OK
     assert c.rpc(OP_MUTATE, mutate_pay(6001, 1, blob=b"second"))[0] == OP_OK
@@ -188,17 +188,18 @@ def test_blob_log_corruption(td):
     size = os.path.getsize(data + ".blobs")
     with open(data + ".blobs", "ab") as f:
         f.write(b"\x07" * 30)
-    p = start_srv(port, data)
+    p = start_srv(port, data, fsync=True)
     c = Conn(port)
     assert get_row(c, 6001)[2] == b"second"
     c.close()
     kill(p)
     assert os.path.getsize(data + ".blobs") == size, "torn blob-log tail not truncated"
-    # A bad length in front of later records is corruption: refuse to start
+    # A bad length in front of a later record whose durable mark shows the first was
+    # synced (syncing is on) is corruption: refuse to start
     with open(data + ".blobs", "r+b") as f:
         f.seek(16 + 8)  # blen of the first record
         f.write(struct.pack("<q", 999999))
-    p = start_srv(port, data, wait=False)
+    p = start_srv(port, data, wait=False, fsync=True)
     try:
         rc = p.wait(timeout=5)
     except subprocess.TimeoutExpired:

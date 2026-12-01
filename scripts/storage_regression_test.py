@@ -774,6 +774,23 @@ def test_zero_holes_below_durable_mark(td):
         f.write(bytes(48) + meta_record(5, 123))
     restart_and(data, 17539, lambda c: None)
     assert log_bytes(data, ".ttls") == intact, "a hole past the durable mark was not truncated"
+    # Same for a torn (damaged, not zeroed) record: records straddle sectors, so a sync
+    # cut short can tear one while a later one reaches the disk
+    torn = bytearray(meta_record(4, 456))
+    torn[20] ^= 0xFF
+    with open(data + ".ttls", "ab") as f:
+        f.write(bytes(torn) + meta_record(5, 123))
+    restart_and(data, 17539, lambda c: None)
+    assert log_bytes(data, ".ttls") == intact, "a torn record past the durable mark was not truncated"
+    # Damage below the mark is fatal, as for a hole
+    with open(data + ".ttls", "r+b") as f:
+        f.seek(16 + 20)
+        f.write(b"!")
+    damaged = log_bytes(data, ".ttls")
+    Server(17539, data).refuses_to_start("corrupt at byte 16")
+    assert log_bytes(data, ".ttls") == damaged
+    with open(data + ".ttls", "wb") as f:
+        f.write(intact)
     # Zeroing key 1's acknowledged TTL record (below the mark) must not drop it silently
     with open(data + ".ttls", "r+b") as f:
         f.seek(16)
@@ -794,7 +811,42 @@ def test_zero_holes_below_durable_mark(td):
         f.write(bytes(48))
     restart_and(data, 17539, lambda c: None)
     assert os.path.getsize(data + ".blobs") == 16, "unsynced log: the hole was not truncated"
-    print("  [PASS] A zeroed blob/TTL record below the durable mark refuses startup; past it, it is a torn tail")
+    print("  [PASS] A zeroed or torn blob/TTL record below the durable mark refuses startup; past it, it is a torn tail")
+
+
+def test_wal_zero_hole_below_durable_mark(td):
+    """The shard WALs carry durable marks too (in each record's op field): a zeroed
+    record that a later record shows had been synced is damage, not a torn tail."""
+    data = fresh(td, "walhole")
+    s = Server(17540, data).start()
+    c = Conn(17540)
+    # One write at a time, so each is synced before the next record is appended
+    for k in range(64):
+        put(c, k, k + 1)
+    c.close()
+    s.stop()
+    def records(path):
+        with open(path, "rb") as f:
+            raw = f.read()
+        return sum(1 for i in range(0, len(raw), 32) if raw[i:i + 32] != bytes(32))
+
+    wal = max(glob.glob(data + ".s*.wal"), key=records)
+    nrecs = records(wal)
+    with open(wal, "rb") as f:
+        intact = f.read()
+    assert nrecs >= 3, nrecs
+    # The newest record is past every mark: zeroing it is a torn tail
+    with open(wal, "r+b") as f:
+        f.seek((nrecs - 1) * 32)
+        f.write(bytes(32))
+    restart_and(data, 17540, lambda c: None)
+    with open(wal, "r+b") as f:
+        f.write(intact)
+    # The first record was synced before the second was appended
+    with open(wal, "r+b") as f:
+        f.write(bytes(32))
+    Server(17540, data).refuses_to_start("WAL corrupt at byte 0")
+    print("  [PASS] A zeroed shard WAL record below the durable mark refuses startup; past it, it is a torn tail")
 
 
 def test_pitr_keep(td):
@@ -877,6 +929,7 @@ def main():
         test_full_ttl_table_misses_stay_cheap(td)
         test_verify_reads_the_wal_on_disk(td)
         test_zero_holes_below_durable_mark(td)
+        test_wal_zero_hole_below_durable_mark(td)
         test_pitr_keep(td)
     print("ALL STORAGE REGRESSION TESTS PASSED!")
 

@@ -222,7 +222,7 @@
   (arena_len i64)
   (arena_cap i64)
   (vers ptr)
-  (tx_seq i64)
+  (wal_mark i64)
   (wal_buf ptr)
   (wal_len i64)
   (wal_cap i64)
@@ -1000,6 +1000,9 @@
       (fatal_exit "WAL write failed")
     )
     (if (&& sync_io (!= (fdatasync (arrow sh wal_fd)) 0)) (fatal_exit "WAL fdatasync failed"))
+    ; Records appended from now on carry this as their durable mark (see storage.lats);
+    ; without syncing nothing is known durable, so they carry none
+    (if sync_io (set (arrow (arrow sh idx) wal_mark) (udiv cur_wl 32)))
     (set (arrow sh wal_flushed) cur_wl)
     (set (arrow sh gc_epoch) cur_wl)
     (shard_publish_durable sh)
@@ -1222,6 +1225,7 @@
   )
   (memset (arrow (arrow sh idx) wal_buf) 0 SHARD_WAL_CAP)
   (set (arrow (arrow sh idx) wal_len) 0)
+  (set (arrow (arrow sh idx) wal_mark) 0)
   (set (arrow sh wal_flushed) 0)
   (set (arrow sh gc_epoch) 0)
   (set (arrow sh pitr_archived) 0)
@@ -1767,14 +1771,17 @@
   (return 0)
 )
 
-; The record at off is damaged. As for the shard WALs, it is the torn tail unless an
-; intact record follows (searched from `from` bytes past off), which would be lost too.
+; The record at off is damaged. Records straddle sectors, so power lost during a sync
+; of several records can tear one while later ones reach the disk; none of them was
+; acknowledged. So, as for a zeroed record, it is the torn tail unless an intact record
+; (searched from `from` bytes past off) carries a durable mark showing it had been
+; synced: then it is damage to acknowledged data.
 (fn meta_check_torn_tail (fd path off from is_blob)
   (let n (- (lseek fd 0 2) off))
   (let tail (calloc 1 (+ n 1)))
   (if (== tail 0) (fatal_exit "cannot check the end of a blob/TTL log"))
   (pread_or_die fd tail n off)
-  (if (== (meta_valid_record_follows tail from n is_blob) 1) (meta_log_corrupt path off))
+  (if (== (meta_durable_record_follows tail from n off is_blob) 1) (meta_log_corrupt path off))
   (free tail)
   (return 0)
 )
@@ -7471,6 +7478,7 @@
     (set (arrow sh retired_maps) 0)
     (set (arrow sh wal_fd) wfd)
     (set (arrow (arrow sh idx) wal_len) 0)
+    (set (arrow (arrow sh idx) wal_mark) 0)
     (set (arrow sh wal_flushed) 0)
     (set (arrow sh gc_epoch) 0)
     (set (arrow sh wal_base_rec) 0)
@@ -7647,6 +7655,7 @@
     )
     (set (arrow sh retired_maps) 0)
     (set (arrow (arrow sh idx) wal_len) 0)
+    (set (arrow (arrow sh idx) wal_mark) 0)
     (set (arrow sh wal_flushed) 0)
     (set (arrow sh gc_epoch) 0)
     (set (arrow sh wal_base_rec) 0)
