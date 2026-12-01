@@ -172,7 +172,8 @@ def test_uring_counter_wrap(td):
         common = subprocess.run(["git", "-C", ROOT, "rev-parse", "--path-format=absolute", "--git-common-dir"],
                                 capture_output=True, text=True).stdout.strip()
         main_checkout = os.path.dirname(common) if common else ROOT
-        lattice = os.path.join(main_checkout, "..", "lattice", "lattice")
+        # Lattice review-9-fixes, as the Makefile's default (lattice main can't compile strata)
+        lattice = os.path.join(main_checkout, "..", "lattice-r9", "lattice")
     if not shutil.which(lattice):
         print("[SKIP] Lattice compiler not found (set LATTICE): io_uring counter wrap test not run")
         return

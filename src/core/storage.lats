@@ -101,6 +101,19 @@
   (return (load64 (+ aux (* slot 8))))
 )
 
+; hash_lookup and hash_lookup_aux with one probe: returns the value (-1 if the key is
+; missing) and, when found, stores the aux value (0 without an aux array) at out_aux.
+(fn hash_lookup_val_aux (st key out_aux)
+  (let slot (hash_lookup_slot st key))
+  (if (< slot 0) (return -1))
+  (let aux (load64 (+ st 48)))
+  (if (== aux 0)
+    (store64 out_aux 0)
+    (store64 out_aux (load64 (+ aux (* slot 8))))
+  )
+  (return (load64 (+ (load64 (+ st 8)) (* slot 8))))
+)
+
 (fn hash_upsert_raw (st key val aux check_nonneg log_wal)
   (if (|| (< key 0) (>= key 0x7FFFFFFFFFFFFFFF)) (return -2))
   (if (&& (!= check_nonneg 0) (< val 0)) (return -2))

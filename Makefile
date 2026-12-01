@@ -7,6 +7,8 @@ SIBLINGS := $(abspath $(or $(MAIN_CHECKOUT),$(CURDIR))/..)
 # Lattice review-9-fixes (imperative Plane 0); lattice main is the purely algebraic
 # language, which has no while/set/load/store and cannot compile strata
 LATTICE ?= $(SIBLINGS)/lattice-r9/lattice
+# The test scripts compile helpers too (net_regression_test.py): give them the same compiler
+export LATTICE
 # Optional: set STRATA_KERNEL_DIR to a directory containing boot.S and linker.ld
 # to also link a bootable Ring-0 Multiboot ELF (build/strata-lats-kernel.elf).
 # When unset, `make kernel` builds and verifies the freestanding build/kernel.o.

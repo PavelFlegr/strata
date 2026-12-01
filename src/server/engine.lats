@@ -4530,8 +4530,10 @@
         (do
           ; No blobs: the row alone is read lock-free under the shard seqlock
           (let local_idx (struct LgIndexState))
+          (let k2_out (array 1 i64)) ; hash_lookup_val_aux's aux result
           (while (== 1 1)
             (let s1 (load64 (arrow sh seq)))
+            (compiler_fence) ; seqlock: nothing below may be read before the sequence
             (if (!= (& s1 1) 0)
               (do
                 (pause)
@@ -4545,9 +4547,11 @@
             (set (arrow local_idx aux) (arrow (arrow sh idx) aux))
             (set (arrow local_idx capacity) (arrow (arrow sh idx) capacity))
             (set (arrow local_idx mask) (arrow (arrow sh idx) mask))
+            (compiler_fence) ; seqlock: the sequence is re-read after everything above
             (if (!= (load64 (arrow sh seq)) s1) (continue))
-            (set k1 (posts_hash_lookup local_idx id))
-            (if (!= k1 -1) (set k2 (posts_hash_lookup_aux local_idx id)))
+            (set k1 (hash_lookup_val_aux local_idx id k2_out)) ; one probe for both columns
+            (if (!= k1 -1) (set k2 (load64 k2_out)))
+            (compiler_fence) ; seqlock: the sequence is re-read after everything above
             (if (== (load64 (arrow sh seq)) s1) (break))
           )
           ; The row may come from a write whose blob (the first ever) landed after the
@@ -6045,8 +6049,10 @@
             (let k1 -1)
             (let k2 0)
             (let local_idx (struct LgIndexState))
+            (let k2_out (array 1 i64)) ; hash_lookup_val_aux's aux result
             (while (== 1 1)
               (let s1 (load64 (arrow sh seq)))
+              (compiler_fence) ; seqlock: nothing below may be read before the sequence
               (if (!= (& s1 1) 0)
                 (do
                   (pause)
@@ -6058,9 +6064,11 @@
               (set (arrow local_idx aux) (arrow (arrow sh idx) aux))
               (set (arrow local_idx capacity) (arrow (arrow sh idx) capacity))
               (set (arrow local_idx mask) (arrow (arrow sh idx) mask))
+              (compiler_fence) ; seqlock: the sequence is re-read after everything above
               (if (!= (load64 (arrow sh seq)) s1) (continue))
-              (set k1 (posts_hash_lookup local_idx id))
-              (if (!= k1 -1) (set k2 (posts_hash_lookup_aux local_idx id)))
+              (set k1 (hash_lookup_val_aux local_idx id k2_out)) ; one probe for both columns
+              (if (!= k1 -1) (set k2 (load64 k2_out)))
+              (compiler_fence) ; seqlock: the sequence is re-read after everything above
               (if (== (load64 (arrow sh seq)) s1) (break))
             )
             ; A blob installed since the check above may belong to the row just read:
@@ -6655,8 +6663,10 @@
           (let k1 -1)
           (let k2 0)
           (let local_idx (struct LgIndexState))
+          (let k2_out (array 1 i64)) ; hash_lookup_val_aux's aux result
           (while (== 1 1)
             (let s1 (load64 (arrow sh seq)))
+            (compiler_fence) ; seqlock: nothing below may be read before the sequence
             (if (!= (& s1 1) 0)
               (do
                 (pause)
@@ -6668,9 +6678,11 @@
             (set (arrow local_idx aux) (arrow (arrow sh idx) aux))
             (set (arrow local_idx capacity) (arrow (arrow sh idx) capacity))
             (set (arrow local_idx mask) (arrow (arrow sh idx) mask))
+            (compiler_fence) ; seqlock: the sequence is re-read after everything above
             (if (!= (load64 (arrow sh seq)) s1) (continue))
-            (set k1 (posts_hash_lookup local_idx id))
-            (if (!= k1 -1) (set k2 (posts_hash_lookup_aux local_idx id)))
+            (set k1 (hash_lookup_val_aux local_idx id k2_out)) ; one probe for both columns
+            (if (!= k1 -1) (set k2 (load64 k2_out)))
+            (compiler_fence) ; seqlock: the sequence is re-read after everything above
             (if (== (load64 (arrow sh seq)) s1) (break))
           )
           ; A blob installed since the check above may belong to the row just read:
